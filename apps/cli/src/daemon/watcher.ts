@@ -5,7 +5,7 @@ import { DaemonDb } from "./db.js";
 import { isCaptureHold } from "./queue-error.js";
 import { recordCaptureStall, recordCaptureResumed } from "./status.js";
 import type { OnMessages, LineParser, HostAdapter } from "./types.js";
-import { readZstdLines, zstdDecoder } from "./zstd-frames.js";
+import { readZstdFrames } from "./zstd-frames.js";
 
 /**
  * How long a file waits to be read again after daemon.db couldn't queue its
@@ -348,7 +348,7 @@ export class Watcher {
       // Frames can only be found from the start: the head's whole frames.
       const head = readUnits(fd, filePath, 0, Math.min(resumeAt, headBytes));
       for (const line of head.lines) {
-        this.guard(filePath, () => this.parser.restoreLine(line.text, filePath));
+        this.guard(filePath, () => this.parser.restoreLine(line.text, filePath, line.offset));
       }
       return;
     }
@@ -357,7 +357,7 @@ export class Watcher {
     const tail = tailStart < resumeAt ? readLines(fd, tailStart, resumeAt).lines : [];
     for (const line of [...head.lines, ...tail]) {
       if (!line.text.trim()) continue;
-      this.guard(filePath, () => this.parser.restoreLine(line.text, filePath));
+      this.guard(filePath, () => this.parser.restoreLine(line.text, filePath, line.offset));
     }
   }
 
@@ -374,7 +374,7 @@ export class Watcher {
         const fd = openSync(older, "r");
         try {
           for (const line of readUnits(fd, older, 0, saved).lines) {
-            this.guard(older, () => this.parser.restoreLine(line.text, filePath));
+            this.guard(older, () => this.parser.restoreLine(line.text, older, line.offset));
           }
         } finally {
           closeSync(fd);
@@ -414,8 +414,8 @@ function isZstd(filePath: string): boolean {
   return filePath.endsWith(".jsonl.zstd");
 }
 
-/** readLines(), or for a `*.jsonl.zstd` log the lines of its complete
- *  frames, each at its frame's offset (engram#800). */
+/** readLines(), or for a `*.jsonl.zstd` log its complete frames, one unit
+ *  each: a frame's lines go to the parser together (engram#800). */
 function readUnits(
   fd: number,
   filePath: string,
@@ -423,9 +423,7 @@ function readUnits(
   end: number,
 ): { lines: FileLine[]; end: number } {
   if (!isZstd(filePath)) return readLines(fd, start, end);
-  const decode = zstdDecoder();
-  if (!decode) throw new Error(`this Node (${process.versions.node}) has no zstd decoder`);
-  return readZstdLines(fd, start, end, decode);
+  return readZstdFrames(fd, start, end);
 }
 
 /**

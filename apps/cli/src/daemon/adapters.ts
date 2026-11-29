@@ -5,7 +5,6 @@ import type { HostAdapter, OnMessages } from "./types.js";
 import { Parser } from "./parser.js";
 import { CodexParser } from "./codex-parser.js";
 import { DshParser, dshGeneration } from "./dsh-parser.js";
-import { zstdDecoder } from "./zstd-frames.js";
 
 // Registry of capturable hosts (engram#261). Add a host by adding an
 // adapter here — the watcher, syncer, and status are all host-agnostic.
@@ -63,14 +62,10 @@ function dshSiblings(filePath: string): { path: string; gen: number }[] {
 export function createDshAdapter(sessionsDir = dshSessionsDir()): HostAdapter {
   return {
     id: "deepseek-harness",
-    label: "DeepSeek (dsh)",
+    label: "DeepSeek Harness",
     watchDir: sessionsDir,
     available() {
-      return existsSync(this.watchDir) && this.unavailableReason!() === null;
-    },
-    unavailableReason() {
-      if (zstdDecoder()) return null;
-      return `needs Node 22.15 or later to read its sessions (this is Node ${process.versions.node})`;
+      return existsSync(this.watchDir);
     },
     createParser(onMessages: OnMessages) {
       return new DshParser(onMessages);

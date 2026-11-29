@@ -1,5 +1,6 @@
 import * as zlib from "node:zlib";
 import { readSync } from "node:fs";
+import { decompress as fzstdDecompress } from "fzstd";
 import type { FileLine } from "./watcher.js";
 
 // DeepSeek Harness writes session logs as a concatenation of independent,
@@ -11,21 +12,28 @@ import type { FileLine } from "./watcher.js";
 //
 // Node's one-shot zstdDecompressSync stops after the first frame, so frames
 // are found here by walking their headers (RFC 8878 §3.1.1) without
-// decoding blocks, then decoded one at a time.
+// decoding blocks, then decoded one at a time. Each frame is handed on as
+// one unit: its messages are queued together or not at all, so a failed
+// queue write retries the frame without repeating any of it.
 
 const ZSTD_MAGIC = 0xfd2fb528;
 /** Skippable frames: 0x184D2A50–0x184D2A5F. */
 const SKIPPABLE_MASK = 0xfffffff0;
 const SKIPPABLE_MAGIC = 0x184d2a50;
 
-type ZstdDecompress = (buf: Buffer) => Buffer;
+type ZstdDecompress = (frame: Buffer) => Buffer;
 
-/** Node's built-in decoder (Node ≥ 22.15 / 23.8), or null when absent. */
-export function zstdDecoder(): ZstdDecompress | null {
-  const fn = (zlib as unknown as { zstdDecompressSync?: ZstdDecompress })
-    .zstdDecompressSync;
-  return typeof fn === "function" ? fn : null;
-}
+const native = (zlib as unknown as { zstdDecompressSync?: ZstdDecompress }).zstdDecompressSync;
+
+/** Decodes one frame: Node's built-in decoder (Node ≥ 22.15 / 23.8), else
+ *  fzstd's pure-JS one, so every supported Node can read dsh logs. */
+export const decodeFrame: ZstdDecompress =
+  typeof native === "function"
+    ? (frame) => native(frame)
+    : (frame) => {
+        const out = fzstdDecompress(frame);
+        return Buffer.from(out.buffer, out.byteOffset, out.byteLength);
+      };
 
 /**
  * Byte length of the frame starting at `p`, or null when `buf` ends before
@@ -72,17 +80,16 @@ export function frameLength(buf: Buffer, p: number): number | null {
 }
 
 /**
- * The lines of every complete frame lying wholly within [start, end) of an
- * open file. Each line's offset is the start of the frame it came from, so
- * reading again from any offset handed out re-reads whole frames; `end` is
- * just past the last complete frame (`start` when there is none). `start`
- * must be a frame boundary — every offset this returns is one.
+ * Every complete frame lying wholly within [start, end) of an open file, as
+ * one unit each: its decoded text (lines joined by "\n") at its offset.
+ * `end` is just past the last complete frame (`start` when there is none).
+ * `start` must be a frame boundary — every offset this returns is one.
  */
-export function readZstdLines(
+export function readZstdFrames(
   fd: number,
   start: number,
   end: number,
-  decode: ZstdDecompress,
+  decode: ZstdDecompress = decodeFrame,
 ): { lines: FileLine[]; end: number } {
   if (end <= start) return { lines: [], end: start };
   const buf = Buffer.alloc(end - start);
@@ -97,9 +104,7 @@ export function readZstdLines(
     // Skippable frames hold no content.
     if (frame.readUInt32LE(0) === ZSTD_MAGIC) {
       const text = decode(frame).toString("utf-8");
-      for (const line of text.split("\n")) {
-        if (line.trim()) lines.push({ text: line, offset: start + p });
-      }
+      if (text.trim()) lines.push({ text, offset: start + p });
     }
     p += n;
   }

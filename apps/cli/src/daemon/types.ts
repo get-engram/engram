@@ -77,9 +77,10 @@ export interface LineParser {
   readonly resumeContext: { headBytes: number; tailBytes: number };
   /**
    * Rebuild per-file state from a line an earlier process already handled
-   * (e.g. which session a file belongs to). Never emits.
+   * (e.g. which session a file belongs to). Never emits. `offset` is where
+   * the line starts in its file.
    */
-  restoreLine(line: string, filePath: string): void;
+  restoreLine(line: string, filePath: string, offset?: number): void;
 }
 
 /**
@@ -96,11 +97,6 @@ export interface HostAdapter {
   watchDir: string;
   /** True when this host is actually installed (watchDir exists). */
   available(): boolean;
-  /**
-   * Why an installed host can't be captured here, e.g. this Node has no
-   * zstd decoder (engram#800); null when nothing stands in the way.
-   */
-  unavailableReason?(): string | null;
   /** Build a parser bound to this sync callback. */
   createParser(onMessages: OnMessages): LineParser;
   /**

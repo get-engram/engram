@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import * as zlib from "node:zlib";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { decompress } from "fzstd";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,7 +15,7 @@ import { DaemonDb } from "../daemon/db.js";
 import { DshParser, dshGeneration } from "../daemon/dsh-parser.js";
 import { createDshAdapter } from "../daemon/adapters.js";
 import { Watcher } from "../daemon/watcher.js";
-import { frameLength, zstdDecoder } from "../daemon/zstd-frames.js";
+import { decodeFrame, frameLength, readZstdFrames } from "../daemon/zstd-frames.js";
 import type { OnMessages, ParsedMessage, SessionMeta } from "../daemon/types.js";
 
 // DeepSeek Harness session capture (engram#800).
@@ -30,21 +30,23 @@ function collector() {
 }
 const texts = (out: Emitted[]) => out.flatMap((o) => o.messages.map((m) => `${m.role}:${m.content}`));
 
+// Shaped like dsh's own logs: its header keys, and no `seq` on events.
 const header = (id: string, extra: Record<string, unknown> = {}) => ({
   type: "session",
-  version: 1,
+  version: 4,
   id,
+  createdAt: 1764370000000,
   cwd: "/work/app",
+  isSeeded: false,
+  delegationDepth: 0,
   ...extra,
 });
-const user = (seq: number, text: string, kind = "user") => ({
+const user = (text: string, kind = "user") => ({
   type: "user/message",
-  seq,
   data: { source: { kind }, content: [{ type: "text", text }] },
 });
-const asst = (seq: number, text: string) => ({
+const asst = (text: string) => ({
   type: "assistant/message",
-  seq,
   data: {
     message: {
       role: "assistant",
@@ -55,7 +57,11 @@ const asst = (seq: number, text: string) => ({
     },
   },
 });
-const tool = (seq: number) => ({ type: "tool/result", seq, data: { output: "ls output" } });
+const tool = () => ({ type: "tool/result", data: { output: "ls output" } });
+const endSeed = (inherited?: boolean) => ({
+  type: "session/end-seed",
+  data: inherited === undefined ? {} : { inherited },
+});
 
 describe("DshParser", () => {
   function run(lines: unknown[], path = "/s/--w--/sid/session.jsonl.zstd") {
@@ -68,10 +74,10 @@ describe("DshParser", () => {
   it("keeps what the person typed and the assistant's text", () => {
     const { out } = run([
       header("s1"),
-      user(1, "fix the bug"),
-      user(2, "<system-reminder>", "system"),
-      tool(3),
-      asst(4, "Fixed it."),
+      user("fix the bug"),
+      user("<system-reminder>", "system"),
+      tool(),
+      asst("Fixed it."),
     ]);
     expect(texts(out)).toEqual(["user:fix the bug", "assistant:Fixed it."]);
     expect(out[0].sessionId).toBe("s1");
@@ -79,54 +85,88 @@ describe("DshParser", () => {
   });
 
   it("takes a plain-string user content as it is", () => {
-    const { out } = run([header("s1"), { type: "user/message", seq: 1, data: { source: { kind: "user" }, content: "hello" } }]);
+    const { out } = run([header("s1"), { type: "user/message", data: { source: { kind: "user" }, content: "hello" } }]);
     expect(texts(out)).toEqual(["user:hello"]);
   });
 
-  it("skips a fork's copy of its parent's events", () => {
-    const { out } = run([
-      header("child", { parentSession: "parent", seedLength: 3 }),
-      user(1, "parent question"),
-      asst(2, "parent answer"),
-      user(3, "child question"),
-    ]);
-    expect(texts(out)).toEqual(["user:child question"]);
-    expect(out[0].sessionId).toBe("child");
-  });
-
-  it("never delivers a seq twice (a migration repeats the log)", () => {
-    const { out, p } = run([header("s1"), user(1, "a"), asst(2, "b")]);
+  it("matches a migrated generation by content, not position", () => {
+    const { out, p } = run([header("s1"), user("a"), asst("b"), user("a")]);
+    // The upgrade wrote the log again, reordered; then the session went on,
+    // and the person typed "a" a third time.
     const v2 = "/s/--w--/sid/session.v2.jsonl.zstd";
-    [header("s1"), user(1, "a"), asst(2, "b"), user(3, "c")].forEach((l, i) =>
+    [header("s1"), user("a"), user("a"), asst("b"), user("c"), user("a")].forEach((l, i) =>
       p.processLine(JSON.stringify(l), v2, i),
     );
-    expect(texts(out)).toEqual(["user:a", "assistant:b", "user:c"]);
+    expect(texts(out)).toEqual(["user:a", "assistant:b", "user:a", "user:c", "user:a"]);
   });
 
-  it("restoreLine learns what was delivered without emitting", () => {
+  it("restoreLine learns what an older generation delivered, without emitting", () => {
     const { out, onMessages } = collector();
     const p = new DshParser(onMessages);
-    const f = "/s/--w--/sid/session.jsonl";
-    p.restoreLine(JSON.stringify(header("s1")), f);
-    p.restoreLine(JSON.stringify(user(1, "old")), f);
-    p.processLine(JSON.stringify(user(1, "old")), f, 0);
-    p.processLine(JSON.stringify(asst(2, "new")), f, 0);
+    const v0 = "/s/--w--/sid/session.jsonl";
+    p.restoreLine(JSON.stringify(header("s1")), v0, 0);
+    p.restoreLine(JSON.stringify(user("old")), v0, 1);
+    const v4 = "/s/--w--/sid/session.v4.jsonl";
+    [header("s1"), user("old"), asst("new")].forEach((l, i) => p.processLine(JSON.stringify(l), v4, i));
     expect(texts(out)).toEqual(["assistant:new"]);
     expect(out[0].sessionId).toBe("s1");
   });
 
   it("falls back to the directory name for the session id", () => {
-    const { out } = run([user(1, "no header")], "/s/--w--/the-id/session.jsonl");
+    const { out } = run([user("no header")], "/s/--w--/the-id/session.jsonl");
     expect(out[0].sessionId).toBe("the-id");
+  });
+
+  it("sends one frame's messages as one batch", () => {
+    const { out } = run([header("s1")]);
+    const { out: out2, onMessages } = collector();
+    const p = new DshParser(onMessages);
+    const unit = [header("s1"), user("a"), tool(), asst("b")].map((e) => JSON.stringify(e)).join("\n");
+    p.processLine(unit, "/s/--w--/sid/session.jsonl.zstd", 0);
+    expect(out).toEqual([]);
+    expect(out2).toHaveLength(1);
+    expect(texts(out2)).toEqual(["user:a", "assistant:b"]);
+  });
+
+  it("a batch that couldn't be queued is sent whole on the retry", () => {
+    let fail = true;
+    const { out, onMessages } = collector();
+    const p = new DshParser((s, m, msgs) => {
+      if (fail) throw new Error("queue full");
+      onMessages(s, m, msgs);
+    });
+    const f = "/s/--w--/sid/session.jsonl.zstd";
+    const unit = [user("a"), asst("b")].map((e) => JSON.stringify(e)).join("\n");
+    expect(() => p.processLine(unit, f, 0)).toThrow("queue full");
+    fail = false;
+    p.processLine(unit, f, 0);
+    expect(out).toHaveLength(1);
+    expect(texts(out)).toEqual(["user:a", "assistant:b"]);
   });
 
   it("names generations", () => {
     expect(dshGeneration("/x/session.jsonl.zstd")).toBe(0);
     expect(dshGeneration("/x/session.v3.jsonl")).toBe(3);
     expect(dshGeneration("/x/session.jsonl.zstd.tmp")).toBeNull();
+    expect(dshGeneration("/x/session.v0.jsonl")).toBeNull(); // not canonical in dsh
     expect(dshGeneration("/x/other.jsonl")).toBeNull();
   });
 });
+
+/** A zstd frame holding `events` as one raw (stored) block: valid zstd that
+ *  any Node can write, so these tests don't need a compressor. */
+function rawFrame(...events: unknown[]): Buffer {
+  const data = Buffer.from(events.map((e) => JSON.stringify(e) + "\n").join(""));
+  const head = Buffer.alloc(4 + 1 + 4 + 3);
+  head.writeUInt32LE(0xfd2fb528, 0);
+  head[4] = 0xa0; // single segment, 4-byte content size, no checksum
+  head.writeUInt32LE(data.length, 5);
+  const block = 1 | (data.length << 3); // last block, raw
+  head[9] = block & 0xff;
+  head[10] = (block >> 8) & 0xff;
+  head[11] = (block >> 16) & 0xff;
+  return Buffer.concat([head, data]);
+}
 
 // Two checksummed frames made by Node 24's zstdCompressSync: the header line
 // (53 bytes), then a user message (98 bytes).
@@ -155,14 +195,21 @@ describe("frameLength", () => {
     expect(frameLength(Buffer.concat([skip, FIXTURE]), 0)).toBe(11);
   });
 
+  it("decodes compressed frames with the pure-JS fallback too", () => {
+    const a = FIXTURE.subarray(0, 53);
+    const b = FIXTURE.subarray(53);
+    for (const decode of [decodeFrame, (f: Buffer) => Buffer.from(decompress(f))]) {
+      expect(JSON.parse(decode(a).toString())).toMatchObject({ type: "session", id: "s1" });
+      expect(JSON.parse(decode(b).toString())).toMatchObject({ type: "user/message", seq: 1 });
+    }
+  });
+
   it("throws where no frame starts", () => {
     expect(() => frameLength(Buffer.from('{"type":"session"}\n'), 0)).toThrow(/no zstd frame/);
   });
 });
 
-const decoder = zstdDecoder();
-
-describe.skipIf(!decoder)("DeepSeek Harness capture (Node with zstd)", () => {
+describe("DeepSeek Harness capture", () => {
   let root: string;
   let sessions: string;
   const opened: DaemonDb[] = [];
@@ -186,11 +233,7 @@ describe.skipIf(!decoder)("DeepSeek Harness capture (Node with zstd)", () => {
     mkdirSync(d, { recursive: true });
     return d;
   };
-  const frame = (...events: unknown[]) =>
-    zlib.zstdCompressSync(
-      Buffer.from(events.map((e) => JSON.stringify(e) + "\n").join("")),
-      { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } },
-    );
+  const frame = rawFrame;
   function watcher(db: DaemonDb, onMessages: OnMessages) {
     const w = new Watcher(db, onMessages, createDshAdapter(sessions));
     return (path: string) => (w as unknown as { processFile(p: string): void }).processFile(path);
@@ -198,14 +241,14 @@ describe.skipIf(!decoder)("DeepSeek Harness capture (Node with zstd)", () => {
 
   it("reads whole frames and waits out a torn one", () => {
     const file = join(sessionDir("s1"), "session.jsonl.zstd");
-    writeFileSync(file, Buffer.concat([frame(header("s1")), frame(user(1, "one"), asst(2, "two"))]));
+    writeFileSync(file, Buffer.concat([frame(header("s1")), frame(user("one"), asst("two"))]));
     const db = openDb();
     const { out, onMessages } = collector();
     const read = watcher(db, onMessages);
     read(file);
     expect(texts(out)).toEqual(["user:one", "assistant:two"]);
 
-    const next = frame(user(3, "three"));
+    const next = frame(user("three"));
     appendFileSync(file, next.subarray(0, 10));
     read(file);
     expect(texts(out)).toHaveLength(2);
@@ -216,11 +259,11 @@ describe.skipIf(!decoder)("DeepSeek Harness capture (Node with zstd)", () => {
 
   it("resumes in a new process with the session id from the header", () => {
     const file = join(sessionDir("dir-name"), "session.jsonl.zstd");
-    writeFileSync(file, Buffer.concat([frame(header("real-id")), frame(user(1, "one"))]));
+    writeFileSync(file, Buffer.concat([frame(header("real-id")), frame(user("one"))]));
     const db = openDb();
     watcher(db, () => {})(file);
 
-    appendFileSync(file, frame(asst(2, "two")));
+    appendFileSync(file, frame(asst("two")));
     const { out, onMessages } = collector();
     watcher(db, onMessages)(file);
     expect(texts(out)).toEqual(["assistant:two"]);
@@ -230,14 +273,14 @@ describe.skipIf(!decoder)("DeepSeek Harness capture (Node with zstd)", () => {
   it("captures a migrated generation's new events only, across a restart", () => {
     const d = sessionDir("s1");
     const v0 = join(d, "session.jsonl.zstd");
-    writeFileSync(v0, Buffer.concat([frame(header("s1")), frame(user(1, "one"), asst(2, "two"))]));
+    writeFileSync(v0, Buffer.concat([frame(header("s1")), frame(user("one"), asst("two"))]));
     const db = openDb();
     watcher(db, () => {})(v0);
 
     const v2 = join(d, "session.v2.jsonl.zstd");
     writeFileSync(
       v2,
-      Buffer.concat([frame(header("s1")), frame(user(1, "one"), asst(2, "two")), frame(user(3, "three"))]),
+      Buffer.concat([frame(header("s1")), frame(user("one"), asst("two")), frame(user("three"))]),
     );
     const adapter = createDshAdapter(sessions);
     expect(adapter.isTranscript!(v0)).toBe(false);
@@ -246,6 +289,73 @@ describe.skipIf(!decoder)("DeepSeek Harness capture (Node with zstd)", () => {
     const { out, onMessages } = collector();
     watcher(db, onMessages)(v2);
     expect(texts(out)).toEqual(["user:three"]);
+  });
+
+  it("reads the compressed fixture as two frames", () => {
+    const file = join(sessionDir("s1"), "session.jsonl.zstd");
+    writeFileSync(file, FIXTURE);
+    const fd = openSync(file, "r");
+    try {
+      const { lines, end } = readZstdFrames(fd, 0, FIXTURE.length);
+      expect(lines.map((l) => l.offset)).toEqual([0, 53]);
+      expect(end).toBe(FIXTURE.length);
+    } finally {
+      closeSync(fd);
+    }
+  });
+
+  it("skips a fork's inherited prefix, up to its own end-of-seed marker", () => {
+    // dsh copies the parent's events in, ancestors' markers included; the
+    // fork's prefix ends at the LAST inherited marker. A plain `{}` marker
+    // isn't a cut.
+    const file = join(sessionDir("child"), "session.v4.jsonl");
+    const events = [
+      header("child", { parentSession: "parent", isSeeded: true, delegationDepth: 1 }),
+      user("grandparent question"),
+      endSeed(true),
+      user("parent question"),
+      asst("parent answer"),
+      endSeed(true),
+      endSeed(),
+      user("child question"),
+      asst("child answer"),
+    ];
+    writeFileSync(file, events.map((e) => JSON.stringify(e) + "\n").join(""));
+    const db = openDb();
+    const { out, onMessages } = collector();
+    watcher(db, onMessages)(file);
+    expect(texts(out)).toEqual(["user:child question", "assistant:child answer"]);
+    expect(out[0].sessionId).toBe("child");
+
+    // Still cut after a restart part-way in.
+    appendFileSync(file, JSON.stringify(user("later")) + "\n");
+    const again = collector();
+    watcher(db, again.onMessages)(file);
+    expect(texts(again.out)).toEqual(["user:later"]);
+  });
+
+  it("cuts a compressed fork inside the frame dsh seeded it with", () => {
+    const file = join(sessionDir("child"), "session.v4.jsonl.zstd");
+    writeFileSync(
+      file,
+      Buffer.concat([
+        frame(header("child", { isSeeded: true })),
+        frame(user("parent question"), asst("parent answer"), endSeed(true), user("child question")),
+        frame(asst("child answer")),
+      ]),
+    );
+    const { out, onMessages } = collector();
+    watcher(openDb(), onMessages)(file);
+    expect(texts(out)).toEqual(["user:child question", "assistant:child answer"]);
+  });
+
+  it("an unseeded session's end-seed marker cuts nothing", () => {
+    const file = join(sessionDir("s1"), "session.v4.jsonl");
+    const events = [header("s1"), user("one"), endSeed(), asst("two")];
+    writeFileSync(file, events.map((e) => JSON.stringify(e) + "\n").join(""));
+    const { out, onMessages } = collector();
+    watcher(openDb(), onMessages)(file);
+    expect(texts(out)).toEqual(["user:one", "assistant:two"]);
   });
 
   it("ignores files that aren't session logs", () => {

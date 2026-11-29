@@ -104,17 +104,12 @@ import {
  *  is captured, e.g. the daemon runs without a key (engram#594). */
 function printHostStatus(paused?: string): void {
   console.log(`${dim("Hosts:")}`);
+  const width = Math.max(...ALL_ADAPTERS.map((a) => a.label.length));
   for (const a of ALL_ADAPTERS) {
     const on = a.available();
     const mark = on ? "✓" : "·";
-    // Installed, but can't be read here (engram#800).
-    const blocked = !on && existsSync(a.watchDir) ? (a.unavailableReason?.() ?? null) : null;
-    const state = on
-      ? paused
-        ? `paused (${paused})`
-        : "capturing"
-      : (blocked ?? "not installed");
-    console.log(`  ${mark} ${a.label.padEnd(14)} ${dim(state)}`);
+    const state = on ? (paused ? `paused (${paused})` : "capturing") : "not installed";
+    console.log(`  ${mark} ${a.label.padEnd(width)} ${dim(state)}`);
   }
 }
 

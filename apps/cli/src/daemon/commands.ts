@@ -107,7 +107,13 @@ function printHostStatus(paused?: string): void {
   for (const a of ALL_ADAPTERS) {
     const on = a.available();
     const mark = on ? "✓" : "·";
-    const state = on ? (paused ? `paused (${paused})` : "capturing") : "not installed";
+    // Installed, but can't be read here (engram#800).
+    const blocked = !on && existsSync(a.watchDir) ? (a.unavailableReason?.() ?? null) : null;
+    const state = on
+      ? paused
+        ? `paused (${paused})`
+        : "capturing"
+      : (blocked ?? "not installed");
     console.log(`  ${mark} ${a.label.padEnd(14)} ${dim(state)}`);
   }
 }

@@ -5,6 +5,7 @@ import { DaemonDb } from "./db.js";
 import { isCaptureHold } from "./queue-error.js";
 import { recordCaptureStall, recordCaptureResumed } from "./status.js";
 import type { OnMessages, LineParser, HostAdapter } from "./types.js";
+import { readZstdLines, zstdDecoder } from "./zstd-frames.js";
 
 /**
  * How long a file waits to be read again after daemon.db couldn't queue its
@@ -78,6 +79,8 @@ export class Watcher {
   private held = new Map<string, Hold>();
   private reading: Reading | null = null;
   private stopped = false;
+  private isTranscript: (filePath: string) => boolean;
+  private supersedes: (filePath: string) => string[];
   readonly host: string;
 
   constructor(db: DaemonDb, onMessages: OnMessages, adapter: HostAdapter) {
@@ -90,14 +93,18 @@ export class Watcher {
     });
     this.watchDir = adapter.watchDir;
     this.host = adapter.id;
+    this.isTranscript = adapter.isTranscript
+      ? (p) => adapter.isTranscript!(p)
+      : (p) => p.endsWith(".jsonl");
+    this.supersedes = adapter.supersedes ? (p) => adapter.supersedes!(p) : () => [];
   }
 
   start(): void {
     this.fsWatcher = watch(this.watchDir, {
       ignored: (path) => {
-        // Only watch .jsonl files, ignore everything else
+        // Only watch transcripts, ignore everything else
         if (path === this.watchDir) return false;
-        if (path.endsWith(".jsonl")) return false;
+        if (this.isTranscript(path)) return false;
         // Allow directories so chokidar can recurse
         try {
           return !statSync(path).isDirectory();
@@ -109,7 +116,8 @@ export class Watcher {
       ignoreInitial: false,
       awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 100 },
       // Claude nests ~2 (projects/<proj>/file); Codex nests 4
-      // (sessions/YYYY/MM/DD/file). Cover both (engram#261).
+      // (sessions/YYYY/MM/DD/file); dsh 2 (sessions/<cwd>/<id>/file).
+      // Cover all (engram#261, engram#800).
       depth: 6,
     });
 
@@ -176,7 +184,7 @@ export class Watcher {
     for (const [dir, names] of Object.entries(watched)) {
       for (const name of names) {
         const p = join(dir, name);
-        if (p.endsWith(".jsonl") && !known.has(resolve(p))) {
+        if (this.isTranscript(p) && !known.has(resolve(p))) {
           known.add(resolve(p));
           paths.push(p);
         }
@@ -186,7 +194,7 @@ export class Watcher {
   }
 
   private processFile(filePath: string, retrying = false): void {
-    if (this.stopped || !filePath.endsWith(".jsonl")) return;
+    if (this.stopped || !this.isTranscript(filePath)) return;
     // A held file is read again when its wait is over, not on every write
     // to it: a full disk would be tried again for each line the host writes.
     const hold = this.held.get(filePath);
@@ -214,10 +222,14 @@ export class Watcher {
         if (resuming && cursor.read > 0) {
           this.restoreContext(fd, filePath, cursor.read);
         }
+        // Its first read from the start: replay what an earlier generation
+        // of the same log already delivered (engram#800).
+        if (resuming && cursor.read === 0) this.restoreSuperseded(filePath);
 
         // Complete lines only. An unterminated last line is still being
-        // written; the next change event reads it whole.
-        const { lines, end } = readLines(fd, cursor.read, size);
+        // written; the next change event reads it whole. (A zstd log: whole
+        // frames only, for the same reason.)
+        const { lines, end } = readUnits(fd, filePath, cursor.read, size);
         this.cursors.set(filePath, cursor);
         for (const line of lines) {
           if (!line.text.trim()) continue;
@@ -332,12 +344,44 @@ export class Watcher {
    *  just before where this process starts reading. */
   private restoreContext(fd: number, filePath: string, resumeAt: number): void {
     const { headBytes, tailBytes } = this.parser.resumeContext;
+    if (isZstd(filePath)) {
+      // Frames can only be found from the start: the head's whole frames.
+      const head = readUnits(fd, filePath, 0, Math.min(resumeAt, headBytes));
+      for (const line of head.lines) {
+        this.guard(filePath, () => this.parser.restoreLine(line.text, filePath));
+      }
+      return;
+    }
     const head = readLines(fd, 0, Math.min(resumeAt, headBytes));
     const tailStart = Math.max(head.end, resumeAt - tailBytes);
     const tail = tailStart < resumeAt ? readLines(fd, tailStart, resumeAt).lines : [];
     for (const line of [...head.lines, ...tail]) {
       if (!line.text.trim()) continue;
       this.guard(filePath, () => this.parser.restoreLine(line.text, filePath));
+    }
+  }
+
+  /**
+   * Replays, through restoreLine(), what this daemon already read of the
+   * older files `filePath` supersedes, so the parser knows which of the
+   * events it repeats were delivered (engram#800).
+   */
+  private restoreSuperseded(filePath: string): void {
+    for (const older of this.supersedes(filePath)) {
+      const saved = this.db.getFileOffset(older);
+      if (saved <= 0) continue;
+      try {
+        const fd = openSync(older, "r");
+        try {
+          for (const line of readUnits(fd, older, 0, saved).lines) {
+            this.guard(older, () => this.parser.restoreLine(line.text, filePath));
+          }
+        } finally {
+          closeSync(fd);
+        }
+      } catch (err: unknown) {
+        console.error(`[engram] couldn't read ${older} before ${filePath}: ${reasonOf(err)}`);
+      }
     }
   }
 
@@ -364,6 +408,24 @@ export class Watcher {
 function reasonOf(err: unknown): string {
   if (isCaptureHold(err)) return err.reason;
   return err instanceof Error ? err.message : String(err);
+}
+
+function isZstd(filePath: string): boolean {
+  return filePath.endsWith(".jsonl.zstd");
+}
+
+/** readLines(), or for a `*.jsonl.zstd` log the lines of its complete
+ *  frames, each at its frame's offset (engram#800). */
+function readUnits(
+  fd: number,
+  filePath: string,
+  start: number,
+  end: number,
+): { lines: FileLine[]; end: number } {
+  if (!isZstd(filePath)) return readLines(fd, start, end);
+  const decode = zstdDecoder();
+  if (!decode) throw new Error(`this Node (${process.versions.node}) has no zstd decoder`);
+  return readZstdLines(fd, start, end, decode);
 }
 
 /**

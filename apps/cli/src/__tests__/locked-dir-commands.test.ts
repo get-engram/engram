@@ -335,6 +335,7 @@ describe.skipIf(HOST === "win32" || process.geteuid?.() === 0)("a ~/.engram its 
         "Hosts:",
         "  ✓ Claude Code    paused (~/.engram, see above)",
         "  · Codex CLI      not installed",
+        "  · DeepSeek (dsh) not installed",
         // It writes to the log it opened as it started.
         `Log: ${LOG_FILE}`,
       ]);
@@ -369,6 +370,7 @@ describe.skipIf(HOST === "win32" || process.geteuid?.() === 0)("a ~/.engram its 
         "Hosts:",
         "  ✓ Claude Code    capturing",
         "  · Codex CLI      not installed",
+        "  · DeepSeek (dsh) not installed",
         `Log: ${LOG_FILE}`,
       ]);
       expect(errs).toEqual([]);

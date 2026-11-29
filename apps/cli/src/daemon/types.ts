@@ -14,7 +14,8 @@ export interface SessionMeta {
   gitBranch?: string;
   projectDir: string;
   version?: string;
-  /** Host that produced the session (engram#261): "claude-code", "codex". */
+  /** Host that produced the session (engram#261): "claude-code", "codex",
+   *  "deepseek-harness" (engram#800). */
   host?: string;
   /**
    * Set when the daemon rebuilt this metadata from local state because the
@@ -76,9 +77,10 @@ export interface LineParser {
   readonly resumeContext: { headBytes: number; tailBytes: number };
   /**
    * Rebuild per-file state from a line an earlier process already handled
-   * (e.g. which session a file belongs to). Never emits.
+   * (e.g. which session a file belongs to). Never emits. `offset` is where
+   * the line starts in its file.
    */
-  restoreLine(line: string, filePath: string): void;
+  restoreLine(line: string, filePath: string, offset?: number): void;
 }
 
 /**
@@ -97,6 +99,18 @@ export interface HostAdapter {
   available(): boolean;
   /** Build a parser bound to this sync callback. */
   createParser(onMessages: OnMessages): LineParser;
+  /**
+   * Which files under watchDir are transcripts. Default: `*.jsonl`. A
+   * `*.jsonl.zstd` transcript is read as concatenated zstd frames.
+   */
+  isTranscript?(filePath: string): boolean;
+  /**
+   * Older files whose events `filePath` repeats (engram#800: a dsh format
+   * migration writes the whole log again as a new generation). Before the
+   * watcher reads such a file from the start, it replays through
+   * restoreLine() what this daemon already read of these.
+   */
+  supersedes?(filePath: string): string[];
 }
 
 /** Row from the pending_messages table. */

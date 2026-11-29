@@ -104,11 +104,12 @@ import {
  *  is captured, e.g. the daemon runs without a key (engram#594). */
 function printHostStatus(paused?: string): void {
   console.log(`${dim("Hosts:")}`);
+  const width = Math.max(...ALL_ADAPTERS.map((a) => a.label.length));
   for (const a of ALL_ADAPTERS) {
     const on = a.available();
     const mark = on ? "✓" : "·";
     const state = on ? (paused ? `paused (${paused})` : "capturing") : "not installed";
-    console.log(`  ${mark} ${a.label.padEnd(14)} ${dim(state)}`);
+    console.log(`  ${mark} ${a.label.padEnd(width)} ${dim(state)}`);
   }
 }
 

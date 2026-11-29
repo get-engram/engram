@@ -331,7 +331,7 @@ describe.skipIf(HOST === "win32" || process.geteuid?.() === 0)("a config.json th
       daemonRunning();
       await daemonStatus();
       expect(out[0]).toBe(`Status: running (pid ${process.pid})`);
-      expect(out).toContain("  ✓ Claude Code    paused (config.json, see below)");
+      expect(out).toContain("  ✓ Claude Code      paused (config.json, see below)");
       expect(out.filter((l) => l.includes("WARNING"))).toEqual([`  WARNING: ~/.engram/config.json isn't valid JSON, ${WAITS}`]);
       const said = out.join("\n");
       expect(said).not.toContain("Signed out");
@@ -352,7 +352,7 @@ describe.skipIf(HOST === "win32" || process.geteuid?.() === 0)("a config.json th
       );
       daemonRunning();
       await daemonStatus();
-      expect(out).toContain("  ✓ Claude Code    paused (config.json, see below)");
+      expect(out).toContain("  ✓ Claude Code      paused (config.json, see below)");
       expect(out.filter((l) => l.includes("WARNING"))).toEqual([`  WARNING: ~/.engram/config.json isn't valid JSON, ${WAITS}`]);
       const said = out.join("\n");
       expect(said).not.toContain("reads fine");

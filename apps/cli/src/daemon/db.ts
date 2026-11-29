@@ -1079,5 +1079,8 @@ export function recoveredSessionMeta(
   if (normalized && /(^|\/)rollout-[^/]*\.jsonl$/.test(normalized)) {
     return { sessionId, projectDir: "", host: "codex", recovered: true };
   }
+  if (normalized && /\/sessions\/[^/]+\/[^/]+\/session(\.v\d+)?\.jsonl(\.zstd)?$/.test(normalized)) {
+    return { sessionId, projectDir: "", host: "deepseek-harness", recovered: true };
+  }
   return unknownSessionMeta(sessionId);
 }

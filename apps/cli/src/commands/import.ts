@@ -6,6 +6,7 @@ import { configForUse } from "../config-guard.js";
 import { engramCommand } from "../daemon/package-runner.js";
 import { green, dim, bold, plural } from "../output.js";
 import { boundContent } from "../message-bounds.js";
+import { attachmentNote, sizeText } from "../attachment-notes.js";
 import {
   classifyError,
   isConversationGone,
@@ -61,6 +62,8 @@ interface ChatNode {
   message?: {
     author?: { role?: string };
     content?: { content_type?: string; parts?: unknown[] };
+    /** Files uploaded with the message. */
+    metadata?: { attachments?: unknown } | null;
     create_time?: number | null;
   } | null;
 }
@@ -79,6 +82,10 @@ interface ClaudeMessage {
   sender?: string; // "human" | "assistant"
   text?: string;
   content?: Array<{ type?: string; text?: string }>;
+  /** Pasted or uploaded documents. */
+  attachments?: unknown;
+  /** Uploaded files, images among them. */
+  files?: unknown;
   created_at?: string | null;
 }
 
@@ -160,15 +167,71 @@ export function linearize(convo: ChatConversation): MessageInput[] {
     if (!m) continue;
     const role = m.author?.role;
     if (role !== "user" && role !== "assistant") continue;
-    if (m.content?.content_type !== "text") continue;
-    const text = (m.content.parts ?? [])
+    // A message with an image beside its text is "multimodal_text". Only
+    // "text" used to be read, so the typed words went with the image
+    // (engram#808).
+    const type = m.content?.content_type;
+    if (type !== "text" && type !== "multimodal_text") continue;
+    const parts = m.content?.parts ?? [];
+    const typed = parts
       .filter((p): p is string => typeof p === "string")
       .join("\n")
       .trim();
+    const text = [typed, ...chatgptNotes(parts, m.metadata?.attachments)].filter(Boolean).join("\n");
     if (!text) continue;
     out.push({ role, content: text });
   }
   return out;
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function str(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+function isImageType(v: unknown): boolean {
+  return typeof v === "string" && v.toLowerCase().startsWith("image/");
+}
+
+/**
+ * Notes for a ChatGPT message's files. Uploads are listed by name in
+ * `metadata.attachments`; an image also shows as an `image_asset_pointer`
+ * part. When the list names the files it is used alone, so an image isn't
+ * noted twice.
+ */
+function chatgptNotes(parts: readonly unknown[], attachments: unknown): string[] {
+  const listed = (Array.isArray(attachments) ? attachments : []).filter(isObject);
+  if (listed.length > 0) {
+    return listed.map((a) =>
+      attachmentNote(isImageType(a.mime_type) ? "image" : "file", [str(a.name), sizeText(a.size)]),
+    );
+  }
+  return parts
+    .filter(isObject)
+    .filter((p) => p.content_type === "image_asset_pointer")
+    .map((p) => attachmentNote("image", [sizeText(p.size_bytes)]));
+}
+
+/** Notes for a Claude message's `attachments` and `files`, each file once. */
+function claudeNotes(m: ClaudeMessage): string[] {
+  const notes: string[] = [];
+  const seen = new Set<string>();
+  for (const a of (Array.isArray(m.attachments) ? m.attachments : []).filter(isObject)) {
+    const name = str(a.file_name);
+    if (name) seen.add(name);
+    notes.push(attachmentNote("file", [name, sizeText(a.file_size)]));
+  }
+  for (const f of (Array.isArray(m.files) ? m.files : []).filter(isObject)) {
+    const name = str(f.file_name);
+    if (name && seen.has(name)) continue;
+    if (name) seen.add(name);
+    const image = f.file_kind === "image" || /\.(png|jpe?g|gif|webp|heic)$/i.test(name);
+    notes.push(attachmentNote(image ? "image" : "file", [name]));
+  }
+  return notes;
 }
 
 /** Flatten a Claude export conversation into a chronological message list. */
@@ -186,6 +249,9 @@ export function linearizeClaude(convo: ClaudeConversation): MessageInput[] {
         .join("\n")
         .trim();
     }
+    // A file the message carried leaves a note; one that held only a file
+    // used to be skipped (engram#808).
+    text = [text, ...claudeNotes(m)].filter(Boolean).join("\n");
     if (!text) continue;
     out.push({ role, content: text });
   }

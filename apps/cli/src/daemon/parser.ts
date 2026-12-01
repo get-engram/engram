@@ -1,4 +1,5 @@
 import type { ParsedMessage, SessionMeta, OnMessages, LineParser } from "./types.js";
+import { attachmentNote, base64Bytes, formatOf, sizeText } from "../attachment-notes.js";
 
 // Line types we skip entirely
 const SKIP_TYPES = new Set([
@@ -21,6 +22,8 @@ interface ContentBlock {
   /** tool_use blocks carry an id; tool_result blocks point at it. */
   id?: string;
   text?: string;
+  /** document blocks may carry one. */
+  title?: unknown;
   source?: ImageSource;
   thinking?: string;
   name?: string;
@@ -39,16 +42,30 @@ interface ContentBlock {
  */
 function describeImage(block: ContentBlock): string {
   const src = block.source ?? {};
-  const kind = (src.media_type || "image").replace(/^image\//, "").toUpperCase();
-  // base64 encodes 3 bytes per 4 chars; close enough to show scale.
-  const bytes = src.data ? Math.floor((src.data.length * 3) / 4) : 0;
-  const size = bytes >= 1_048_576
-    ? `${(bytes / 1_048_576).toFixed(1)} MB`
-    : bytes >= 1024
-      ? `${Math.round(bytes / 1024)} KB`
-      : bytes > 0 ? `${bytes} B` : "";
   const where = src.url ? ` ${src.url}` : "";
-  return `[image attached: ${kind}${size ? `, ${size}` : ""}${where}]`;
+  const note = attachmentNote("image", [
+    formatOf(src.media_type) || "IMAGE",
+    sizeText(base64Bytes(src.data)),
+  ]);
+  return where ? `${note.slice(0, -1)}${where}]` : note;
+}
+
+/**
+ * A document block (a PDF, most often) gets the same treatment: a note with
+ * its title, type and size. Before engram#808 the block had no branch and
+ * left no trace. A plain-text document's `data` is the text itself, not
+ * base64, so its length is its size.
+ */
+function describeDocument(block: ContentBlock): string {
+  const src = block.source ?? {};
+  const bytes = src.type === "text"
+    ? (typeof src.data === "string" ? src.data.length : 0)
+    : base64Bytes(src.data);
+  return attachmentNote("file", [
+    typeof block.title === "string" ? block.title : "",
+    formatOf(src.media_type),
+    sizeText(bytes),
+  ]);
 }
 
 /**
@@ -280,6 +297,8 @@ export class Parser implements LineParser {
         parts.push(block.text);
       } else if (block.type === "image") {
         parts.push(describeImage(block));
+      } else if (block.type === "document") {
+        parts.push(describeDocument(block));
       } else if (block.type === "tool_result") {
         let withheld = false;
         if (block.tool_use_id && this.secretToolIds.has(block.tool_use_id)) {

@@ -41,6 +41,7 @@ const SCOPED_TABLES = [
   "conversation_tags",
   "conversation_chunks",
   "secrets_vault",
+  "reindex_kept",
 ];
 
 function recording(db: D1Database): { db: D1Database; sql: string[] } {
@@ -152,6 +153,7 @@ describe("conversation-scoped statements seek the conversation (engram#559)", ()
       "UPDATE conversation_tags": /SEARCH conversation_tags USING (COVERING )?INDEX sqlite_autoindex_conversation_tags_1 \(conversation_id=\?\)/,
       "UPDATE message_revisions": /SEARCH message_revisions USING (COVERING )?INDEX idx_message_revisions_conv \(conversation_id=\?\)/,
       "UPDATE secrets_vault": /SEARCH secrets_vault USING (COVERING )?INDEX idx_vault_org_conv \(organization_id=\? AND conversation_id=\?\)/,
+      "UPDATE reindex_kept": /SEARCH reindex_kept USING (COVERING )?INDEX idx_reindex_kept_conv \(conversation_id=\?\)/,
     });
   });
 

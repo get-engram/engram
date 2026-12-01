@@ -4,6 +4,7 @@ import {
   getMessagesBySequenceRange,
   messageExists,
 } from "@getengram/db";
+import { CHUNK_MAX_CHARS } from "@getengram/shared";
 import { deleteContent, loadContentOrNull } from "./content-store.js";
 import { encodeContent } from "../utils/compress.js";
 import { loadChunkTexts } from "./chunk-store.js";
@@ -105,7 +106,7 @@ interface PagedPointerRow extends PointerRow {
   rid: number;
 }
 
-interface ChunkWindow {
+export interface ChunkWindow {
   /** Id of the first piece — what the audit row names as the source. */
   id: string;
   start: number;
@@ -233,13 +234,13 @@ type WriteBack = { written: true } | { written: false; reason: string };
  *
  * Never throws. A failed write leaves the body missing, as it was.
  */
-async function writeBackBody(
+export async function writeBackBody(
   env: Env,
   organizationId: string,
   row: PointerRow,
   text: string,
   sourceChunk: string,
-  via: "scan" | "reindex",
+  via: "scan" | "reindex" | "kept",
 ): Promise<WriteBack> {
   const key = r2Key(row.id);
   const enc = row.content_encoding ?? "";
@@ -279,8 +280,8 @@ async function writeBackBody(
   await audit(
     env.DB,
     organizationId,
-    via === "scan" ? "admin" : null,
-    via === "scan" ? "admin.message.restore" : "message.restore",
+    via === "reindex" ? null : "admin",
+    via === "reindex" ? "message.restore" : "admin.message.restore",
     "message",
     row.id,
     {
@@ -292,7 +293,7 @@ async function writeBackBody(
   );
   console.log(
     `[content-integrity] restored message ${row.id} (${text.length} chars) from chunk ${sourceChunk}${
-      via === "reindex" ? " before a reindex" : ""
+      via === "reindex" ? " before a reindex" : via === "kept" ? " to apply a held-back reindex" : ""
     }`,
   );
   return { written: true };
@@ -304,29 +305,33 @@ function pieceIndex(chunkId: string): number {
   return m ? Number(m[1]) : 0;
 }
 
-async function reconstructFromChunks(
+/**
+ * The chunk text covering one sequence, one entry per window: what a window
+ * of messages, or one oversized message, was cut into.
+ *
+ * Chunks sharing a [start,end] range are the pieces of one oversized
+ * message, split by characters; in piece order they concatenate back to its
+ * `[role]: content` part. Every other range is a distinct window. A message
+ * that overflows two overlapping windows is split once for each, so its
+ * range holds the same pieces twice over (numbered on): only one run of them
+ * is its part.
+ *
+ * A window missing any piece's text would rebuild a truncated message, and a
+ * restore writes what it rebuilds, so it is left out and named in `failures`.
+ */
+export async function loadChunkWindows(
   env: Env,
   organizationId: string,
-  row: PointerRow,
-): Promise<Rebuilt> {
-  const res = await getChunkTextsCoveringSequence(
-    env.DB,
-    row.conversation_id,
-    organizationId,
-    row.sequence,
-  );
+  conversationId: string,
+  sequence: number,
+): Promise<{ windows: ChunkWindow[]; failures: string[] }> {
+  const res = await getChunkTextsCoveringSequence(env.DB, conversationId, organizationId, sequence);
   const covering = (res.results ?? []).filter(
-    (c) => c.start_sequence <= row.sequence && row.sequence <= c.end_sequence,
+    (c) => c.start_sequence <= sequence && sequence <= c.end_sequence,
   );
-  if (covering.length === 0) {
-    return { reason: "no chunk covers this message (never indexed, or its chunks were dropped)" };
-  }
   // A chunk's text is in its column, or only in R2 once moved (engram#384).
-  const texts = await loadChunkTexts(env, covering);
+  const texts = covering.length ? await loadChunkTexts(env, covering) : new Map<string, string>();
 
-  // Chunks sharing a [start,end] range are the pieces of one oversized
-  // message, split by characters; in piece order they concatenate back to
-  // its `[role]: content` part. Every other range is a distinct window.
   const byRange = new Map<string, typeof covering>();
   for (const c of covering) {
     const key = `${c.start_sequence}:${c.end_sequence}`;
@@ -338,19 +343,45 @@ async function reconstructFromChunks(
   const windows: ChunkWindow[] = [];
   for (const pieces of byRange.values()) {
     pieces.sort((a, b) => pieceIndex(a.id) - pieceIndex(b.id));
-    // A window missing any piece's text would rebuild a truncated message,
-    // and a restore writes what it rebuilds. Skip it rather than guess.
     const missing = pieces.filter((p) => !texts.has(p.id));
     if (missing.length > 0) {
       failures.push(`${pieces[0].id}: chunk text unavailable for ${missing.length} piece(s)`);
       continue;
     }
+    const run = onePass(pieces.map((p) => texts.get(p.id)!));
     windows.push({
       id: pieces[0].id,
       start: pieces[0].start_sequence,
       end: pieces[0].end_sequence,
-      text: pieces.map((p) => texts.get(p.id)!).join(""),
+      text: run.join(""),
     });
+  }
+  return { windows, failures };
+}
+
+/**
+ * The shortest run of pieces that the whole list repeats (see
+ * loadChunkWindows). A run is a whole part: it starts with a role marker,
+ * and every piece of it but the last is full length.
+ */
+function onePass(pieces: string[]): string[] {
+  for (let k = 1; k < pieces.length; k++) {
+    if (pieces.length % k !== 0) continue;
+    if (!/^\[[^\]\n]*\]: /.test(pieces[0])) break;
+    if (pieces.slice(0, k - 1).some((p) => p.length !== CHUNK_MAX_CHARS)) continue;
+    if (pieces.every((p, i) => p === pieces[i % k])) return pieces.slice(0, k);
+  }
+  return pieces;
+}
+
+async function reconstructFromChunks(
+  env: Env,
+  organizationId: string,
+  row: PointerRow,
+): Promise<Rebuilt> {
+  const { windows, failures } = await loadChunkWindows(env, organizationId, row.conversation_id, row.sequence);
+  if (windows.length === 0 && failures.length === 0) {
+    return { reason: "no chunk covers this message (never indexed, or its chunks were dropped)" };
   }
   // Fewest neighbours first: a narrow window has the least that can fail.
   windows.sort((a, b) => a.end - a.start - (b.end - b.start));

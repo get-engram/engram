@@ -16,6 +16,7 @@ import {
   SCAN_BATCH_DEFAULT,
   SCAN_BATCH_MAX,
 } from "../services/content-integrity.js";
+import { runReindexKept } from "../services/reindex-kept.js";
 import { purgeDeletedOrganizations } from "../cron/purge-deleted.js";
 import { pruneExpiredOAuthTokens } from "../cron/prune-oauth-tokens.js";
 import { enforceAuditRetention, AUDIT_RETENTION_DAYS } from "../cron/audit-retention.js";
@@ -1918,6 +1919,34 @@ admin.post("/content-integrity", async (c) => {
   return c.json({
     ...result,
     ...(result.done ? {} : { hint: `POST /admin/content-integrity?${next.toString()}` }),
+  });
+});
+
+// POST /admin/reindex-kept?org=…[&conversation=…][&after=…][&apply=1] —
+// reindexes held back to keep a missing body's words (engram#575), from
+// reindex_kept. Report-only by default: says, per conversation, whether the
+// windows can be reindexed now ("ready"), whether the missing bodies line
+// up with exactly one reading of the kept chunks ("restorable"), or why
+// not ("needs_decision"). With apply=1 it writes those bodies back
+// (create-only), reindexes, and resolves the records. Unmetered.
+admin.post("/reindex-kept", async (c) => {
+  const organizationId = c.req.query("org");
+  if (!organizationId) return c.json({ error: "org is required" }, 400);
+  const conversationId = c.req.query("conversation") || undefined;
+  const after = c.req.query("after") || undefined;
+  const applyRaw = c.req.query("apply");
+  const apply = applyRaw === "1" || applyRaw === "true";
+
+  const result = await runReindexKept(c.env, { organizationId, conversationId, after, apply });
+
+  const next = new URLSearchParams({ org: organizationId });
+  if (conversationId) next.set("conversation", conversationId);
+  if (result.next_after !== null) next.set("after", result.next_after);
+  if (apply) next.set("apply", "1");
+  return c.json({
+    apply,
+    ...result,
+    ...(result.next_after === null ? {} : { hint: `POST /admin/reindex-kept?${next.toString()}` }),
   });
 });
 

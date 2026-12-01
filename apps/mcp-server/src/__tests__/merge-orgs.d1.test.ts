@@ -5,6 +5,7 @@ import {
   getNamedSecret,
   getVaultEntriesByConversation,
   insertConversation,
+  insertReindexKept,
   insertVaultEntries,
   listConversations,
   listMessageRevisions,
@@ -137,6 +138,7 @@ describe("org merge then purge (engram#562), against real SQLite and R2", () => 
     tags: 0,
     revisions: 0,
     vault: 0,
+    kept: 0,
     named_secrets: 0,
   };
 
@@ -167,6 +169,18 @@ describe("org merge then purge (engram#562), against real SQLite and R2", () => 
         expiresAt: null,
       },
     ]);
+    // A reindex held back to keep a missing body's words (engram#575).
+    await insertReindexKept(db, {
+      id: "rk_m1",
+      organizationId: "org_src",
+      conversationId: "conv_m",
+      trigger: "delete",
+      messageId: "msg_gone",
+      sequence: 5,
+      role: "user",
+      unreadable: [saved[2].id],
+      keptChunks: ["chk_m"],
+    });
     const secret = (id: string, org: string, name: string, value: string) =>
       upsertNamedSecret(db, { id, organizationId: org, name, encryptedValue: value, iv: "iv", secretType: "token" });
     await secret("ns_1", "org_src", "ONLY_ON_SOURCE", "src-only");
@@ -190,6 +204,7 @@ describe("org merge then purge (engram#562), against real SQLite and R2", () => 
       tags: 2,
       revisions: 1,
       vault: 1,
+      kept: 1,
       named_secrets: 2,
       pending: 1,
       private_to_seats: 0,
@@ -207,6 +222,7 @@ describe("org merge then purge (engram#562), against real SQLite and R2", () => 
       tags: 2,
       revisions: 1,
       vault: 1,
+      kept: 1,
       named_secrets: 1,
     });
     expect(first.done).toBe(true);

@@ -33,6 +33,7 @@ import {
   getR2MessageIdsByConversation,
 
   insertMessageRevision,
+  insertReindexKept,
   nextRevisionNumber,
   getR2RevisionIdsByMessage,
   getR2RevisionIdsByConversation,
@@ -657,7 +658,9 @@ export async function updateMessage(
   // Rebuild the affected slice of the search index — planned above, before
   // the write, so the budget could refuse first.
   try {
-    if (plan.kept) await noteKept(env, organizationId, conversationId, "edit", messageId, plan.kept);
+    if (plan.kept) {
+      await noteKept(env, organizationId, conversationId, "edit", existing, plan.kept);
+    }
     await applyReindex(env, conversationId, organizationId, plan);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -692,7 +695,7 @@ interface ReindexPlan {
   previous?: string | null;
 }
 
-interface KeptWindow {
+export interface KeptWindow {
   /** The chunks left in place. */
   chunks: string[];
   /** Messages whose stored body could not be read or rebuilt. */
@@ -896,18 +899,22 @@ async function restoreOne(
 
 /**
  * A window's reindex was not applied because a body in it could not be read
- * or rebuilt (engram#572). Logged, and recorded in the audit log, which
- * outlives Workers logs: each one is a window whose search is stale, and the
- * messages it names need their bodies restored.
+ * or rebuilt (engram#572). Logged, recorded in the audit log, and kept in
+ * reindex_kept until POST /admin/reindex-kept applies it (engram#575): the
+ * audit log keeps 90 days, and each one is a window whose search is stale,
+ * still finding a deleted message's text, until it is reindexed.
+ *
+ * Never throws: the edit or delete has already been written.
  */
 async function noteKept(
   env: Env,
   organizationId: string,
   conversationId: string,
   trigger: "edit" | "delete",
-  messageId: string,
+  message: Record<string, unknown> & { sequence: number },
   kept: KeptWindow
 ): Promise<void> {
+  const messageId = message.id as string;
   console.error(
     `[reindex] kept ${kept.chunks.length} chunk(s) of ${conversationId} after the ${trigger} of ${messageId}: no readable body for ${kept.unreadable.join(", ")}, and those chunks may be the last copy of its words`
   );
@@ -917,6 +924,45 @@ async function noteKept(
     unreadable: kept.unreadable,
     kept_chunks: kept.chunks,
   });
+  try {
+    await insertReindexKept(env.DB, {
+      id: generateId("rk"),
+      organizationId,
+      conversationId,
+      trigger,
+      messageId,
+      sequence: message.sequence,
+      role: message.role as string,
+      unreadable: kept.unreadable,
+      keptChunks: kept.chunks,
+    });
+  } catch (err) {
+    console.error(
+      `[reindex] recording the kept window of ${conversationId} failed; the audit log still has it: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+}
+
+/**
+ * Plan the window around `sequence` again, without rebuilding anything, and
+ * apply it unless it is still kept (engram#575); `dryRun` only plans.
+ * Unmetered: an internal catch-up of a reindex the user already paid for
+ * with the edit or delete.
+ */
+export async function reapplyKeptWindow(
+  env: Env,
+  organizationId: string,
+  conversationId: string,
+  sequence: number,
+  opts: { dryRun?: boolean } = {}
+): Promise<{ state: "applied" | "ready"; chunks: number } | { state: "kept"; kept: KeptWindow }> {
+  const plan = await planReindex(env, conversationId, organizationId, sequence, { repair: false });
+  if (plan.kept) return { state: "kept", kept: plan.kept };
+  if (opts.dryRun) return { state: "ready", chunks: plan.chunks.length };
+  await applyReindex(env, conversationId, organizationId, plan);
+  return { state: "applied", chunks: plan.chunks.length };
 }
 
 /**
@@ -1170,7 +1216,9 @@ export async function deleteMessage(
     // the chunks that hold it are the last copy of another message's words
     // (engram#572). Losing that message is the worse failure; this one is
     // in the audit log and can be fixed.
-    if (plan.kept) await noteKept(env, organizationId, conversationId, "delete", messageId, plan.kept);
+    if (plan.kept) {
+      await noteKept(env, organizationId, conversationId, "delete", existing, plan.kept);
+    }
     const indexCheck = await meterReindex(env, organizationId, viewer, plan);
     if (!indexCheck.allowed) {
       // Deletes are never refused. Past the budget the stale chunks still

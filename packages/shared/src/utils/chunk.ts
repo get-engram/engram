@@ -10,6 +10,8 @@ const STRIDE = 3;
 const CHARS_PER_TOKEN = 4;
 const MAX_TOKENS = 480;
 const MAX_CHARS = MAX_TOKENS * CHARS_PER_TOKEN; // ~1920
+/** The length of every piece of a hard-split message but its last. */
+export const CHUNK_MAX_CHARS = MAX_CHARS;
 
 export interface ChunkResult {
   text: string;

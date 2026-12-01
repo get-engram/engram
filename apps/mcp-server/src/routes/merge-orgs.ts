@@ -94,6 +94,7 @@ async function moveConversation(
   tags: number;
   revisions: number;
   vault: number;
+  kept: number;
 }> {
   // --- 1. chunks -----------------------------------------------------------
   // Read before repointing: we need chunk_text and fts_rowid to rebuild the
@@ -230,6 +231,10 @@ async function moveConversation(
     env.DB.prepare(
       "UPDATE secrets_vault SET organization_id = ? WHERE conversation_id = ? AND organization_id = ?",
     ).bind(toOrg, conversationId, fromOrg),
+    // Held-back reindexes (engram#575): the target's admin applies them.
+    env.DB.prepare(
+      "UPDATE reindex_kept INDEXED BY idx_reindex_kept_conv SET organization_id = ? WHERE conversation_id = ? AND organization_id = ?",
+    ).bind(toOrg, conversationId, fromOrg),
     // The conversation header, last (see the ordering note above).
     env.DB.prepare(
       "UPDATE conversations SET organization_id = ? WHERE id = ? AND organization_id = ?",
@@ -245,6 +250,7 @@ async function moveConversation(
     tags: changes(1),
     revisions: changes(2),
     vault: changes(3),
+    kept: changes(4),
   };
 }
 
@@ -286,9 +292,10 @@ async function sourceLeftovers(env: Env, orgId: string) {
        (SELECT COUNT(*) FROM conversation_tags   WHERE organization_id = ?) AS tags,
        (SELECT COUNT(*) FROM message_revisions   WHERE organization_id = ?) AS revisions,
        (SELECT COUNT(*) FROM secrets_vault       WHERE organization_id = ?) AS vault,
+       (SELECT COUNT(*) FROM reindex_kept        WHERE organization_id = ?) AS kept,
        (SELECT COUNT(*) FROM named_secrets       WHERE organization_id = ?) AS named_secrets`,
   )
-    .bind(orgId, orgId, orgId, orgId, orgId, orgId, orgId)
+    .bind(orgId, orgId, orgId, orgId, orgId, orgId, orgId, orgId)
     .first<{
       conversations: number;
       messages: number;
@@ -296,6 +303,7 @@ async function sourceLeftovers(env: Env, orgId: string) {
       tags: number;
       revisions: number;
       vault: number;
+      kept: number;
       named_secrets: number;
     }>();
   return (
@@ -306,6 +314,7 @@ async function sourceLeftovers(env: Env, orgId: string) {
       tags: 0,
       revisions: 0,
       vault: 0,
+      kept: 0,
       named_secrets: 0,
     }
   );
@@ -432,6 +441,7 @@ mergeOrgs.post("/merge-orgs", async (c) => {
     tags: 0,
     revisions: 0,
     vault: 0,
+    kept: 0,
     named_secrets: 0,
   };
   const failures: Array<{ conversation_id: string; error: string }> = [];
@@ -446,6 +456,7 @@ mergeOrgs.post("/merge-orgs", async (c) => {
       moved.tags += r.tags;
       moved.revisions += r.revisions;
       moved.vault += r.vault;
+      moved.kept += r.kept;
     } catch (err) {
       // Keep going: one bad conversation must not strand the other 114. It
       // stays on the source org, so the next call retries it.

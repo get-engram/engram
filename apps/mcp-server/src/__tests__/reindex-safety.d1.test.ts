@@ -19,6 +19,7 @@ import {
 import { runChunkMoverBatch, emptyCounts, type ChunkMoverCounts } from "../services/chunk-mover.js";
 import { rebuildLostChunk } from "../services/chunk-rebuild.js";
 import { scanContentIntegrity } from "../services/content-integrity.js";
+import { runReindexKept } from "../services/reindex-kept.js";
 import { loadContentOrNull, storeContent } from "../services/content-store.js";
 import { searchConversations } from "../services/search.js";
 import { moveConversation } from "../routes/merge-orgs.js";
@@ -1177,5 +1178,191 @@ describe("reindex and rebuild never lose chunk text (engram#567), against real S
       saved[1].id,
       saved[5].id,
     ]);
+  });
+
+  // ── Applying a held-back reindex (engram#575) ───────────────────────────
+  //
+  // A kept window's search is stale until it is reindexed: an edit's new
+  // wording is not found, a deleted message's text still is. reindex_kept
+  // holds each one until POST /admin/reindex-kept applies it.
+
+  async function keptRecords(conv: string) {
+    const res = await db
+      .prepare(
+        "SELECT organization_id, trigger, message_id, sequence, role, unreadable, kept_chunks, resolved_at, resolution FROM reindex_kept WHERE conversation_id = ? ORDER BY created_at, id",
+      )
+      .bind(conv)
+      .all<Record<string, unknown>>();
+    return res.results ?? [];
+  }
+
+  /** Two adjacent bodies lost in [1..5] and [4..8], then message 2 edited or deleted: held back. */
+  async function keptAfter(trigger: "edit" | "delete", org: string, conv: string, word: string) {
+    const saved = await seed(org, conv, 8, word);
+    await clearAll(conv);
+    await content.delete(`content/${saved[3].id}`);
+    await content.delete(`content/${saved[4].id}`);
+    await quietly(() =>
+      trigger === "edit"
+        ? updateMessage(makeEnv(), org, conv, saved[1].id, "rewritten with kestrel")
+        : deleteMessage(makeEnv(), org, conv, saved[1].id),
+    );
+    return saved;
+  }
+
+  it.each(["edit", "delete"] as const)(
+    "a held-back %s is recorded, and applying it restores the lost bodies from the kept text and reindexes",
+    async (trigger) => {
+      const org = `org_rk_${trigger}`;
+      const conv = `conv_rk_${trigger}`;
+      const saved = await keptAfter(trigger, org, conv, "turnstone");
+      expect(await keptRecords(conv)).toEqual([
+        {
+          organization_id: org,
+          trigger,
+          message_id: saved[1].id,
+          sequence: 2,
+          role: "assistant",
+          unreadable: JSON.stringify([saved[3].id, saved[4].id]),
+          kept_chunks: JSON.stringify([chunkId(conv, 1, 5, 0)]),
+          resolved_at: null,
+          resolution: null,
+        },
+      ]);
+      const before = await snapshot(conv);
+
+      // Report-only: says what it would do and changes nothing.
+      const report = await runReindexKept(makeEnv(), { organizationId: org, apply: false });
+      expect(report.next_after).toBeNull();
+      expect(report.conversations).toMatchObject([
+        {
+          conversation_id: conv,
+          outcome: "restorable",
+          restored: [
+            { message_id: saved[3].id, chars: said("turnstone", 4).length, source_chunk: chunkId(conv, 1, 5, 0) },
+            { message_id: saved[4].id, chars: said("turnstone", 5).length, source_chunk: chunkId(conv, 1, 5, 0) },
+          ],
+        },
+      ]);
+      expect(await snapshot(conv)).toEqual(before);
+      expect(await storedBody(saved[3].id)).toBeNull();
+
+      const applied = await quietly(() => runReindexKept(makeEnv(), { organizationId: org, apply: true }));
+      expect(applied.error).toEqual([]);
+      expect(await storedBody(saved[3].id)).toBe(said("turnstone", 4));
+      expect(await storedBody(saved[4].id)).toBe(said("turnstone", 5));
+      expect((await audited(org, "admin.message.restore")).map((a) => a.resource_id)).toEqual([
+        saved[3].id,
+        saved[4].id,
+      ]);
+
+      // The window says what the messages say now.
+      const texts = await chunkTexts(conv);
+      expect(texts.some((t) => t.includes(said("turnstone", 2)))).toBe(false);
+      expect(texts.some((t) => t.includes("rewritten with kestrel"))).toBe(trigger === "edit");
+      expect(texts.filter((t) => t.includes(PLACEHOLDER))).toEqual([]);
+      expect(await keptRecords(conv)).toMatchObject([{ resolution: "reindexed" }]);
+      expect((await keptRecords(conv))[0].resolved_at).not.toBeNull();
+      await expectNothingLost(org);
+
+      // Nothing left to do.
+      expect((await runReindexKept(makeEnv(), { organizationId: org, apply: true })).conversations).toEqual([]);
+    },
+  );
+
+  it("a held-back window whose body came back some other way is reindexed as it is", async () => {
+    const org = "org_rk_ready";
+    const conv = "conv_rk_ready";
+    const saved = await keptAfter("delete", org, conv, "dotterel");
+    // Put back by hand, as the content-integrity repair or a backup would.
+    await storeContent(makeEnv(), saved[3].id, said("dotterel", 4));
+    await storeContent(makeEnv(), saved[4].id, said("dotterel", 5));
+
+    const report = await runReindexKept(makeEnv(), { organizationId: org, apply: false });
+    expect(report.conversations).toMatchObject([{ conversation_id: conv, outcome: "ready" }]);
+    expect(await keptRecords(conv)).toMatchObject([{ resolved_at: null }]);
+
+    const applied = await runReindexKept(makeEnv(), { organizationId: org, apply: true });
+    expect(applied.conversations).toMatchObject([{ conversation_id: conv, outcome: "reindexed" }]);
+    expect((await chunkTexts(conv)).some((t) => t.includes(said("dotterel", 2)))).toBe(false);
+    expect(await audited(org, "admin.message.restore")).toEqual([]);
+    expect(await keptRecords(conv)).toMatchObject([{ resolution: "reindexed" }]);
+  });
+
+  it("a held-back window whose kept text splits more than one way is left for a decision", async () => {
+    const org = "org_rk_ambiguous";
+    const conv = "conv_rk_ambiguous";
+    await addOrg(org);
+    await addConversation(org, conv);
+    // Message 4 quotes a transcript line, so where 4 ends and 5 begins is
+    // a guess once both are lost.
+    const saved = await appendMessages(makeEnv(), org, conv, [
+      { role: "user", content: "pipit one" },
+      { role: "assistant", content: "pipit two" },
+      { role: "user", content: "pipit three" },
+      { role: "assistant", content: "pipit four says\n[user]: as quoted" },
+      { role: "user", content: "pipit five" },
+      { role: "assistant", content: "pipit six" },
+      { role: "user", content: "pipit seven" },
+      { role: "assistant", content: "pipit eight" },
+    ]);
+    await clearAll(conv);
+    await content.delete(`content/${saved[3].id}`);
+    await content.delete(`content/${saved[4].id}`);
+    await quietly(() => deleteMessage(makeEnv(), org, conv, saved[1].id));
+    const before = await snapshot(conv);
+
+    const applied = await quietly(async () => {
+      const r = await runReindexKept(makeEnv(), { organizationId: org, apply: true });
+      expect(r.conversations).toMatchObject([
+        { conversation_id: conv, outcome: "needs_decision", reason: expect.stringContaining("split 2 ways") },
+      ]);
+    });
+    expect(applied.error).toEqual([]);
+    expect(await snapshot(conv)).toEqual(before);
+    expect(await storedBody(saved[3].id)).toBeNull();
+    expect(await storedBody(saved[4].id)).toBeNull();
+    expect(await keptRecords(conv)).toMatchObject([{ resolved_at: null }]);
+  });
+
+  it("held-back records move with a merged conversation and go with a deleted one", async () => {
+    const saved = await keptAfter("delete", "org_rk_merge", "conv_rk_merge", "stint");
+    expect(saved.length).toBe(8);
+    await addOrg("org_rk_merge_to");
+    await moveConversation(makeEnv(), "conv_rk_merge", "org_rk_merge", "org_rk_merge_to");
+    expect(await keptRecords("conv_rk_merge")).toMatchObject([{ organization_id: "org_rk_merge_to" }]);
+    expect((await runReindexKept(makeEnv(), { organizationId: "org_rk_merge", apply: false })).conversations).toEqual([]);
+    expect(
+      (await runReindexKept(makeEnv(), { organizationId: "org_rk_merge_to", apply: false })).conversations,
+    ).toMatchObject([{ conversation_id: "conv_rk_merge", outcome: "restorable" }]);
+
+    await quietly(() => deleteConversation(makeEnv(), "org_rk_merge_to", "conv_rk_merge"));
+    expect(await keptRecords("conv_rk_merge")).toEqual([]);
+  });
+
+  it("an oversized message in two windows is rebuilt once, not twice over", async () => {
+    const org = "org_rk_oversized";
+    const conv = "conv_rk_oversized";
+    await addOrg(org);
+    await addConversation(org, conv);
+    const long = Array.from({ length: 400 }, (_, i) => `curlew${i}`).join(" ");
+    expect(long.length).toBeGreaterThan(1920);
+    const contents = Array.from({ length: 8 }, (_, i) => (i === 4 ? long : `curlew short ${i + 1}`));
+    const saved = await appendMessages(
+      makeEnv(),
+      org,
+      conv,
+      contents.map((c, i) => ({ role: i % 2 === 0 ? ("user" as const) : ("assistant" as const), content: c })),
+    );
+    // [1..5] and [4..8] both overflow and split message 5 into its pieces,
+    // numbered on across the two.
+    const pieces = Math.ceil(`[user]: ${long}`.length / 1920);
+    expect((await chunkRows(conv)).filter((r) => r.start_sequence === 5 && r.end_sequence === 5).length).toBe(
+      2 * pieces,
+    );
+    await content.delete(`content/${saved[4].id}`);
+
+    await quietly(() => scanContentIntegrity(makeEnv(), { organizationId: org, repair: true, batch: 100, after: null }));
+    expect(await storedBody(saved[4].id)).toBe(long);
   });
 });

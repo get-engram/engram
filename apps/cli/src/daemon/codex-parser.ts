@@ -1,4 +1,5 @@
 import type { LineParser, OnMessages, SessionMeta, ParsedMessage } from "./types.js";
+import { attachmentNote, dataUrlDetails, sizeText } from "../attachment-notes.js";
 
 // Codex writes one complete JSON object per line to
 // ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl. Unlike Claude Code
@@ -15,13 +16,19 @@ interface RolloutLine {
   payload?: {
     type?: string; // for response_item: "message"
     role?: string; // user | assistant | developer | tool
-    content?: Array<{ text?: string; input_text?: string }>;
+    content?: Array<{ type?: string; text?: string; input_text?: string; image_url?: unknown }>;
     session_id?: string;
     id?: string;
     cwd?: string;
     /** session_meta: the first record that is the subagent's own. */
     subagent_history_start_ordinal?: unknown;
   };
+}
+
+/** The note for an image item: its format and size when it is inline data. */
+function imageNote(item: { image_url?: unknown }): string {
+  const data = dataUrlDetails(item.image_url);
+  return attachmentNote("image", data ? [data.format, sizeText(data.bytes)] : []);
 }
 
 // Codex injects its own context blocks as "user" messages — skip them.
@@ -91,11 +98,17 @@ export class CodexParser implements LineParser {
     if (role !== "user" && role !== "assistant") return; // skip developer/system/tool
     if (inherited(data, state)) return;
 
-    const text = (p.content ?? [])
+    const typed = (p.content ?? [])
       .map((c) => c.text ?? c.input_text ?? "")
       .join("")
       .trim();
-    if (!text || CONTEXT_PREFIX.test(text)) return;
+    if (CONTEXT_PREFIX.test(typed)) return;
+    // An image the user attached leaves a note, as it does for Claude Code
+    // (engram#808). Before, it was dropped, and a message that was only an
+    // image was skipped.
+    const notes = (p.content ?? []).filter((c) => c.type === "input_image").map(imageNote);
+    const text = [typed, ...notes].filter(Boolean).join("\n");
+    if (!text) return;
 
     // The rollout filename's uuid is the last resort: a resumed read gets
     // the file's session_meta replayed first (restoreLine), so this is only

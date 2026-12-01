@@ -13,3 +13,8 @@ docs/launch/
 supabase/.temp/
 mcpb/node_modules/
 mcpb/*.mcpb
+
+# Stripe Projects CLI: catalog cache, state and vault
+.projects/
+.env.*
+!.env.example

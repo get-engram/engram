@@ -2,6 +2,7 @@ import type { Context, Next } from "hono";
 import { isPaidTier } from "@getengram/shared";
 import { getOrganizationById } from "@getengram/db";
 import { timingSafeEqual } from "./auth.js";
+import { firstPartyToken } from "../services/secrets.js";
 import type { Env, AuthContext } from "../types.js";
 
 /**
@@ -28,30 +29,6 @@ export const REST_API_PAID_SINCE = Date.parse("2026-12-03T00:00:00Z");
 
 /** The header the website's server sends with a dashboard request. */
 export const FIRST_PARTY_HEADER = "X-Engram-First-Party";
-
-/** What the first-party token is an HMAC of. Mirrored in engram-web. */
-const FIRST_PARTY_MESSAGE = "engram-web:rest:v1";
-
-/**
- * The token the website shows: FIRST_PARTY_REST_SECRET as it is, or, until
- * that is set, an HMAC under ADMIN_SECRET, so the admin secret itself never
- * rides on a customer's request. Null when neither is set: nobody is
- * first-party.
- */
-export async function firstPartyToken(env: Env): Promise<string | null> {
-  if (env.FIRST_PARTY_REST_SECRET) return env.FIRST_PARTY_REST_SECRET;
-  if (!env.ADMIN_SECRET) return null;
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(env.ADMIN_SECRET),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(FIRST_PARTY_MESSAGE));
-  return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, "0")).join("");
-}
 
 /**
  * When an account was created, in ms. D1 holds both "2026-11-02 10:00:00"

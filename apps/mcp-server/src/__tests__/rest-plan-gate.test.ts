@@ -2,11 +2,11 @@ import { describe, it, expect } from "vitest";
 import { Hono } from "hono";
 import {
   restApiPlanGate,
-  firstPartyToken,
   createdAtMs,
   FIRST_PARTY_HEADER,
   REST_API_PAID_SINCE,
 } from "../middleware/rest-plan.js";
+import { firstPartyToken } from "../services/secrets.js";
 import type { Env, AuthContext } from "../types.js";
 
 type HonoEnv = { Bindings: Env; Variables: { auth: AuthContext } };

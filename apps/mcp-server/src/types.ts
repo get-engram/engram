@@ -29,7 +29,7 @@ export interface Env {
    *  ADMIN_SECRET stands in until it is set. */
   INTERNAL_CRON_SECRET?: string;
   /** What engram-web's server shows on a dashboard request to /api/v1
-   *  (middleware/rest-plan.ts). A value derived from ADMIN_SECRET stands in
+   *  (services/secrets.ts). A value derived from ADMIN_SECRET stands in
    *  until it is set. */
   FIRST_PARTY_REST_SECRET?: string;
   /** Signs the unsubscribe links in lifecycle emails. ADMIN_SECRET stands in

@@ -82,7 +82,8 @@ describe("REST API is a paid-plan feature", () => {
   it("lets the website's server act for a new Free account", async () => {
     const env = envFor(AFTER);
     const token = (await firstPartyToken(env))!;
-    expect(token).toMatch(/^[0-9a-f]{64}$/);
+    // engram-web derives the same value (its first-party.test.ts pins it too).
+    expect(token).toBe("0ed1089e19037f3757031969ec0fdd8f538d969c42a747e7f6490c429392b058");
     expect(token).not.toContain(env.ADMIN_SECRET);
     expect((await get(app("free"), env, { [FIRST_PARTY_HEADER]: token })).status).toBe(200);
     expect((await get(app("free"), env, { [FIRST_PARTY_HEADER]: "guess" })).status).toBe(403);

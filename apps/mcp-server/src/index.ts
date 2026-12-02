@@ -27,6 +27,7 @@ import { memories } from "./routes/memories.js";
 import { invites } from "./routes/invites.js";
 import { v1 } from "./routes/v1.js";
 import { meterApiRequest } from "./middleware/meter.js";
+import { restApiPlanGate } from "./middleware/rest-plan.js";
 import { purgeDeletedOrganizations } from "./cron/purge-deleted.js";
 import { expireGracePeriods } from "./cron/expire-grace.js";
 import { enforceRetentionPolicies } from "./cron/retention-policy.js";
@@ -494,6 +495,9 @@ app.route("/api/memories", memories);
 
 // Public REST API (engram#287) — the six MCP memory tools as REST
 // endpoints, metered as API usage.
+// A paid-plan feature (engram#810). Ahead of the meter: a refused request is
+// not API usage.
+app.use("/api/v1/*", restApiPlanGate);
 app.use("/api/v1/*", meterApiRequest);
 app.route("/api/v1", v1);
 

@@ -116,7 +116,7 @@ Connections that use an API key also get the secrets vault tools (`resolve_vault
 
 ## REST API, CLI, and SDK
 
-- **REST API** — `https://mcp.getengram.app/api/v1`, authenticated with an API key from your dashboard. See the [API reference](https://getengram.app/docs/api-reference).
+- **REST API** — `https://mcp.getengram.app/api/v1`, authenticated with an API key from your dashboard (Pro and Team plans). See the [API reference](https://getengram.app/docs/api-reference).
 - **CLI** — `brew install get-engram/engram/engram` or `npm install -g @getengram/cli`. Store, search, and import from a terminal. See the [CLI reference](https://getengram.app/docs/cli).
 - **TypeScript SDK** — `npm install @getengram/sdk`. See the [SDK reference](https://getengram.app/docs/sdk).
 - **Secrets vault** — a separate store for passwords and API keys. Values are encrypted on your machine before upload, so the server never sees them. See [docs/vault.md](docs/vault.md).

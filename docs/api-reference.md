@@ -521,6 +521,8 @@ Common errors:
 
 Every memory operation is also available as a plain REST endpoint under `/api/v1` — same behavior, same limits, same API key — for backends, scripts, and anywhere an MCP client isn't practical. Base URL: `https://mcp.getengram.app`.
 
+The REST API is part of the Pro and Team plans. A Free account gets `403 plan_required` from `/api/v1`, with two exceptions: `GET /api/v1/export`, which every plan has, and Free accounts created before December 3, 2026, which keep the access they signed up with. The MCP server, the connected apps and the CLI work on every plan.
+
 All requests require the same `Authorization: Bearer engram_sk_live_...` header. Requests to `/mcp` and `/api/v1` count toward your monthly API usage, shown on the dashboard and in `GET /api/usage`.
 
 | Endpoint | MCP equivalent | Description |

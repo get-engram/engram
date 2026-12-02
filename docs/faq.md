@@ -76,7 +76,7 @@ The MCP transport uses Streamable HTTP, which supports server-sent events. Howev
 
 ### Can I use Engram without MCP?
 
-Yes. Every memory operation is also available as a plain REST API under `/api/v1` — same behavior, same API key — on every plan. Use it from backends, scripts, and anywhere an MCP client isn't practical. See the [API reference](./api-reference.md#rest-api).
+Yes. Every memory operation is also available as a plain REST API under `/api/v1`, with the same behavior and the same API key, on the Pro and Team plans. Use it from backends, scripts, and anywhere an MCP client isn't practical. On the Free plan, the CLI and the TypeScript SDK cover the same ground over MCP, and the export endpoint stays open. See the [API reference](./api-reference.md#rest-api).
 
 ### How do I protect secrets and credentials in my conversations?
 

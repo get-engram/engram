@@ -550,13 +550,15 @@ describe("which code reads which secret (engram#456)", () => {
       "cron/drain-content.ts": 1, // its own /admin route, through SELF
       "index.ts": 1, // the /admin routes
       "middleware/auth.ts": 1, // admin API calls
-      "services/secrets.ts": 2, // the stand-in until the new secrets are set
+      "services/secrets.ts": 3, // the stand-in until the new secrets are set
     });
   });
 
   it("the new secrets: services/secrets.ts only, where the stand-in rules live", () => {
     const readers = [...sources(ROOT)]
-      .filter((path) => /\.(INTERNAL_CRON_SECRET|UNSUBSCRIBE_HMAC_KEY(_PREVIOUS)?)\b/.test(code(path)))
+      .filter((path) =>
+        /\.(INTERNAL_CRON_SECRET|FIRST_PARTY_REST_SECRET|UNSUBSCRIBE_HMAC_KEY(_PREVIOUS)?)\b/.test(code(path)),
+      )
       .map(name);
     expect(readers).toEqual(["services/secrets.ts"]);
   });

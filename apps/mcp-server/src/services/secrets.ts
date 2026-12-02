@@ -15,6 +15,9 @@ import type { Env } from "../types.js";
  *                         routes (websiteBearer)
  *   UNSUBSCRIBE_HMAC_KEY  signs and checks unsubscribe links (lifecycleMail,
  *                         unsubscribeSigValid)
+ *   FIRST_PARTY_REST_SECRET
+ *                         what engram-web's server shows on a dashboard
+ *                         request to /api/v1 (firstPartyToken, engram#810)
  *   UNSUBSCRIBE_HMAC_KEY_PREVIOUS
  *                         the signing key before the last change, so a link
  *                         already mailed keeps working. Remove it once the
@@ -26,6 +29,10 @@ import type { Env } from "../types.js";
  * exist, and nothing changes until they do. Once UNSUBSCRIBE_HMAC_KEY is set,
  * a link signed with ADMIN_SECRET still works only through
  * UNSUBSCRIBE_HMAC_KEY_PREVIOUS, so that gets ADMIN_SECRET's value first.
+ *
+ * FIRST_PARTY_REST_SECRET has a stand-in too, but never ADMIN_SECRET as it
+ * is: that token rides on a customer's request, so until the secret is set
+ * it is an HMAC under ADMIN_SECRET, which gives nothing back.
  *
  * An empty value counts as unset.
  */
@@ -60,6 +67,22 @@ function hmacKey(key: string, usage: "sign" | "verify"): Promise<CryptoKey> {
 async function macHex(key: string, message: Uint8Array): Promise<string> {
   const mac = await crypto.subtle.sign("HMAC", await hmacKey(key, "sign"), message);
   return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** What the first-party token is an HMAC of. Mirrored in engram-web. */
+const FIRST_PARTY_MESSAGE = "engram-web:rest:v1";
+
+/**
+ * The token engram-web's server shows on a dashboard request to /api/v1
+ * (middleware/rest-plan.ts, engram#810): FIRST_PARTY_REST_SECRET as it is,
+ * or, until that is set, an HMAC under ADMIN_SECRET. Null when neither is
+ * set: nobody is first-party.
+ */
+export async function firstPartyToken(env: Env): Promise<string | null> {
+  const own = secret(env.FIRST_PARTY_REST_SECRET);
+  if (own !== null) return own;
+  const admin = secret(env.ADMIN_SECRET);
+  return admin === null ? null : macHex(admin, new TextEncoder().encode(FIRST_PARTY_MESSAGE));
 }
 
 /** What a link's signature covers: the org it opts out of lifecycle email. */

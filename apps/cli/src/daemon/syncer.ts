@@ -1013,6 +1013,22 @@ export class Syncer {
       const results = await Promise.allSettled(
         chunk.map((id) => this.flushConversation(run, id, rechecks.has(id))),
       );
+      // A send that threw before reaching the server (engram#814: preparing
+      // the batch overflowed the stack) used to vanish here: nothing logged,
+      // the queue just stopped. It is tried again at the next flush, as
+      // before (a locked daemon.db passes), but now it is logged, once for
+      // as long as it fails the same way, and shows in `engram status`.
+      results.forEach((r, j) => {
+        const kind = `send:${chunk[j]}`;
+        if (r.status === "fulfilled") {
+          this.problems.delete(kind);
+          return;
+        }
+        if (this.active !== run) return;
+        const msg = errorText(r.reason);
+        this.logProblem(kind, `[engram] send failed for ${chunk[j]} (will retry): ${msg}`);
+        recordFailure(msg, classifyError(r.reason), this.pendingCount());
+      });
       if (
         results.some(
           (r) => r.status === "rejected" || (r.value !== "sent" && r.value !== "gone"),

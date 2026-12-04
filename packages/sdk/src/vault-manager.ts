@@ -81,11 +81,11 @@ async function decrypt(
 // Simple secret type detection for named secrets
 function detectSecretType(value: string): string {
   if (/-----BEGIN\s+(RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/.test(value)) return "private_key";
-  if (/\bsk-[A-Za-z0-9]{20,}\b/.test(value)) return "api_key";
-  if (/\bsk-ant-[A-Za-z0-9_-]{20,}\b/.test(value)) return "api_key";
+  if (/\bsk-[A-Za-z0-9]{20}[A-Za-z0-9]*\b/.test(value)) return "api_key";
+  if (/\bsk-ant-[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*\b/.test(value)) return "api_key";
   if (/\bAKIA[0-9A-Z]{16}\b/.test(value)) return "api_key";
-  if (/\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/.test(value)) return "api_key";
-  if (/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/.test(value)) return "jwt";
+  if (/\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}[A-Za-z0-9]*\b/.test(value)) return "api_key";
+  if (/\beyJ[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\b/.test(value)) return "jwt";
   if (/\b(postgres|postgresql|mysql|redis|mongodb)(:\/\/|%3A%2F%2F)/i.test(value)) return "connection_string";
   if (/\b\d{3}-\d{2}-\d{4}\b/.test(value)) return "ssn";
   return "secret";

@@ -16,18 +16,25 @@ const REDACTED = "[REDACTED]";
 // alphabet" lookaround keeps the original mid-word protection (a hex run
 // inside a longer alphanumeric string still won't match) while letting `_`
 // and other separators act as token delimiters.
-const HEX_TOKEN = /(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])/g;
-const BASE64_TOKEN = /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/])/g;
+//
+// Every open-ended repeat here is written `[…]{n}[…]*`, never `[…]{n,}`
+// (engram#814): the same matches, but V8 overflows its stack on a
+// `{n,}` run of a few million characters, such as an attached file.
+// The same goes for detect.ts, the SDK's vault.ts and both copies of
+// the binary-payload stripper. (Text reaches the redactor already
+// bounded to 100,000 characters; the strippers see it whole.)
+const HEX_TOKEN = /(?<![A-Za-z0-9])[0-9a-fA-F]{32}[0-9a-fA-F]*(?![A-Za-z0-9])/g;
+const BASE64_TOKEN = /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40}[A-Za-z0-9+/]*={0,2}(?![A-Za-z0-9+/])/g;
 
 // Provider API keys — each has a distinctive prefix
 const PROVIDER_KEYS = [
   // OpenAI. Project, service-account and admin keys carry a second
   // hyphenated segment, which the legacy pattern's [A-Za-z0-9] run stopped
   // at — so the most common current format was stored verbatim (engram#455).
-  /\bsk-(proj|svcacct|admin)-[A-Za-z0-9_-]{20,}\b/g,
-  /\bsk-[A-Za-z0-9]{20,}\b/g,
+  /\bsk-(proj|svcacct|admin)-[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*\b/g,
+  /\bsk-[A-Za-z0-9]{20}[A-Za-z0-9]*\b/g,
   // Anthropic
-  /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g,
+  /\bsk-ant-[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*\b/g,
   // AWS
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bASIA[0-9A-Z]{16}\b/g,
@@ -36,37 +43,37 @@ const PROVIDER_KEYS = [
   /\bAIza[0-9A-Za-z_-]{35}\b/g,
   // Google OAuth refresh tokens (1//…) and access tokens (ya29.…). Both
   // contain '-' and '_', which keeps them out of the base64 net below.
-  /\b1\/\/[A-Za-z0-9_-]{20,}/g,
-  /\bya29\.[A-Za-z0-9_-]{30,}/g,
+  /\b1\/\/[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*/g,
+  /\bya29\.[A-Za-z0-9_-]{30}[A-Za-z0-9_-]*/g,
   // GitHub
-  /\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/g,
-  /\bgithub_pat_[A-Za-z0-9_]{30,}\b/g,
+  /\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}[A-Za-z0-9]*\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{30}[A-Za-z0-9_]*\b/g,
   // GitLab: personal, pipeline-trigger, runner, deploy, feed, service-account,
   // OAuth-app and agent tokens share one prefix convention.
-  /\bgl(pat|ptt|rt|dt|ft|soat|oas|agent)-[A-Za-z0-9_-]{20,}\b/g,
+  /\bgl(pat|ptt|rt|dt|ft|soat|oas|agent)-[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*\b/g,
   // Stripe
-  /\b[rs]k_(test|live)_[A-Za-z0-9]{10,}\b/g,
+  /\b[rs]k_(test|live)_[A-Za-z0-9]{10}[A-Za-z0-9]*\b/g,
   // Cloudflare
-  /\bcfk_[A-Za-z0-9]{30,}\b/g,
+  /\bcfk_[A-Za-z0-9]{30}[A-Za-z0-9]*\b/g,
   // Supabase
-  /\bsbp_[A-Za-z0-9]{30,}\b/g,
+  /\bsbp_[A-Za-z0-9]{30}[A-Za-z0-9]*\b/g,
   // Slack
-  /\bxox[bpras]-[A-Za-z0-9-]{10,}\b/g,
-  /\bxapp-[A-Za-z0-9-]{10,}\b/g,
+  /\bxox[bpras]-[A-Za-z0-9-]{10}[A-Za-z0-9-]*\b/g,
+  /\bxapp-[A-Za-z0-9-]{10}[A-Za-z0-9-]*\b/g,
   // Hugging Face
-  /\bhf_[A-Za-z0-9]{30,}\b/g,
+  /\bhf_[A-Za-z0-9]{30}[A-Za-z0-9]*\b/g,
   // npm
-  /\bnpm_[A-Za-z0-9]{30,}\b/g,
+  /\bnpm_[A-Za-z0-9]{30}[A-Za-z0-9]*\b/g,
   // Vercel (account/access tokens). Older Vercel tokens are bare 24-char
   // alphanumeric strings with no prefix — those are indistinguishable from
   // ordinary identifiers and are not matched here.
-  /\bvcp_[A-Za-z0-9]{20,}\b/g,
+  /\bvcp_[A-Za-z0-9]{20}[A-Za-z0-9]*\b/g,
   // Sendgrid
-  /\bSG\.[A-Za-z0-9_-]{22,}\.[A-Za-z0-9_-]{22,}\b/g,
+  /\bSG\.[A-Za-z0-9_-]{22}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{22}[A-Za-z0-9_-]*\b/g,
   // Twilio
   /\bSK[0-9a-fA-F]{32}\b/g,
   // Generic Bearer tokens on a single line
-  /Bearer\s+[A-Za-z0-9._~+/=-]{20,}/g,
+  /Bearer\s+[A-Za-z0-9._~+/=-]{20}[A-Za-z0-9._~+/=-]*/g,
 ];
 
 // Connection strings (postgres, mysql, redis, mongodb, amqp)
@@ -87,16 +94,16 @@ const PRIVATE_KEY =
 // Key=value assignments where key suggests a secret
 // Allows prefixes like DB_PASSWORD, STRIPE_SECRET, etc.
 const SECRET_ASSIGNMENT =
-  /\b\w*(password|passwd|secret|token|api_key|apikey|api[-_]?secret|private[-_]?key|access[-_]?key|auth[-_]?token|client[-_]?secret|signing[-_]?key|encryption[-_]?key|jwt[-_]?secret)\s*[:=]\s*["']?[^\s"']{8,}["']?/gi;
+  /\b\w*(password|passwd|secret|token|api_key|apikey|api[-_]?secret|private[-_]?key|access[-_]?key|auth[-_]?token|client[-_]?secret|signing[-_]?key|encryption[-_]?key|jwt[-_]?secret)\s*[:=]\s*["']?[^\s"']{8}[^\s"']*["']?/gi;
 
 // PII patterns
-const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2,}\b/gi;
+const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2}[A-Z]*\b/gi;
 const PHONE = /(\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g;
 const SSN = /\b\d{3}-\d{2}-\d{4}\b/g;
 const CREDIT_CARD = /\b(?:\d[ -]*?){13,19}\b/g;
 
 // JWTs (three base64url segments separated by dots)
-const JWT = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+const JWT = /\beyJ[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\b/g;
 
 export interface RedactResult {
   text: string;

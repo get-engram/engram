@@ -305,3 +305,12 @@ describe("the write path bounds payloads before clipping and charging (engram#38
     );
   });
 });
+
+describe("a very long base64 run (engram#814)", () => {
+  it("becomes a note without overflowing the stack", () => {
+    const run = "iVBORw0KGgo" + "Ab1+".repeat(1_500_000);
+    expect(stripBinaryPayloads(`before ${run} after`)).toMatch(
+      /^before \[image not stored: PNG, [\d.]+ MB\] after$/,
+    );
+  });
+});

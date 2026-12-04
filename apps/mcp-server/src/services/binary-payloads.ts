@@ -48,11 +48,11 @@ const SNIFF_CHARS = 16;
 // a boundary, not part of the run) and is not glued to a neighbour by "_"
 // or "-". Same alphabet and padding as the redactor's BASE64_TOKEN.
 const BASE64_RUN =
-  /(?:(?<![A-Za-z0-9+/_\\-])|(?<=\\[nrt]))[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/_-])/g;
+  /(?:(?<![A-Za-z0-9+/_\\-])|(?<=\\[nrt]))[A-Za-z0-9+/]{40}[A-Za-z0-9+/]*={0,2}(?![A-Za-z0-9+/_-])/g;
 
 // data:[<type>/<subtype>][;<param>]…;base64,<payload>
 const DATA_URL =
-  /data:(?:([a-z0-9.+-]{1,64})\/([a-z0-9.+-]{1,64}))?(?:;[a-z0-9.+=_-]{1,100}){0,4};base64,([A-Za-z0-9+/]{40,}={0,2})(?![A-Za-z0-9+/_-])/gi;
+  /data:(?:([a-z0-9.+-]{1,64})\/([a-z0-9.+-]{1,64}))?(?:;[a-z0-9.+=_-]{1,100}){0,4};base64,([A-Za-z0-9+/]{40}[A-Za-z0-9+/]*={0,2})(?![A-Za-z0-9+/_-])/gi;
 
 interface Payload {
   /** What the note calls it: "image", "PDF", "audio", "base64 data"… */

@@ -210,7 +210,7 @@ describe("ChunkMoverDO (engram#384)", () => {
   });
 
   it("before any run: status says never started, stop is a no-op, unknown paths 404", async () => {
-    expect((await call("/status")).body).toEqual({ active: false, never_started: true, alarmSet: false });
+    expect((await call("/status")).body).toEqual({ active: false, never_started: true, alarmSet: false, dailyFrom: null });
     expect((await call("/stop", { method: "POST" })).body).toEqual({ stopped: false, reason: "never started" });
     expect((await call("/nope")).status).toBe(404);
   });
@@ -660,5 +660,87 @@ describe("ChunkMoverDO (engram#384)", () => {
     const summary = vi.mocked(console.log).mock.calls.map((c) => String(c[0])).join("\n");
     expect(summary).toContain("scanned=1100");
     expect(summary).not.toContain("NaN");
+  });
+
+  describe("the nightly clear (engram#820)", () => {
+    const daily = () => call("/daily", { method: "POST" });
+    const dailyFrom = async () => (await call("/status")).body.dailyFrom;
+
+    /** A clear across every organization from `from` that reaches its ceiling. */
+    async function finishAllOrgClear(from: number, top: number) {
+      mover = clearMover(top);
+      await start({ mode: "clear", maxClears: 1_000_000, start: from });
+      clear.mockResolvedValueOnce(page({ scanned: 10, cleared: 10, nextAfter: top, done: true }));
+      await fire();
+      expect(fs.saved()).toMatchObject({ active: false, stoppedReason: "finished" });
+    }
+
+    it("starts nothing before a clear across every organization has finished", async () => {
+      mover = clearMover(9_000);
+      expect((await daily()).body).toEqual({
+        started: false,
+        reason: "no clear across every organization has finished yet",
+      });
+      expect(await dailyFrom()).toBeNull();
+      expect(fs.alarmAt()).toBeNull();
+    });
+
+    it("a clear of one organization, or one stopped at its cap, does not set where the nightly clear starts", async () => {
+      mover = clearMover(9_000);
+      await start({ mode: "clear", maxClears: 1_000, org: "org_1" });
+      clear.mockResolvedValueOnce(page({ scanned: 5, cleared: 5, nextAfter: 9_000, done: true }));
+      await fire();
+      expect(await dailyFrom()).toBeNull();
+
+      await start({ mode: "clear", maxClears: 5 });
+      clear.mockResolvedValueOnce(page({ scanned: 5, cleared: 5, nextAfter: 400 }));
+      await fire();
+      expect(fs.saved()!.stoppedReason).toMatch(/^clear cap/);
+      expect(await dailyFrom()).toBeNull();
+      expect((await daily()).body.started).toBe(false);
+    });
+
+    it("after a full clear, starts a capped clear across every organization from that clear's ceiling", async () => {
+      await finishAllOrgClear(1_000, 9_000);
+      expect(await dailyFrom()).toBe(9_000);
+
+      mover = clearMover(9_800);
+      const started = await daily();
+      expect(started.status).toBe(200);
+      expect(started.body).toMatchObject({ started: true, mode: "clear", org: null, cur: 9_000, upto: 9_800, maxClears: 300_000 });
+      expect(fs.alarmAt()).not.toBeNull();
+
+      // When it reaches its own ceiling, the next night starts from there.
+      clear.mockResolvedValueOnce(page({ scanned: 8, cleared: 8, nextAfter: 9_800, done: true }));
+      await fire();
+      expect(clear.mock.calls.at(-1)![1]).toEqual({ after: 9_000, upto: 9_800, org: null, limit: 50 });
+      expect(await dailyFrom()).toBe(9_800);
+    });
+
+    it("never moves its starting point back", async () => {
+      await finishAllOrgClear(1_000, 9_000);
+      await finishAllOrgClear(0, 5_000);
+      expect(await dailyFrom()).toBe(9_000);
+    });
+
+    it("leaves a run that is going alone", async () => {
+      await finishAllOrgClear(1_000, 9_000);
+      await start({ mode: "verify" });
+      const before = fs.saved()!.runId;
+      expect((await daily()).body).toEqual({ started: false, reason: "a run is active" });
+      expect(fs.saved()!.runId).toBe(before);
+    });
+
+    it("starts nothing after a clear stopped because some text might exist nowhere", async () => {
+      await finishAllOrgClear(1_000, 9_000);
+      mover = clearMover(9_500);
+      await start({ mode: "clear", maxClears: 1_000, start: 9_000 });
+      clear.mockResolvedValueOnce(page({ scanned: 5, lost: 1, problems: ["chk_gone"], nextAfter: 9_100 }));
+      await fire();
+      const res = await daily();
+      expect(res.body.started).toBe(false);
+      expect(res.body.reason).toMatch(/^the last clear stopped: lost:/);
+      expect(fs.saved()!.samples).toEqual(["chk_gone"]);
+    });
   });
 });

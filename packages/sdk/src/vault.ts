@@ -51,33 +51,33 @@ const PATTERNS: Array<[RegExp, SecretType]> = [
   // PEM private keys
   [/-----BEGIN\s+(RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END\s+(RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/g, "private_key"],
   // Provider API keys
-  [/\bsk-[A-Za-z0-9]{20,}\b/g, "api_key"],
-  [/\bsk-ant-[A-Za-z0-9_-]{20,}\b/g, "api_key"],
+  [/\bsk-[A-Za-z0-9]{20}[A-Za-z0-9]*\b/g, "api_key"],
+  [/\bsk-ant-[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*\b/g, "api_key"],
   [/\bAKIA[0-9A-Z]{16}\b/g, "api_key"],
   [/\bASIA[0-9A-Z]{16}\b/g, "api_key"],
-  [/\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/g, "api_key"],
-  [/\b[rs]k_(test|live)_[A-Za-z0-9]{10,}\b/g, "api_key"],
-  [/\bcfk_[A-Za-z0-9]{30,}\b/g, "api_key"],
-  [/\bsbp_[A-Za-z0-9]{30,}\b/g, "api_key"],
-  [/\bxox[bpras]-[A-Za-z0-9-]{10,}\b/g, "api_key"],
-  [/\bnpm_[A-Za-z0-9]{30,}\b/g, "api_key"],
-  [/\bSG\.[A-Za-z0-9_-]{22,}\.[A-Za-z0-9_-]{22,}\b/g, "api_key"],
+  [/\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}[A-Za-z0-9]*\b/g, "api_key"],
+  [/\b[rs]k_(test|live)_[A-Za-z0-9]{10}[A-Za-z0-9]*\b/g, "api_key"],
+  [/\bcfk_[A-Za-z0-9]{30}[A-Za-z0-9]*\b/g, "api_key"],
+  [/\bsbp_[A-Za-z0-9]{30}[A-Za-z0-9]*\b/g, "api_key"],
+  [/\bxox[bpras]-[A-Za-z0-9-]{10}[A-Za-z0-9-]*\b/g, "api_key"],
+  [/\bnpm_[A-Za-z0-9]{30}[A-Za-z0-9]*\b/g, "api_key"],
+  [/\bSG\.[A-Za-z0-9_-]{22}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{22}[A-Za-z0-9_-]*\b/g, "api_key"],
   [/\bSK[0-9a-fA-F]{32}\b/g, "api_key"],
-  [/Bearer\s+[A-Za-z0-9._~+/=-]{20,}/g, "api_key"],
+  [/Bearer\s+[A-Za-z0-9._~+/=-]{20}[A-Za-z0-9._~+/=-]*/g, "api_key"],
   // JWTs
-  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "jwt"],
+  [/\beyJ[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\b/g, "jwt"],
   // Connection strings
   [/\b(postgres|postgresql|mysql|redis|rediss|mongodb|mongodb\+srv|amqp|amqps):\/\/[^\s"'`]+/gi, "connection_string"],
   // Secret assignments
-  [/\b\w*(password|passwd|secret|token|api_key|apikey|api[-_]?secret|private[-_]?key|access[-_]?key|auth[-_]?token|client[-_]?secret|signing[-_]?key|encryption[-_]?key|jwt[-_]?secret)\s*[:=]\s*["']?[^\s"']{8,}["']?/gi, "secret_assignment"],
+  [/\b\w*(password|passwd|secret|token|api_key|apikey|api[-_]?secret|private[-_]?key|access[-_]?key|auth[-_]?token|client[-_]?secret|signing[-_]?key|encryption[-_]?key|jwt[-_]?secret)\s*[:=]\s*["']?[^\s"']{8}[^\s"']*["']?/gi, "secret_assignment"],
   // PII
   [/\b\d{3}-\d{2}-\d{4}\b/g, "ssn"],
   [/\b(?:\d[ -]*?){13,19}\b/g, "credit_card"],
-  [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2,}\b/gi, "email"],
+  [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2}[A-Z]*\b/gi, "email"],
   [/(\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g, "phone"],
   // Generic high-entropy tokens (last)
-  [/\b[0-9a-fA-F]{32,}\b/g, "token"],
-  [/\b[A-Za-z0-9+/]{40,}={0,2}\b/g, "token"],
+  [/\b[0-9a-fA-F]{32}[0-9a-fA-F]*\b/g, "token"],
+  [/\b[A-Za-z0-9+/]{40}[A-Za-z0-9+/]*={0,2}\b/g, "token"],
 ];
 
 function detectSecrets(input: string): DetectedSecret[] {

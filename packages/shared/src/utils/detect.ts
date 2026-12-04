@@ -25,24 +25,24 @@ export interface DetectedSecret {
 
 // --- Pattern definitions (shared with redact.ts) ---
 
-const HEX_TOKEN = /\b[0-9a-fA-F]{32,}\b/g;
-const BASE64_TOKEN = /\b[A-Za-z0-9+/]{40,}={0,2}\b/g;
+const HEX_TOKEN = /\b[0-9a-fA-F]{32}[0-9a-fA-F]*\b/g;
+const BASE64_TOKEN = /\b[A-Za-z0-9+/]{40}[A-Za-z0-9+/]*={0,2}\b/g;
 
 const PROVIDER_KEYS: RegExp[] = [
-  /\bsk-[A-Za-z0-9]{20,}\b/g,
-  /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g,
+  /\bsk-[A-Za-z0-9]{20}[A-Za-z0-9]*\b/g,
+  /\bsk-ant-[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*\b/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bASIA[0-9A-Z]{16}\b/g,
   /\bAIza[0-9A-Za-z_-]{35}\b/g,
-  /\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/g,
-  /\b[rs]k_(test|live)_[A-Za-z0-9]{10,}\b/g,
-  /\bcfk_[A-Za-z0-9]{30,}\b/g,
-  /\bsbp_[A-Za-z0-9]{30,}\b/g,
-  /\bxox[bpras]-[A-Za-z0-9-]{10,}\b/g,
-  /\bnpm_[A-Za-z0-9]{30,}\b/g,
-  /\bSG\.[A-Za-z0-9_-]{22,}\.[A-Za-z0-9_-]{22,}\b/g,
+  /\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}[A-Za-z0-9]*\b/g,
+  /\b[rs]k_(test|live)_[A-Za-z0-9]{10}[A-Za-z0-9]*\b/g,
+  /\bcfk_[A-Za-z0-9]{30}[A-Za-z0-9]*\b/g,
+  /\bsbp_[A-Za-z0-9]{30}[A-Za-z0-9]*\b/g,
+  /\bxox[bpras]-[A-Za-z0-9-]{10}[A-Za-z0-9-]*\b/g,
+  /\bnpm_[A-Za-z0-9]{30}[A-Za-z0-9]*\b/g,
+  /\bSG\.[A-Za-z0-9_-]{22}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{22}[A-Za-z0-9_-]*\b/g,
   /\bSK[0-9a-fA-F]{32}\b/g,
-  /Bearer\s+[A-Za-z0-9._~+/=-]{20,}/g,
+  /Bearer\s+[A-Za-z0-9._~+/=-]{20}[A-Za-z0-9._~+/=-]*/g,
 ];
 
 const CONNECTION_STRING =
@@ -52,14 +52,14 @@ const PRIVATE_KEY =
   /-----BEGIN\s+(RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END\s+(RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/g;
 
 const SECRET_ASSIGNMENT =
-  /\b\w*(password|passwd|secret|token|api_key|apikey|api[-_]?secret|private[-_]?key|access[-_]?key|auth[-_]?token|client[-_]?secret|signing[-_]?key|encryption[-_]?key|jwt[-_]?secret)\s*[:=]\s*["']?[^\s"']{8,}["']?/gi;
+  /\b\w*(password|passwd|secret|token|api_key|apikey|api[-_]?secret|private[-_]?key|access[-_]?key|auth[-_]?token|client[-_]?secret|signing[-_]?key|encryption[-_]?key|jwt[-_]?secret)\s*[:=]\s*["']?[^\s"']{8}[^\s"']*["']?/gi;
 
-const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2,}\b/gi;
+const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2}[A-Z]*\b/gi;
 const PHONE = /(\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g;
 const SSN = /\b\d{3}-\d{2}-\d{4}\b/g;
 const CREDIT_CARD = /\b(?:\d[ -]*?){13,19}\b/g;
 const JWT =
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+  /\beyJ[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\b/g;
 
 /**
  * Scan text for secrets and PII patterns. Returns non-overlapping matches

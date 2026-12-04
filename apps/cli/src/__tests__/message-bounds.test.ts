@@ -396,3 +396,14 @@ describe("engram store bounds the message and says what it kept (engram#750)", (
     expect(said).not.toMatch(/100,000 characters/);
   });
 });
+
+describe("a very long base64 run (engram#814)", () => {
+  // A 5.6 MB attachment in a tool result threw RangeError here, and the
+  // daemon's queue for that conversation stopped without a word.
+  it("is bounded to a note without overflowing the stack", () => {
+    const run = "iVBORw0KGgo" + "Ab1+".repeat(1_500_000);
+    expect(boundContent(`before ${run} after`)).toMatch(
+      /^before \[image not stored: PNG, [\d.]+ MB\] after$/,
+    );
+  });
+});

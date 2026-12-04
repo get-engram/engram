@@ -374,10 +374,27 @@ describe("a failed send is not a successful sync (engram#580)", () => {
     await syncer.flush();
     expect(server.sends).toHaveLength(0);
     expect(recordSuccess).not.toHaveBeenCalled();
+    // Said in the log and the status, not dropped (engram#814).
+    expect(errorLog()).toMatch(/send failed for conv_\S+ \(will retry\): database is locked/);
+    expect(failureTypes()).toHaveLength(1);
 
     await flushAfter(2_000);
     expect(server.copyOf(db, "s1")).toEqual(["m1"]);
     expect(recordSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("a send that keeps throwing the same way is logged once (engram#814)", async () => {
+    await syncer.onMessages("s1", meta("s1"), msgs("m1"));
+    vi.spyOn(db, "dequeue").mockImplementation(() => {
+      throw new RangeError("Maximum call stack size exceeded");
+    });
+
+    await syncer.flush();
+    await flushAfter(2_000);
+    await flushAfter(2_000);
+    expect(server.sends).toHaveLength(0);
+    expect(errorLog().match(/Maximum call stack size exceeded/g)).toHaveLength(1);
+    expect(failureTypes()).toHaveLength(3);
   });
 });
 

@@ -1,0 +1,66 @@
+name: Auto-merge
+
+# A pull request from a branch in this repository merges itself once the PR
+# workflow passes, and production deploys after it (engram#818).
+#
+# A merge made with the Actions token starts no other workflow, so this one
+# starts Main itself; Main checks, applies D1 migrations and deploys as on any
+# push. Forks, drafts, Dependabot and a PR whose head moved since the run are
+# left for a person.
+
+on:
+  workflow_run:
+    workflows: [PR]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: auto-merge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    name: Merge and deploy
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Find the pull request
+        id: pr
+        run: |
+          pr=$(gh pr list --head "$BRANCH" --base main --state open \
+            --json number,isDraft,headRefOid,author --jq '.[0] // empty')
+          if [ -z "$pr" ]; then echo "No open PR into main for $BRANCH."; exit 0; fi
+          number=$(jq -r .number <<<"$pr")
+          if [ "$(jq -r .isDraft <<<"$pr")" = true ]; then echo "#$number is a draft."; exit 0; fi
+          if [ "$(jq -r .headRefOid <<<"$pr")" != "$SHA" ]; then echo "#$number moved on since this run."; exit 0; fi
+          case "$(jq -r .author.login <<<"$pr")" in
+            dependabot*|app/dependabot) echo "#$number is from Dependabot: a person merges it."; exit 0 ;;
+          esac
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      - name: Merge
+        if: steps.pr.outputs.number
+        # The repository is public: the squash commit carries the no-reply
+        # address, never an account's own email. If GitHub refuses it, the
+        # PR stays open for a person.
+        run: >-
+          gh pr merge "${{ steps.pr.outputs.number }}" --squash --delete-branch
+          --match-head-commit "$SHA"
+          --author-email 552529+debragail@users.noreply.github.com
+
+      - name: Deploy
+        if: steps.pr.outputs.number
+        run: gh workflow run main.yml --ref main

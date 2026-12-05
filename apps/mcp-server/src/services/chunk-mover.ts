@@ -20,6 +20,7 @@ import {
 import { rebuildLostChunk } from "./chunk-rebuild.js";
 import { mapConcurrent } from "../utils/map-concurrent.js";
 import type { Env } from "../types.js";
+import { allDatabases } from "./shards.js";
 
 /**
  * One page of the engram#384 chunk job: copy chunk text to R2, verify the
@@ -697,10 +698,19 @@ export async function runOrphanSweepBatch(
   return out;
 }
 
-/** chunk id → conversation id, for the ids that still have a row. */
+/**
+ * chunk id → conversation id, for the ids that still have a row in any
+ * database (services/shards.ts): an object whose row lives in a shard is
+ * not an orphan. A failed lookup anywhere throws, so nothing is judged.
+ */
 async function chunkOwners(env: Env, chunkIds: string[]): Promise<Map<string, string>> {
   if (chunkIds.length === 0) return new Map();
   const unique = [...new Set(chunkIds)];
-  const rows = await getChunkOwnersByIds(env.DB, unique);
-  return new Map(rows.map((r) => [r.id, r.conversation_id]));
+  const owners = new Map<string, string>();
+  for (const db of allDatabases(env)) {
+    for (const r of await getChunkOwnersByIds(db, unique)) {
+      if (!owners.has(r.id)) owners.set(r.id, r.conversation_id);
+    }
+  }
+  return owners;
 }

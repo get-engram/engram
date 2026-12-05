@@ -76,7 +76,8 @@ function sweepPage(over: Partial<OrphanSweepBatch> = {}): OrphanSweepBatch {
 describe("ChunkMoverDO (engram#384)", () => {
   let fs: ReturnType<typeof fakeState>;
   let mover: ChunkMoverDO;
-  const env = {} as Env;
+  /** The batches are mocked; the main database only has to exist. */
+  const env = { DB: {} } as unknown as Env;
 
   const call = async (path: string, init?: RequestInit) => {
     const res = await mover.fetch(new Request(`https://do${path}`, init));
@@ -210,7 +211,7 @@ describe("ChunkMoverDO (engram#384)", () => {
   });
 
   it("before any run: status says never started, stop is a no-op, unknown paths 404", async () => {
-    expect((await call("/status")).body).toEqual({ active: false, never_started: true, alarmSet: false, dailyFrom: null });
+    expect((await call("/status")).body).toEqual({ active: false, never_started: true, db: "DB", alarmSet: false, dailyFrom: null });
     expect((await call("/stop", { method: "POST" })).body).toEqual({ stopped: false, reason: "never started" });
     expect((await call("/nope")).status).toBe(404);
   });
@@ -741,6 +742,80 @@ describe("ChunkMoverDO (engram#384)", () => {
       expect(res.body.started).toBe(false);
       expect(res.body.reason).toMatch(/^the last clear stopped: lost:/);
       expect(fs.saved()!.samples).toEqual(["chk_gone"]);
+    });
+  });
+
+  describe("one walker per database (engram#394)", () => {
+    /** A main database and SHARD_A, each answering MAX(rowid) with its own top. */
+    function shardEnv() {
+      const top = (n: number) =>
+        ({
+          prepare: () => ({ first: async () => ({ top: n }) }),
+        }) as unknown as D1Database;
+      return { DB: top(9_000), SHARD_A: top(40) } as unknown as Env;
+    }
+    const shardCall = async (m: ChunkMoverDO, path: string, init?: RequestInit) => {
+      const res = await m.fetch(new Request(`https://do${path}`, init));
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+    };
+
+    it("walks the shard it was given, from that shard's own rowids, and says which in its status", async () => {
+      const e = shardEnv();
+      const m = new ChunkMoverDO(fs.state, e);
+      const started = await shardCall(m, "/start?db=SHARD_A", {
+        method: "POST",
+        body: JSON.stringify({ mode: "clear", maxClears: 100 }),
+      });
+      expect(started.status).toBe(200);
+      expect(started.body).toMatchObject({ db: "SHARD_A", upto: 40, cur: 0 });
+      clear.mockResolvedValueOnce(page({ scanned: 4, cleared: 4, nextAfter: 40, done: true }));
+      fs.clearFired();
+      await m.alarm();
+      expect(clear).toHaveBeenCalledTimes(1);
+      expect(clear.mock.calls[0][1].db).toBeDefined();
+      expect(clear.mock.calls[0][1]).toMatchObject({ after: 0, upto: 40 });
+      expect((await shardCall(m, "/status?db=SHARD_A")).body).toMatchObject({ db: "SHARD_A", dailyFrom: 40 });
+    });
+
+    it("keeps its database for good: a request for another one is refused, even after a restart", async () => {
+      const e = shardEnv();
+      const m = new ChunkMoverDO(fs.state, e);
+      await shardCall(m, "/status?db=SHARD_A");
+      const other = await shardCall(m, "/start", { method: "POST", body: JSON.stringify({ mode: "copy" }) });
+      expect(other.status).toBe(409);
+      expect(batch).not.toHaveBeenCalled();
+      const revived = new ChunkMoverDO(fs.state, e);
+      expect((await shardCall(revived, "/status?db=DB")).status).toBe(409);
+      expect((await shardCall(revived, "/status?db=SHARD_A")).body).toMatchObject({ db: "SHARD_A" });
+    });
+
+    it("the main database's walker, with a run already stored, never takes a shard", async () => {
+      await start({ mode: "copy" });
+      const res = await call("/status?db=SHARD_A");
+      expect(res.status).toBe(409);
+      expect((await call("/status")).body).toMatchObject({ db: "DB", active: true });
+    });
+
+    it("refuses a database the worker does not bind, and the orphan sweep anywhere but the main database", async () => {
+      const e = shardEnv();
+      expect((await shardCall(new ChunkMoverDO(fakeState().state, e), "/status?db=SHARD_B")).status).toBe(400);
+      const m = new ChunkMoverDO(fs.state, e);
+      const res = await shardCall(m, "/start?db=SHARD_A", { method: "POST", body: JSON.stringify({ mode: "orphans" }) });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/main database/);
+      expect(sweep).not.toHaveBeenCalled();
+    });
+
+    it("stops a run whose database is no longer bound, rather than walk another with its cursor", async () => {
+      const e = shardEnv();
+      const m = new ChunkMoverDO(fs.state, e);
+      await shardCall(m, "/start?db=SHARD_A", { method: "POST", body: JSON.stringify({ mode: "copy" }) });
+      const unbound = new ChunkMoverDO(fs.state, { DB: (e as unknown as { DB: D1Database }).DB } as unknown as Env);
+      fs.clearFired();
+      await unbound.alarm();
+      expect(batch).not.toHaveBeenCalled();
+      expect(fs.saved()).toMatchObject({ active: false, stoppedReason: expect.stringMatching(/SHARD_A is no longer bound/) });
+      expect(fs.alarmAt()).toBeNull();
     });
   });
 });

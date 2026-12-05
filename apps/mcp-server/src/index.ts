@@ -59,6 +59,7 @@ import {
 } from "./oauth/metadata.js";
 import type { Env, AuthContext } from "./types.js";
 import { OrgMovingError, SHARD_BINDING } from "./services/shards.js";
+import { startNightlyChunkClears } from "./cron/chunk-clear.js";
 
 type HonoEnv = {
   Bindings: Env;
@@ -701,21 +702,8 @@ export default {
     // Student verifications lapse after 12 months; remind 14 days out.
     await runJob("student re-verify", () => sendStudentReverifyReminders(env));
     // Chunk text to R2 (engram#384, engram#820): empty the D1 copy of the
-    // chunks saved since the last clear. The mover decides whether it is safe
-    // to start and says why when it is not; the run itself goes on in its
-    // own alarms, paced, after this returns.
-    await runJob("chunk clear", async () => {
-      const mover = rawEnv.CHUNK_MOVER.get(rawEnv.CHUNK_MOVER.idFromName("chunk-mover"));
-      const res = await mover.fetch("https://do/daily", { method: "POST" });
-      const body = (await res.json()) as { started?: boolean; reason?: string; error?: string; cur?: number; upto?: number };
-      if (!res.ok) throw new Error(body.error ?? `chunk mover answered ${res.status}`);
-      if (!body.started) {
-        console.log(`[cron] chunk clear not started: ${body.reason}`);
-        return 0;
-      }
-      console.log(`[cron] chunk clear started from rowid ${body.cur} up to ${body.upto}`);
-      return 1;
-    });
+    // chunks saved since the last clear, in every database (engram#394).
+    await runJob("chunk clear", () => startNightlyChunkClears(rawEnv));
 
     // Heartbeat: one line every run naming which jobs (if any) failed, so a
     // partial cron failure is greppable instead of silent.

@@ -13,7 +13,7 @@ import {
   OrgDatabaseMissingError,
   OrgMovingError,
 } from "../services/shards.js";
-import { applyAllMigrations } from "./miniflare.js";
+import { applyAllMigrations, applyShardMigrations } from "./miniflare.js";
 import type { Env } from "../types.js";
 
 /**
@@ -41,7 +41,7 @@ describe("per-organization routing (engram#394), against real SQLite", () => {
     chunks = (await mf.getR2Bucket("CHUNKS")) as unknown as R2Bucket;
     content = (await mf.getR2Bucket("CONTENT")) as unknown as R2Bucket;
     await applyAllMigrations(main);
-    await applyAllMigrations(shard);
+    await applyShardMigrations(shard);
   }, 60_000);
 
   afterAll(async () => {
@@ -77,14 +77,11 @@ describe("per-organization routing (engram#394), against real SQLite", () => {
   }
 
   /**
-   * An organization, placed by the catalog. The shard holds its row too:
-   * until step 4 drops them, the shard's schema keeps the foreign keys to
-   * organizations.
+   * An organization, placed by the catalog. Its account row is in the main
+   * database only: a shard has no organizations table.
    */
   async function org(id: string, place?: { binding: string; state?: string }): Promise<void> {
-    for (const db of [main, shard]) {
-      await db.prepare("INSERT INTO organizations (id, name) VALUES (?, ?)").bind(id, id).run();
-    }
+    await main.prepare("INSERT INTO organizations (id, name) VALUES (?, ?)").bind(id, id).run();
     if (place) {
       await main
         .prepare("INSERT INTO org_databases (organization_id, binding, state) VALUES (?, ?, ?)")
@@ -125,7 +122,6 @@ describe("per-organization routing (engram#394), against real SQLite", () => {
       expect(await count(main, `SELECT COUNT(*) AS n FROM ${table} WHERE organization_id = ?`, "org_split")).toBe(0);
     }
     expect(await conversationCount(main, "org_split")).toBe(1);
-    expect(await conversationCount(shard, "org_split")).toBe(0);
 
     const read = await getConversation(env, "org_split", created.id, 50, 0);
     expect(read?.messages.map((m) => m.content)).toEqual(said(6).map((m) => m.content));

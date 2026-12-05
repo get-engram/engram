@@ -163,6 +163,16 @@ export function emptyCounts(): ChunkMoverCounts {
 
 const keyOf = (r: { conversation_id: string; id: string }) => chunkObjectKey(r.conversation_id, r.id);
 
+/**
+ * engram#394: copy, verify and clear read and write conversation_chunks and
+ * nothing else in D1, so walking a shard is the same walk with its database
+ * in place of the main one. Not for the orphan sweep, which asks every
+ * database (allDatabases) whether a row still points at an object.
+ */
+function onDatabase(env: Env, db: D1Database | undefined): Env {
+  return db && db !== env.DB ? { ...env, DB: db } : env;
+}
+
 export async function runChunkMoverBatch(
   env: Env,
   opts: {
@@ -171,8 +181,11 @@ export async function runChunkMoverBatch(
     org?: string | null;
     repair?: boolean;
     limit?: number;
+    /** The database to walk (engram#394); the main one when absent. */
+    db?: D1Database;
   },
 ): Promise<ChunkMoverBatch> {
+  env = onDatabase(env, opts.db);
   const limit = opts.limit ?? MOVER_PAGE;
   const page = await getChunkCopyPage(env.DB, opts.after, limit, opts.org ?? null);
   const rows = page.results ?? [];
@@ -352,8 +365,11 @@ export async function runChunkClearBatch(
     org?: string | null;
     limit?: number;
     settleSeconds?: number;
+    /** The database to walk (engram#394); the main one when absent. */
+    db?: D1Database;
   },
 ): Promise<ChunkMoverBatch> {
+  env = onDatabase(env, opts.db);
   const limit = Math.min(opts.limit ?? CLEAR_PAGE, CLEAR_PAGE);
   const settleSeconds = opts.settleSeconds ?? CLEAR_SETTLE_SECONDS;
   const page = await getChunkClearPage(env.DB, {

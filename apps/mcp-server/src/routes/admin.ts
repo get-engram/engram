@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import {
   getAuditLogs,
   revokeApiKeysByOrg,
@@ -69,7 +69,14 @@ import {
 import { loadConversationGrowth } from "../services/conversation-growth.js";
 import { ftsRowid, orgFtsToken } from "@getengram/db";
 import { loadChunkTexts } from "../services/chunk-store.js";
-import { databaseNamed, orgDatabases, orgSlices, shardConversationCounts, withShardCounts } from "../services/shards.js";
+import {
+  chunkMoverName,
+  databaseNamed,
+  orgDatabases,
+  orgSlices,
+  shardConversationCounts,
+  withShardCounts,
+} from "../services/shards.js";
 import { PAID_TIERS, sqlTierList } from "@getengram/shared";
 
 type AdminEnv = { Bindings: Env };
@@ -2047,7 +2054,10 @@ admin.post("/backfill-drain", async (c) => {
 
 // Drain fleet control — POST /admin/drain-do/start|stop, GET /admin/drain-do/status.
 // 10 DrainerDO instances, each draining its own rowid window via alarms
-// (true parallel, fully serverless). Idempotent with everything else.
+// (true parallel, fully serverless). Idempotent with everything else. Walks
+// the main database only: the drain finished before any shard existed, and
+// an organization moved into one takes its already-drained rows with it.
+// For a shard, use /admin/backfill-content-to-r2?db= (engram#394).
 const DRAIN_FLEET = 10;
 const DRAIN_SPAN = 4_000_000;
 admin.post("/drain-do/start", async (c) => {
@@ -2096,25 +2106,40 @@ admin.get("/drain-do/status", async (c) => {
 // {maxClears} required); or it lists CHUNKS for objects no row points at
 // ("orphans", engram#557). Only clear writes to D1. The body goes to the
 // object as sent and is validated there (parseStart); the status reports
-// counts and chunk ids only.
-const chunkMover = (env: Env) => env.CHUNK_MOVER.get(env.CHUNK_MOVER.idFromName("chunk-mover"));
+// counts and chunk ids only. ?db=SHARD_X walks a shard instead of the main
+// database, with that database's own walker (engram#394).
 const passThrough = async (r: Response) =>
   new Response(await r.text(), {
     status: r.status,
     headers: { "content-type": "application/json" },
   });
+/** The walker for ?db=, and the URL to ask it; null when no such database is bound. */
+function chunkMoverFor(env: Env, db: string | undefined, path: string) {
+  const binding = db || "DB";
+  if (!databaseNamed(env, binding)) return null;
+  return {
+    stub: env.CHUNK_MOVER.get(env.CHUNK_MOVER.idFromName(chunkMoverName(binding))),
+    url: `https://do${path}?db=${encodeURIComponent(binding)}`,
+  };
+}
+const unknownDb = (c: Context<{ Bindings: Env }>) =>
+  c.json({ error: "unknown or unbound database" }, 400);
 admin.post("/chunk-mover/start", async (c) => {
+  const m = chunkMoverFor(c.env, c.req.query("db"), "/start");
+  if (!m) return unknownDb(c);
   const body = await c.req.text();
-  return passThrough(
-    await chunkMover(c.env).fetch("https://do/start", { method: "POST", body: body || "{}" }),
-  );
+  return passThrough(await m.stub.fetch(m.url, { method: "POST", body: body || "{}" }));
 });
-admin.post("/chunk-mover/stop", async (c) =>
-  passThrough(await chunkMover(c.env).fetch("https://do/stop", { method: "POST" })),
-);
-admin.get("/chunk-mover/status", async (c) =>
-  passThrough(await chunkMover(c.env).fetch("https://do/status")),
-);
+admin.post("/chunk-mover/stop", async (c) => {
+  const m = chunkMoverFor(c.env, c.req.query("db"), "/stop");
+  if (!m) return unknownDb(c);
+  return passThrough(await m.stub.fetch(m.url, { method: "POST" }));
+});
+admin.get("/chunk-mover/status", async (c) => {
+  const m = chunkMoverFor(c.env, c.req.query("db"), "/status");
+  if (!m) return unknownDb(c);
+  return passThrough(await m.stub.fetch(m.url));
+});
 
 // POST /admin/reindex-tags?after=<rowid>&pages=<n> — rebuild missing
 // conversation_tags rows from conversations.tags (engram#562).

@@ -10,13 +10,19 @@ import {
   type ChunkMoverMode,
 } from "./chunk-mover.js";
 import { withD1Retry } from "./resilient-d1.js";
+import { databaseNamed } from "./shards.js";
 import type { Env } from "../types.js";
 
 /**
  * ChunkMoverDO — runs the engram#384 chunk job (chunk-mover.ts) over the
  * whole table, or one organization, as self-rescheduling alarms. One named
- * instance ("chunk-mover"), one run at a time; the cursor and counts live in
- * durable storage, so it survives deploys and restarts.
+ * instance per database (chunkMoverName: "chunk-mover" for the main one,
+ * "chunk-mover:SHARD_X" for a shard, engram#394), one run at a time each;
+ * the cursor and counts live in durable storage, so it survives deploys and
+ * restarts. Every request names the database (?db=, the main one when
+ * absent); an instance keeps the first one it was given and refuses others,
+ * since its rowids mean nothing in another database. The orphan sweep runs
+ * only on the main database's instance: it asks every database already.
  *
  * Paced for a database that runs one statement at a time (engram#552): a
  * few pages per alarm, each a bounded rowid-range read (or, for orphans,
@@ -79,6 +85,8 @@ const MAX_CLEARS_LIMIT = 10_000_000;
 
 export interface ChunkMoverState extends ChunkMoverCounts {
   runId: string;
+  /** The database walked (engram#394); absent on runs from before, which walked the main one. */
+  db?: string;
   mode: ChunkMoverMode;
   org: string | null;
   repair: boolean;
@@ -223,6 +231,8 @@ export class ChunkMoverDO {
   private readonly env: Env;
   private s: ChunkMoverState | null = null;
   private loaded = false;
+  /** The database this instance walks, once known; "DB" when never told otherwise. */
+  private binding = "DB";
 
   constructor(state: DurableObjectState, env: Env) {
     this.state = state;
@@ -234,6 +244,8 @@ export class ChunkMoverDO {
   private async current(): Promise<ChunkMoverState | null> {
     if (!this.loaded) {
       this.s = ((await this.state.storage.get("s")) as ChunkMoverState | undefined) ?? null;
+      const db = await this.state.storage.get("db");
+      if (typeof db === "string") this.binding = db;
       this.loaded = true;
     }
     return this.s;
@@ -244,9 +256,36 @@ export class ChunkMoverDO {
     await this.state.storage.put("s", s);
   }
 
+  /** The database this instance walks, or null when the worker no longer binds it. */
+  private database(): D1Database | null {
+    const db = databaseNamed(this.env, this.binding);
+    return db && this.binding !== "DB" ? withD1Retry(db) : db;
+  }
+
+  /**
+   * Holds the instance to the database a request names. The first request
+   * that names a shard fixes it; the main database's instance never stores
+   * one, so its state from before engram#394 carries on unchanged.
+   */
+  private async claim(asked: string): Promise<Response | null> {
+    if (asked === this.binding) return null;
+    const stored = await this.state.storage.get("db");
+    if (stored !== undefined || this.s !== null) {
+      return Response.json({ error: `this walker belongs to ${this.binding}, not ${asked}` }, { status: 409 });
+    }
+    if (!databaseNamed(this.env, asked)) {
+      return Response.json({ error: `unknown or unbound database: ${asked}` }, { status: 400 });
+    }
+    this.binding = asked;
+    await this.state.storage.put("db", asked);
+    return null;
+  }
+
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const s = await this.current();
+    const refused = await this.claim(url.searchParams.get("db") ?? "DB");
+    if (refused) return refused;
 
     if (req.method === "POST" && url.pathname === "/start") {
       let body: StartBody;
@@ -257,6 +296,12 @@ export class ChunkMoverDO {
       }
       const parsed = parseStart(body ?? {});
       if (typeof parsed === "string") return Response.json({ error: parsed }, { status: 400 });
+      if (parsed.mode === "orphans" && this.binding !== "DB") {
+        return Response.json(
+          { error: "orphans runs on the main database's walker: the sweep asks every database already" },
+          { status: 400 },
+        );
+      }
       if (s?.active && !parsed.force) {
         return Response.json({ error: "a run is active; stop it or pass force", status: s }, { status: 409 });
       }
@@ -299,7 +344,12 @@ export class ChunkMoverDO {
     if (req.method === "GET" && url.pathname === "/status") {
       const alarm = await this.state.storage.getAlarm();
       const dailyFrom = (await this.state.storage.get("dailyFrom")) ?? null;
-      return Response.json({ ...(s ?? { active: false, never_started: true }), alarmSet: alarm !== null, dailyFrom });
+      return Response.json({
+        ...(s ?? { active: false, never_started: true }),
+        db: this.binding,
+        alarmSet: alarm !== null,
+        dailyFrom,
+      });
     }
 
     return Response.json({ error: "not found" }, { status: 404 });
@@ -310,10 +360,12 @@ export class ChunkMoverDO {
     // A clear walks only the rows there now: each row it clears moves
     // above all of them (clearChunkTexts), and rows saved after the start
     // are inside the settle window anyway.
+    const db = this.database();
+    if (!db) return Response.json({ error: `unknown or unbound database: ${this.binding}` }, { status: 400 });
     let upto: number | null = null;
     if (o.mode === "clear") {
       try {
-        upto = await getMaxChunkRowid(this.env.DB);
+        upto = await getMaxChunkRowid(db);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         return Response.json({ error: `could not read the highest rowid: ${message}` }, { status: 503 });
@@ -322,6 +374,7 @@ export class ChunkMoverDO {
     const next: ChunkMoverState = {
       ...emptyCounts(),
       runId: crypto.randomUUID(),
+      db: this.binding,
       mode: o.mode,
       org: o.org,
       repair: o.repair,
@@ -354,6 +407,18 @@ export class ChunkMoverDO {
     // re-check after every page and never write over them.
     const runId = s.runId;
     const live = () => this.s !== null && this.s.runId === runId && this.s.active;
+    const db = this.database();
+    if (!db) {
+      // The binding was removed while a run was going: stop, never walk
+      // another database with this one's cursor.
+      s.active = false;
+      s.finishedAt = new Date().toISOString();
+      s.stoppedReason = `database ${this.binding} is no longer bound; start the run again`;
+      await this.save(s);
+      return;
+    }
+    // The main database's walk goes exactly as before engram#394.
+    const on = this.binding === "DB" ? {} : { db };
 
     for (let i = 0; i < BATCHES_PER_ALARM; i++) {
       try {
@@ -411,6 +476,7 @@ export class ChunkMoverDO {
             upto,
             org: s.org,
             limit: Math.min(CLEAR_PAGE, left),
+            ...on,
           });
           if (!live()) {
             // The page's clears happened; only its counts go with it.
@@ -437,6 +503,7 @@ export class ChunkMoverDO {
             org: s.org,
             after: s.cur,
             repair: s.repair,
+            ...on,
           });
           if (!live()) return;
           s.cur = b.nextAfter;

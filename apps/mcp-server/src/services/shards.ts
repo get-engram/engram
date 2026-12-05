@@ -25,6 +25,21 @@ function shardBindings(env: Env): string[] {
     .sort();
 }
 
+/** The bindings of every database, the main one ("DB") first. */
+export function databaseBindings(env: Env): string[] {
+  return ["DB", ...shardBindings(env)];
+}
+
+/**
+ * The name of the walker object (ChunkMoverDO) for one database. Each keeps
+ * its own cursor and nightly starting point, because rowids are per
+ * database. The main database's keeps the name it always had, so its state
+ * carries over.
+ */
+export function chunkMoverName(binding: string): string {
+  return binding === "DB" ? "chunk-mover" : `chunk-mover:${binding}`;
+}
+
 /** The main database first, then every bound shard in name order. */
 export function allDatabases(env: Env): D1Database[] {
   const bindings = env as unknown as Record<string, unknown>;

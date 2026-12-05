@@ -47,3 +47,22 @@ export async function applyAllMigrations(db: D1Database): Promise<void> {
     await applyMigration(db, file);
   }
 }
+
+/** engram#394: the migrations a shard database gets instead of the main ones. */
+export const SHARD_MIGRATIONS_DIR = resolve(MIGRATIONS_DIR, "../shard-migrations");
+
+/** Apply every shard migration in order, as CI does to each SHARD_ database. */
+export async function applyShardMigrations(db: D1Database): Promise<void> {
+  const files = readdirSync(SHARD_MIGRATIONS_DIR)
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  for (const file of files) {
+    const sql = readFileSync(join(SHARD_MIGRATIONS_DIR, file), "utf8")
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("--"))
+      .join("\n");
+    for (const stmt of sql.split(";").map((s) => s.trim()).filter(Boolean)) {
+      await db.prepare(stmt).run();
+    }
+  }
+}

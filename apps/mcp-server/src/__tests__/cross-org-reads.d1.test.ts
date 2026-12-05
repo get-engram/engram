@@ -8,7 +8,7 @@ import { loadFastMetrics, loadSlowMetrics, resetAdminMetricsCacheForTests } from
 import { mergeOrgs } from "../routes/merge-orgs.js";
 import { admin } from "../routes/admin.js";
 import { databaseNamed, orgSlices, OrgDatabaseMissingError } from "../services/shards.js";
-import { applyAllMigrations } from "./miniflare.js";
+import { applyAllMigrations, applyShardMigrations } from "./miniflare.js";
 import type { Env } from "../types.js";
 
 /**
@@ -31,7 +31,7 @@ describe("cross-organization reads (engram#394), against real SQLite", () => {
     main = await mf.getD1Database("DB");
     shard = await mf.getD1Database("SHARD_A");
     await applyAllMigrations(main);
-    await applyAllMigrations(shard);
+    await applyShardMigrations(shard);
   }, 60_000);
 
   afterAll(async () => {
@@ -51,14 +51,12 @@ describe("cross-organization reads (engram#394), against real SQLite", () => {
 
   let seq = 0;
 
-  /** An organization's row, in both databases (the shard keeps its foreign keys until step 4). */
+  /** An organization's account row, in the main database; `home` places its data in a shard. */
   async function org(id: string, home?: string): Promise<void> {
-    for (const db of [main, shard]) {
-      await db
-        .prepare("INSERT INTO organizations (id, name, email) VALUES (?, ?, ?)")
-        .bind(id, id, `${id}@example.com`)
-        .run();
-    }
+    await main
+      .prepare("INSERT INTO organizations (id, name, email) VALUES (?, ?, ?)")
+      .bind(id, id, `${id}@example.com`)
+      .run();
     if (home) {
       await main
         .prepare("INSERT INTO org_databases (organization_id, binding, state) VALUES (?, ?, 'live')")
@@ -102,13 +100,12 @@ describe("cross-organization reads (engram#394), against real SQLite", () => {
   beforeEach(async () => {
     for (const db of [main, shard]) {
       await db.batch([
-        db.prepare("DELETE FROM org_databases"),
         db.prepare("DELETE FROM conversation_chunks"),
         db.prepare("DELETE FROM messages"),
         db.prepare("DELETE FROM conversations"),
-        db.prepare("DELETE FROM organizations"),
       ]);
     }
+    await main.batch([main.prepare("DELETE FROM org_databases"), main.prepare("DELETE FROM organizations")]);
     resetAdminMetricsCacheForTests();
   });
 

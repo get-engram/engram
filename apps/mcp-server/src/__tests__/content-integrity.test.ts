@@ -570,6 +570,66 @@ describe("scanContentIntegrity (engram#541)", () => {
     expect(await loadContent(asEnv(env), moved!)).toBe(SAMPLE[2][1]);
   });
 
+  it("keeps the body it wrote for a message whose row moved to a shard meanwhile (engram#394)", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const db = createMockD1();
+    const env = createMockEnv(db);
+    const conv = "conv_sharded";
+    await seedConversation(env, conv, SAMPLE);
+    const target = msgId(conv, 3);
+    orphan(env, target);
+    const looked: unknown[][] = [];
+    const shard = {
+      prepare: (sql: string) => ({
+        bind: (...args: unknown[]) => ({
+          first: async () => {
+            looked.push([sql, ...args]);
+            return args[0] === target ? { present: 1 } : null;
+          },
+        }),
+      }),
+    };
+    (env as unknown as Record<string, unknown>).SHARD_A = shard;
+    // The split moves the row out of the main database before the put lands.
+    beforeFirstPut(env, async () => {
+      await db.prepare("DELETE FROM messages WHERE id = ?").bind(target).run();
+    });
+
+    const result = await scanContentIntegrity(asEnv(env), { organizationId: ORG, repair: true });
+
+    expect(result.unrecoverable).toEqual([]);
+    expect(result.repaired.map((r) => r.id)).toEqual([target]);
+    expect(env.__r2store.has(r2Key(target))).toBe(true);
+    expect(looked).toEqual([["SELECT 1 AS present FROM messages WHERE id = ?", target]]);
+  });
+
+  it("keeps the body when a shard cannot be asked whether the message exists (engram#394)", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = createMockD1();
+    const env = createMockEnv(db);
+    const conv = "conv_shard_down";
+    await seedConversation(env, conv, SAMPLE);
+    const target = msgId(conv, 3);
+    orphan(env, target);
+    (env as unknown as Record<string, unknown>).SHARD_A = {
+      prepare: () => ({
+        bind: () => ({
+          first: async () => {
+            throw new Error("D1_ERROR: shard unavailable");
+          },
+        }),
+      }),
+    };
+    beforeFirstPut(env, async () => {
+      await db.prepare("DELETE FROM messages WHERE id = ?").bind(target).run();
+    });
+
+    await scanContentIntegrity(asEnv(env), { organizationId: ORG, repair: true });
+
+    expect(env.__r2store.has(r2Key(target))).toBe(true);
+  });
+
   it("lets an edit that lands just after the write-back win, body and row", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     const db = createMockD1();

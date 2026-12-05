@@ -29,6 +29,7 @@ const ORPHAN_LOOKUP = "SELECT id, conversation_id FROM conversation_chunks";
 describe("chunk orphan sweep (engram#557), against real SQLite and R2", () => {
   let mf: Miniflare;
   let db: D1Database;
+  let shard: D1Database;
   let chunks: R2Bucket;
   let content: R2Bucket;
 
@@ -36,13 +37,15 @@ describe("chunk orphan sweep (engram#557), against real SQLite and R2", () => {
     mf = new Miniflare({
       modules: true,
       script: "export default { fetch() { return new Response('ok'); } }",
-      d1Databases: { DB: "chunk-orphan-sweep" },
+      d1Databases: { DB: "chunk-orphan-sweep", SHARD_A: "chunk-orphan-sweep-shard" },
       r2Buckets: { CHUNKS: "orphan-chunks", CONTENT: "orphan-content" },
     });
     db = await mf.getD1Database("DB");
+    shard = await mf.getD1Database("SHARD_A");
     chunks = (await mf.getR2Bucket("CHUNKS")) as unknown as R2Bucket;
     content = (await mf.getR2Bucket("CONTENT")) as unknown as R2Bucket;
     await applyAllMigrations(db);
+    await applyAllMigrations(shard);
   }, 60_000);
 
   afterAll(async () => {
@@ -70,9 +73,10 @@ describe("chunk orphan sweep (engram#557), against real SQLite and R2", () => {
     } as unknown as R2Bucket;
   }
 
-  function makeEnv(over: { CHUNKS?: R2Bucket; DB?: D1Database } = {}): Env {
+  function makeEnv(over: { CHUNKS?: R2Bucket; DB?: D1Database; SHARD_A?: D1Database } = {}): Env {
     return {
       DB: over.DB ?? db,
+      ...(over.SHARD_A ? { SHARD_A: over.SHARD_A } : {}),
       CHUNKS: over.CHUNKS ?? bucketWith(),
       CONTENT: content,
       AI: {
@@ -449,5 +453,75 @@ describe("chunk orphan sweep (engram#557), against real SQLite and R2", () => {
       );
       expect(lines.filter((l) => /^SCAN/.test(l))).toEqual([]);
     }
+  });
+
+  // ── Shards (engram#394) ─────────────────────────────────────────────────
+
+  /** Move a chunk row out of the main database into the shard, the way a split will. */
+  async function moveRowToShard(id: string) {
+    const chunk = await copyRow("conversation_chunks", id);
+    await dropRow(id);
+    return chunk;
+  }
+
+  /** Copy one row to the shard, parents first: D1 enforces foreign keys. */
+  async function copyRow(table: string, id: string): Promise<Record<string, unknown>> {
+    const row = await db.prepare(`SELECT * FROM ${table} WHERE id = ?`).bind(id).first<Record<string, unknown>>();
+    expect(row).not.toBeNull();
+    if (table === "conversation_chunks") await copyRow("conversations", row!.conversation_id as string);
+    if (table === "conversations") await copyRow("organizations", row!.organization_id as string);
+    const cols = Object.keys(row!);
+    await shard
+      .prepare(`INSERT OR IGNORE INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`)
+      .bind(...cols.map((c) => row![c]))
+      .run();
+    return row!;
+  }
+
+  it("an object whose row lives in a shard is live, never deleted", async () => {
+    const a = await seed();
+    await moveRowToShard(a.ids[0]);
+    await moveRowToShard(a.ids[1]);
+    await dropRow(a.ids[2]); // a real orphan, for contrast
+    const before = await snapshot();
+
+    const t = await sweepAll(makeEnv({ SHARD_A: shard }), { deleteOrphans: true, maxDeletes: 10 });
+    expect(t).toMatchObject({ live: 2, orphans: 1, orphansRemoved: 1, misfiled: 0 });
+
+    const expected = new Map(before);
+    expected.delete(a.keys[2]);
+    expect(await snapshot()).toEqual(expected);
+  });
+
+  it("a row in a shard under another conversation is misfiled, not an orphan", async () => {
+    const a = await seed();
+    const b = await seed();
+    await moveRowToShard(a.ids[0]);
+    const misfiled = chunkObjectKey(b.conv, a.ids[0]);
+    await chunks.put(misfiled, "a's chunk under b's conversation");
+
+    const t = await sweepAll(makeEnv({ SHARD_A: shard }), { deleteOrphans: true, maxDeletes: 10 });
+    expect(t).toMatchObject({ orphans: 0, orphansRemoved: 0, misfiled: 1 });
+    expect(await chunks.head(misfiled)).not.toBeNull();
+  });
+
+  it("fails closed when a shard's lookup fails: nothing is deleted", async () => {
+    const a = await seed();
+    await dropRow(a.ids[0]);
+    const before = await snapshot();
+    const broken = {
+      prepare: () => ({
+        bind: () => ({
+          all: async () => {
+            throw new Error("D1_ERROR: shard unavailable");
+          },
+        }),
+      }),
+    } as unknown as D1Database;
+
+    await expect(sweepAll(makeEnv({ SHARD_A: broken }), { deleteOrphans: true, maxDeletes: 10 })).rejects.toThrow(
+      /shard unavailable/,
+    );
+    expect(await snapshot()).toEqual(before);
   });
 });

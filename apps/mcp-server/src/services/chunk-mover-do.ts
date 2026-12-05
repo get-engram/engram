@@ -27,6 +27,7 @@ import type { Env } from "../types.js";
  *   POST /start {mode: "copy"|"verify", org?, start?, repair?, force?}
  *   POST /start {mode: "clear", maxClears, org?, start?, force?}
  *   POST /start {mode: "orphans", delete?, maxDeletes?, force?}
+ *   POST /daily — the nightly clear (engram#820), see below
  *   POST /stop
  *   GET  /status
  *
@@ -51,6 +52,20 @@ import type { Env } from "../types.js";
  * run's `orphans`. A page whose orphans would pass it deletes nothing and
  * stops the run.
  */
+
+/**
+ * The nightly clear (engram#820). Saves put each new chunk's text in R2
+ * already; only a clear empties the D1 copy, so without one D1 keeps
+ * growing at the full rate. POST /daily starts a clear across every
+ * organization from `dailyFrom`: the ceiling of the last clear across
+ * every organization that walked all the way to it. It starts nothing
+ * before such a clear has finished (rows below that point may have no
+ * copy yet), while another run is active, or after a clear stopped because
+ * some text might exist nowhere — a person looks at that first.
+ */
+const DAILY_MAX_CLEARS = 300_000;
+/** A clear that stopped like this is never followed by a nightly one. */
+const UNSAFE_STOP = /^(lost|restore failed)/;
 
 const BATCHES_PER_ALARM = 4;
 const REARM_MS = 750;
@@ -245,43 +260,28 @@ export class ChunkMoverDO {
       if (s?.active && !parsed.force) {
         return Response.json({ error: "a run is active; stop it or pass force", status: s }, { status: 409 });
       }
-      // A clear walks only the rows there now: each row it clears moves
-      // above all of them (clearChunkTexts), and rows saved after the start
-      // are inside the settle window anyway.
-      let upto: number | null = null;
-      if (parsed.mode === "clear") {
-        try {
-          upto = await getMaxChunkRowid(this.env.DB);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          return Response.json({ error: `could not read the highest rowid: ${message}` }, { status: 503 });
-        }
+      return this.begin(parsed);
+    }
+
+    if (req.method === "POST" && url.pathname === "/daily") {
+      if (s?.active) return Response.json({ started: false, reason: "a run is active" });
+      if (s?.mode === "clear" && s.stoppedReason && UNSAFE_STOP.test(s.stoppedReason)) {
+        return Response.json({ started: false, reason: `the last clear stopped: ${s.stoppedReason}` });
       }
-      const next: ChunkMoverState = {
-        ...emptyCounts(),
-        runId: crypto.randomUUID(),
-        mode: parsed.mode,
-        org: parsed.org,
-        repair: parsed.repair,
-        cur: parsed.start,
-        upto,
-        maxClears: parsed.maxClears,
-        listAfter: null,
-        deleteOrphans: parsed.deleteOrphans,
-        maxDeletes: parsed.maxDeletes,
-        active: true,
-        startedAt: new Date().toISOString(),
-        finishedAt: null,
-        stoppedReason: null,
-        batches: 0,
-        errors: 0,
-        consecutiveErrors: 0,
-        lastError: null,
-        samples: [],
-      };
-      await this.save(next);
-      await this.state.storage.setAlarm(Date.now() + 100);
-      return Response.json({ started: true, ...next });
+      const from = await this.state.storage.get("dailyFrom");
+      if (typeof from !== "number") {
+        return Response.json({ started: false, reason: "no clear across every organization has finished yet" });
+      }
+      return this.begin({
+        mode: "clear",
+        org: null,
+        start: from,
+        repair: false,
+        deleteOrphans: false,
+        maxDeletes: 0,
+        maxClears: DAILY_MAX_CLEARS,
+        force: false,
+      });
     }
 
     if (req.method === "POST" && url.pathname === "/stop") {
@@ -298,10 +298,52 @@ export class ChunkMoverDO {
 
     if (req.method === "GET" && url.pathname === "/status") {
       const alarm = await this.state.storage.getAlarm();
-      return Response.json({ ...(s ?? { active: false, never_started: true }), alarmSet: alarm !== null });
+      const dailyFrom = (await this.state.storage.get("dailyFrom")) ?? null;
+      return Response.json({ ...(s ?? { active: false, never_started: true }), alarmSet: alarm !== null, dailyFrom });
     }
 
     return Response.json({ error: "not found" }, { status: 404 });
+  }
+
+  /** Starts a run from validated options (/start and /daily). */
+  private async begin(o: StartOptions): Promise<Response> {
+    // A clear walks only the rows there now: each row it clears moves
+    // above all of them (clearChunkTexts), and rows saved after the start
+    // are inside the settle window anyway.
+    let upto: number | null = null;
+    if (o.mode === "clear") {
+      try {
+        upto = await getMaxChunkRowid(this.env.DB);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return Response.json({ error: `could not read the highest rowid: ${message}` }, { status: 503 });
+      }
+    }
+    const next: ChunkMoverState = {
+      ...emptyCounts(),
+      runId: crypto.randomUUID(),
+      mode: o.mode,
+      org: o.org,
+      repair: o.repair,
+      cur: o.start,
+      upto,
+      maxClears: o.maxClears,
+      listAfter: null,
+      deleteOrphans: o.deleteOrphans,
+      maxDeletes: o.maxDeletes,
+      active: true,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      stoppedReason: null,
+      batches: 0,
+      errors: 0,
+      consecutiveErrors: 0,
+      lastError: null,
+      samples: [],
+    };
+    await this.save(next);
+    await this.state.storage.setAlarm(Date.now() + 100);
+    return Response.json({ started: true, ...next });
   }
 
   async alarm(): Promise<void> {
@@ -413,6 +455,13 @@ export class ChunkMoverDO {
           s.active = false;
           s.finishedAt = new Date().toISOString();
           if (!halted) s.stoppedReason = "finished";
+        }
+        // A clear across every organization that reached its ceiling has
+        // dealt with every row below it: the nightly clear starts there.
+        const reached = !halted && done && s.mode === "clear" && s.org === null ? s.upto : null;
+        if (typeof reached === "number") {
+          const prev = await this.state.storage.get("dailyFrom");
+          await this.state.storage.put("dailyFrom", Math.max(typeof prev === "number" ? prev : 0, reached));
         }
         await this.save(s);
         if (!s.active) break;

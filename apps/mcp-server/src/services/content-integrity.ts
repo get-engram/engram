@@ -11,6 +11,7 @@ import { loadChunkTexts } from "./chunk-store.js";
 import { audit } from "./audit.js";
 import { mapConcurrent } from "../utils/map-concurrent.js";
 import type { Env } from "../types.js";
+import { allDatabases } from "./shards.js";
 
 /**
  * Content-integrity scan and repair for R2-backed messages (engram#541).
@@ -264,7 +265,7 @@ export async function writeBackBody(
   // the put above created it again. With the row gone for good nothing
   // would ever read or delete that object, so remove it now.
   try {
-    if (!(await messageExists(env.DB, row.id))) {
+    if (!(await existsAnywhere(env, row.id))) {
       await deleteContent(env, [row.id]);
       console.warn(`[content-integrity] message ${row.id} was deleted while its body was rebuilt; removed the body again`);
       return { written: false, reason: "the message was deleted while its body was rebuilt" };
@@ -472,4 +473,16 @@ async function extractFromWindow(
     };
   }
   return body;
+}
+
+/**
+ * Whether a message has a row in any database (services/shards.ts). Ids
+ * are never reused, so none anywhere means it is gone for good; a row in
+ * a shard is not gone. A failed lookup throws, and the body stays.
+ */
+async function existsAnywhere(env: Env, messageId: string): Promise<boolean> {
+  for (const db of allDatabases(env)) {
+    if (await messageExists(db, messageId)) return true;
+  }
+  return false;
 }

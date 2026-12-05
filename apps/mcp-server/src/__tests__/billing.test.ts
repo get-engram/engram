@@ -509,12 +509,11 @@ describe("webhook: customer.subscription.updated", () => {
     expect(res.status).toBe(200);
   });
 
-  // past_due means a renewal charge failed and Stripe is still retrying —
-  // the customer intends to pay, so the plan is NOT revoked mid-dunning.
-  // Stripe escalates to unpaid/canceled when retries are exhausted; those
-  // churn (see the tests below). The mock D1 doesn't apply UPDATEs, so this
-  // asserts the handler accepts the event without erroring.
-  it("accepts past_due without churning (dunning, not cancellation)", async () => {
+  // past_due means a renewal charge failed and Stripe is still retrying.
+  // Since engram#831 that pauses the plan (payment-pause.d1.test.ts covers
+  // the SQL); it is not a churn. Stripe escalates to unpaid/canceled when
+  // retries are exhausted; those churn (see the tests below).
+  it("accepts past_due without churning (a pause, not a cancellation)", async () => {
     const db = createMockD1();
     const env = createBillingEnv(db);
     await insertOrganizationWithEmail(db, "org_pastdue", "PastDue Org", "pastdue@example.com");
@@ -1290,6 +1289,7 @@ describe("webhook: billing notices (engram#747)", () => {
 
   describe("invoice.payment_failed", () => {
     it("emails the first failure of a renewal, with Stripe's page for paying it", async () => {
+      const log = tapStatements(db);
       const res = await sendWebhookEvent(createWebhookApp(), env, renewalFailed("evt_pf_first"));
       expect(res.status).toBe(200);
       expect(sent()).toEqual([
@@ -1299,6 +1299,7 @@ describe("webhook: billing notices (engram#747)", () => {
           body: {
             to: "dun@example.com",
             tier: "pro",
+            paused: true,
             amount_due: 900,
             currency: "usd",
             next_payment_attempt: "2026-11-14T00:00:00.000Z",
@@ -1307,9 +1308,10 @@ describe("webhook: billing notices (engram#747)", () => {
           },
         },
       ]);
-      // A failed renewal is not a cancellation: the org keeps its plan.
-      const org = (await getOrganizationById(db, "org_dun")) as { tier: string };
-      expect(org.tier).toBe("pro");
+      // A failed renewal pauses the plan until it is paid (engram#831). The
+      // mock D1 can't run that UPDATE; payment-pause.d1.test.ts runs it for real.
+      const pause = log.find((s) => /SET payment_paused_tier = tier/.test(s.sql));
+      expect(pause?.args).toEqual(["org_dun", "pro"]);
     });
 
     it("stays quiet on the retries after the first failure, the last one included", async () => {

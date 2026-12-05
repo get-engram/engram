@@ -66,6 +66,7 @@ import {
   loadFastMetrics,
   loadSlowMetrics,
 } from "../services/admin-metrics.js";
+import { loadConversationGrowth } from "../services/conversation-growth.js";
 import { ftsRowid, orgFtsToken } from "@getengram/db";
 import { loadChunkTexts } from "../services/chunk-store.js";
 import { PAID_TIERS, sqlTierList } from "@getengram/shared";
@@ -183,6 +184,15 @@ admin.get("/timeseries", async (c) => {
   }
 
   return c.json({ days, paid_now: paidRows?.n ?? 0, series: out });
+});
+
+// ---------------------------------------------------------------------------
+// GET /admin/conversation-growth — conversations created per day since the
+// first one, with the running total, for the admin's growth chart. Cached
+// for ten minutes per isolate (see services/conversation-growth.ts).
+// ---------------------------------------------------------------------------
+admin.get("/conversation-growth", async (c) => {
+  return c.json(await loadConversationGrowth(c.env.DB));
 });
 
 // ---------------------------------------------------------------------------

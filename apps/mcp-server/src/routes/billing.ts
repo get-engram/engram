@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { clearPaymentPause, pauseForPayment } from "../services/payment-pause.js";
 import {
   claimStripeWebhookEvent,
   getOrganizationById,
@@ -447,13 +448,15 @@ type NoticeOrg = {
 };
 
 /**
- * A renewal charge was declined. Stripe retries it for about two weeks before
- * it cancels the plan; this tells the customer while there is still time to
- * fix it. Only a renewal's first failure is announced (the retries after it
- * stay quiet), and the email links Stripe's own page for paying that invoice.
+ * A renewal charge was declined (engram#747). Since engram#831 the plan is
+ * paused right away: the org reads Free until the renewal is paid, and the
+ * active-subscription update puts it back. Stripe keeps retrying for about
+ * two weeks before it cancels. Every failure pauses (idempotently); only a
+ * renewal's first failure is announced, and the email links Stripe's own
+ * page for paying that invoice.
  */
-async function notifyPaymentFailed(env: Env, invoice: Record<string, unknown>): Promise<void> {
-  if (invoice.billing_reason !== "subscription_cycle" || invoice.attempt_count !== 1) return;
+async function handlePaymentFailed(env: Env, invoice: Record<string, unknown>): Promise<void> {
+  if (invoice.billing_reason !== "subscription_cycle") return;
 
   // The endpoint runs API 2026-04-22.dahlia, which carries the subscription
   // (and the metadata checkout stamped on it) under parent.subscription_details.
@@ -469,20 +472,21 @@ async function notifyPaymentFailed(env: Env, invoice: Record<string, unknown>): 
     typeof metaOrgId === "string" && metaOrgId ? metaOrgId : await resolveOrgIdFromEvent(env, invoice);
   if (!orgId) return;
 
-  const org = (await getOrganizationById(env.DB, orgId)) as NoticeOrg | null;
-  // The email tells them they are still on their plan, so it goes only to an
-  // org that is.
-  if (!org || org.deleted_at || !org.tier || org.tier === "free") return;
-  // A renewal of a subscription the org has since replaced is not theirs to fix.
-  if (org.stripe_subscription_id && subscriptionId && org.stripe_subscription_id !== subscriptionId) return;
+  // Null: a replaced subscription, an admin grant, or no paid plan. Nothing
+  // of theirs to pause, so nothing to tell them either.
+  const pausedTier = await pauseForPayment(env.DB, orgId, subscriptionId);
+  if (!pausedTier || invoice.attempt_count !== 1) return;
 
+  const org = (await getOrganizationById(env.DB, orgId)) as NoticeOrg | null;
+  if (!org || org.deleted_at) return;
   const to = org.email ?? (typeof invoice.customer_email === "string" ? invoice.customer_email : null);
   if (!to) return;
 
   const next = invoice.next_payment_attempt;
   await sendBillingNotice(env, "payment-failed", {
     to,
-    tier: org.tier,
+    tier: pausedTier,
+    paused: true,
     amount_due: invoice.amount_due,
     currency: invoice.currency,
     next_payment_attempt: typeof next === "number" && next > 0 ? new Date(next * 1000).toISOString() : null,
@@ -576,6 +580,13 @@ async function applyStripeEvent(env: Env, event: StripeEvent): Promise<void> {
         )
           .bind(cancelling ? 1 : 0, cancelling ? 1 : 0, orgId)
           .run();
+        // Paid again after a failed renewal (engram#831): the tier is back.
+        await clearPaymentPause(env.DB, orgId);
+      } else if (status === "past_due") {
+        // A renewal failed and Stripe is retrying it. Pause the plan until it
+        // is paid (engram#831); the branch above restores it. Usually
+        // invoice.payment_failed has already paused it, and this is a no-op.
+        await pauseForPayment(env.DB, orgId, subscriptionId);
       } else if (
         status === "canceled" ||
         status === "incomplete_expired" ||
@@ -584,13 +595,9 @@ async function applyStripeEvent(env: Env, event: StripeEvent): Promise<void> {
         // Only downgrade if this event is for the org's current sub (guards
         // against out-of-order events from a superseded subscription).
         //
-        // NOTE: `past_due` is deliberately NOT in this list. It means a
-        // renewal charge failed and Stripe is still retrying (dunning runs for
-        // weeks and usually recovers) — the customer intends to pay and
-        // yanking their plan mid-retry is both wrong and a good way to lose
-        // them. Stripe escalates to `unpaid` or `canceled` when dunning is
-        // exhausted, and those DO churn here. Observed: a paying customer's
-        // card bounced and they were instantly downgraded to free.
+        // `past_due` is not a churn: it pauses the plan (above) and comes
+        // back on payment. Stripe escalates to `unpaid` or `canceled` when
+        // its retries run out, and those churn here.
         await churnIfCurrentSub(env.DB, orgId, subscriptionId);
       }
       break;
@@ -606,8 +613,8 @@ async function applyStripeEvent(env: Env, event: StripeEvent): Promise<void> {
     }
 
     case "invoice.payment_failed":
-      // A declined renewal: tell the customer while Stripe retries (engram#747).
-      await notifyPaymentFailed(env, obj);
+      // A declined renewal: pause the plan and tell the customer (engram#747, #831).
+      await handlePaymentFailed(env, obj);
       break;
 
     default:

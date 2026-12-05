@@ -1,5 +1,6 @@
 import type { Env } from "../types.js";
 import { priceToTier } from "./stripe.js";
+import { clearPaymentPause, pauseForPayment } from "./payment-pause.js";
 import { resolveCachedCustomer, type ResolvedCustomer } from "./stripe-customer.js";
 
 // ---------------------------------------------------------------------------
@@ -15,8 +16,9 @@ import { resolveCachedCustomer, type ResolvedCustomer } from "./stripe-customer.
 //   - an active admin grant/comp (grace_ends_at in the future) → never churn.
 //   - an EMPTY Stripe result is a stale customer id, NOT a cancellation → skip.
 //   - a recoverable sub (past_due dunning / paused / incomplete) → don't
-//     downgrade; the customer may still pay. Only churn on genuinely terminal
-//     subs (canceled / incomplete_expired / unpaid).
+//     churn; the customer may still pay. A past_due one pauses the plan
+//     until it is paid (engram#831), which an active sub undoes. Only churn
+//     on genuinely terminal subs (canceled / incomplete_expired / unpaid).
 //   - a cached customer stamped for ANOTHER org (engram#443) → unlink it and
 //     sync nothing; its subscription is not this org's entitlement.
 // ---------------------------------------------------------------------------
@@ -159,6 +161,7 @@ export async function syncOrganizationFromStripe(
     )
       .bind(tier, activeSub.id, seatLimit, cancelling ? 1 : 0, cancelling ? 1 : 0, org.id)
       .run();
+    await clearPaymentPause(env.DB, org.id);
 
     return {
       synced: true,
@@ -186,8 +189,14 @@ export async function syncOrganizationFromStripe(
     (s) => s.status === "past_due" || s.status === "paused" || s.status === "incomplete",
   );
   if (recoverable) {
-    // In dunning / paused / incomplete — the customer may still pay. Keep
-    // their tier; a real cancellation will surface as a terminal sub later.
+    // In dunning / paused / incomplete — the customer may still pay, so no
+    // churn; a real cancellation will surface as a terminal sub later. An
+    // unpaid renewal (past_due) pauses the plan meanwhile (engram#831), in
+    // case the webhook that should have paused it was missed.
+    if (recoverable.status === "past_due") {
+      const paused = await pauseForPayment(env.DB, org.id, recoverable.id);
+      if (paused) return { synced: false, reason: "in_dunning", tier: "free" };
+    }
     return { synced: false, reason: "in_dunning", tier: org.tier };
   }
 

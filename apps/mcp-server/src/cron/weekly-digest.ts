@@ -1,6 +1,6 @@
 import type { Env } from "../types.js";
 import { lifecycleMail } from "../services/secrets.js";
-import { dbFor } from "../services/shards.js";
+import { dbFor, rowsAcrossOrgs } from "../services/shards.js";
 
 /**
  * Weekly memory digest (engram#256), sent Mondays from the 13:00 cron.
@@ -23,23 +23,37 @@ export async function sendWeeklyDigests(env: Env): Promise<number> {
 
   // Orgs with activity in the last 7 days, an email, and no opt-out. The
   // week's messages are counted per org first, read through
-  // idx_messages_created, and only then joined to organizations. Joined
+  // idx_messages_created, and only then matched to organizations. Joined
   // directly, SQLite with statistics read each org's messages through
   // idx_messages_org, which is every message ever stored (engram#743).
   // message-window-plans.d1.test.ts checks the plan with and without
-  // statistics.
-  const active = await env.DB.prepare(
-    `SELECT o.id, o.name, o.email, w.saved
-     FROM (SELECT organization_id, COUNT(*) AS saved
-           FROM messages INDEXED BY idx_messages_created
-           WHERE created_at >= datetime('now', '-7 days')
-           GROUP BY organization_id) w
-     JOIN organizations o ON o.id = w.organization_id
-     WHERE o.deleted_at IS NULL
-       AND o.email IS NOT NULL
-       AND o.digest_opt_out = 0
-     LIMIT 500`,
-  ).all<WeeklyRow>();
+  // statistics. The two steps are separate reads because an organization's
+  // messages can be in another database than its row (engram#394).
+  const week = await rowsAcrossOrgs<{ organization_id: string; saved: number }>(
+    env,
+    (s) =>
+      `SELECT organization_id, COUNT(*) AS saved
+       FROM messages INDEXED BY idx_messages_created
+       WHERE created_at >= datetime('now', '-7 days')${s.and("organization_id")}
+       GROUP BY organization_id`,
+  );
+  const saved = new Map(week.map((r) => [r.organization_id, r.saved]));
+  const active = { results: [] as WeeklyRow[] };
+  const ids = [...saved.keys()];
+  for (let i = 0; i < ids.length && active.results.length < 500; i += 500) {
+    const orgs = await env.DB.prepare(
+      `SELECT id, name, email FROM organizations
+       WHERE id IN (SELECT value FROM json_each(?))
+         AND deleted_at IS NULL
+         AND email IS NOT NULL
+         AND digest_opt_out = 0`,
+    )
+      .bind(JSON.stringify(ids.slice(i, i + 500)))
+      .all<Omit<WeeklyRow, "saved">>();
+    for (const o of orgs.results ?? []) {
+      if (active.results.length < 500) active.results.push({ ...o, saved: saved.get(o.id) ?? 0 });
+    }
+  }
 
   let sent = 0;
   for (const org of active.results ?? []) {

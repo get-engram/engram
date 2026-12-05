@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { orgFtsToken, reconcileOrgCounters } from "@getengram/db";
 import type { Env } from "../types.js";
 import { loadChunkTexts } from "../services/chunk-store.js";
+import { orgDatabases } from "../services/shards.js";
 
 /**
  * Merge one organization's data into another.
@@ -87,6 +88,7 @@ async function moveConversation(
   conversationId: string,
   fromOrg: string,
   toOrg: string,
+  data: D1Database = env.DB,
 ): Promise<{
   chunks: number;
   vectors: number;
@@ -107,7 +109,7 @@ async function moveConversation(
   // already on the target org — a source-only filter would find nothing,
   // silently skip the vector rewrite, and strand those memories outside
   // semantic search forever.
-  const chunkRows = await env.DB.prepare(
+  const chunkRows = await data.prepare(
     "SELECT id, vectorize_id, fts_rowid, chunk_text, chunk_encoding FROM conversation_chunks WHERE conversation_id = ? AND organization_id IN (?, ?)",
   )
     .bind(conversationId, fromOrg, toOrg)
@@ -137,7 +139,7 @@ async function moveConversation(
       );
     }
 
-    await env.DB.prepare(
+    await data.prepare(
       "UPDATE conversation_chunks SET organization_id = ? WHERE conversation_id = ? AND organization_id = ?",
     )
       .bind(toOrg, conversationId, fromOrg)
@@ -155,16 +157,16 @@ async function moveConversation(
       if (withRowids.length === 0) continue;
       const ph = withRowids.map(() => "?").join(",");
       const stmts = [
-        env.DB.prepare(`DELETE FROM chunks_fts_v2 WHERE rowid IN (${ph})`).bind(
+        data.prepare(`DELETE FROM chunks_fts_v2 WHERE rowid IN (${ph})`).bind(
           ...withRowids.map((c) => c.fts_rowid as number),
         ),
         ...withRowids.map((c) =>
-          env.DB.prepare(
+          data.prepare(
             "INSERT INTO chunks_fts_v2(rowid, chunk_text, org) VALUES (?, ?, ?)",
           ).bind(c.fts_rowid as number, texts.get(c.id) as string, newToken),
         ),
       ];
-      await env.DB.batch(stmts);
+      await data.batch(stmts);
     }
   }
 
@@ -219,30 +221,38 @@ async function moveConversation(
   // moved. The vault has one composite (organization_id, conversation_id)
   // index and needs no hint; conversation-scope-plans.d1.test.ts pins all
   // four plans.
-  const results = await env.DB.batch([
-    env.DB.prepare(
+  // Kept images and files (engram#829). Their R2 keys hold no org, so only
+  // the rows move; the target's plan limits apply from here on. The rows are
+  // in the main database for every organization (engram#394): in the same
+  // batch when the conversation is there too, otherwise first, so a failed
+  // batch leaves them on the target and the retry finds nothing to move.
+  const moveAttachments = env.DB.prepare(
+    "UPDATE attachments INDEXED BY idx_attachments_conv SET organization_id = ? WHERE conversation_id = ? AND organization_id = ?",
+  ).bind(toOrg, conversationId, fromOrg);
+  const attachmentsHere = data === env.DB ? [moveAttachments] : [];
+  if (data !== env.DB) await moveAttachments.run();
+  const results = await data.batch([
+    data.prepare(
       "UPDATE messages INDEXED BY idx_messages_conv_seq SET organization_id = ? WHERE conversation_id = ? AND organization_id = ?",
     ).bind(toOrg, conversationId, fromOrg),
-    env.DB.prepare(
+    data.prepare(
       "UPDATE conversation_tags INDEXED BY sqlite_autoindex_conversation_tags_1 SET organization_id = ? WHERE conversation_id = ? AND organization_id = ?",
     ).bind(toOrg, conversationId, fromOrg),
-    env.DB.prepare(
+    data.prepare(
       "UPDATE message_revisions INDEXED BY idx_message_revisions_conv SET organization_id = ? WHERE conversation_id = ? AND organization_id = ?",
     ).bind(toOrg, conversationId, fromOrg),
-    env.DB.prepare(
+    data.prepare(
       "UPDATE secrets_vault SET organization_id = ? WHERE conversation_id = ? AND organization_id = ?",
     ).bind(toOrg, conversationId, fromOrg),
     // Held-back reindexes (engram#575): the target's admin applies them.
-    env.DB.prepare(
+    data.prepare(
       "UPDATE reindex_kept INDEXED BY idx_reindex_kept_conv SET organization_id = ? WHERE conversation_id = ? AND organization_id = ?",
     ).bind(toOrg, conversationId, fromOrg),
-    // Kept images and files (engram#829). Their R2 keys hold no org, so
-    // only the rows move; the target's plan limits apply from here on.
-    env.DB.prepare(
-      "UPDATE attachments INDEXED BY idx_attachments_conv SET organization_id = ? WHERE conversation_id = ? AND organization_id = ?",
-    ).bind(toOrg, conversationId, fromOrg),
+    // Kept images and files (engram#829), when their rows share the batch's
+    // database; otherwise they moved just before it.
+    ...attachmentsHere,
     // The conversation header, last (see the ordering note above).
-    env.DB.prepare(
+    data.prepare(
       "UPDATE conversations SET organization_id = ? WHERE id = ? AND organization_id = ?",
     ).bind(toOrg, conversationId, fromOrg),
   ]);
@@ -290,8 +300,8 @@ async function moveNamedSecrets(env: Env, fromOrg: string, toOrg: string): Promi
  * deletes by organization_id. All zeros is the only state in which deleting
  * the source loses nothing (engram#562).
  */
-async function sourceLeftovers(env: Env, orgId: string) {
-  const row = await env.DB.prepare(
+async function sourceLeftovers(env: Env, orgId: string, data: D1Database = env.DB) {
+  const row = await data.prepare(
     `SELECT
        (SELECT COUNT(*) FROM conversations       WHERE organization_id = ?) AS conversations,
        (SELECT COUNT(*) FROM messages            WHERE organization_id = ?) AS messages,
@@ -299,11 +309,9 @@ async function sourceLeftovers(env: Env, orgId: string) {
        (SELECT COUNT(*) FROM conversation_tags   WHERE organization_id = ?) AS tags,
        (SELECT COUNT(*) FROM message_revisions   WHERE organization_id = ?) AS revisions,
        (SELECT COUNT(*) FROM secrets_vault       WHERE organization_id = ?) AS vault,
-       (SELECT COUNT(*) FROM reindex_kept        WHERE organization_id = ?) AS kept,
-       (SELECT COUNT(*) FROM attachments         WHERE organization_id = ?) AS attachments,
-       (SELECT COUNT(*) FROM named_secrets       WHERE organization_id = ?) AS named_secrets`,
+       (SELECT COUNT(*) FROM reindex_kept        WHERE organization_id = ?) AS kept`,
   )
-    .bind(orgId, orgId, orgId, orgId, orgId, orgId, orgId, orgId, orgId)
+    .bind(orgId, orgId, orgId, orgId, orgId, orgId, orgId)
     .first<{
       conversations: number;
       messages: number;
@@ -312,11 +320,17 @@ async function sourceLeftovers(env: Env, orgId: string) {
       revisions: number;
       vault: number;
       kept: number;
-      attachments: number;
-      named_secrets: number;
     }>();
-  return (
-    row ?? {
+  // Named secrets and kept files' rows are the account's, in the main
+  // database (engram#394, engram#829).
+  const secrets = await env.DB.prepare(
+    `SELECT (SELECT COUNT(*) FROM named_secrets WHERE organization_id = ?) AS n,
+            (SELECT COUNT(*) FROM attachments   WHERE organization_id = ?) AS attachments`,
+  )
+    .bind(orgId, orgId)
+    .first<{ n: number; attachments: number }>();
+  return {
+    ...(row ?? {
       conversations: 0,
       messages: 0,
       chunks: 0,
@@ -324,10 +338,10 @@ async function sourceLeftovers(env: Env, orgId: string) {
       revisions: 0,
       vault: 0,
       kept: 0,
-      attachments: 0,
-      named_secrets: 0,
-    }
-  );
+    }),
+    attachments: secrets?.attachments ?? 0,
+    named_secrets: secrets?.n ?? 0,
+  };
 }
 
 /**
@@ -343,8 +357,8 @@ async function sourceLeftovers(env: Env, orgId: string) {
  * conversations.seat_id carries no foreign key (migration 0027), so purging
  * the source's seats can never delete a conversation, merged or not.
  */
-async function countPrivateSeatConversations(env: Env, orgId: string): Promise<number> {
-  const row = await env.DB.prepare(
+async function countPrivateSeatConversations(data: D1Database, orgId: string): Promise<number> {
+  const row = await data.prepare(
     "SELECT COUNT(*) AS n FROM conversations WHERE organization_id = ? AND visibility = 'private' AND seat_id IS NOT NULL",
   )
     .bind(orgId)
@@ -393,6 +407,21 @@ mergeOrgs.post("/merge-orgs", async (c) => {
   if (!from) return c.json({ error: `no live organization for ${fromEmail}` }, 404);
   if (!to) return c.json({ error: `no live organization for ${toEmail}` }, 404);
 
+  // A merge moves rows by re-labelling them, which works only inside one
+  // database. Two accounts kept in different ones would need a copy and a
+  // delete, which this route does not do yet (engram#394).
+  const [fromDbs, toDbs] = await Promise.all([orgDatabases(c.env, from.id), orgDatabases(c.env, to.id)]);
+  if (fromDbs.data !== toDbs.data) {
+    return c.json(
+      {
+        error:
+          "The two accounts are kept in different databases. A merge across databases is not supported yet; nothing was moved.",
+      },
+      409,
+    );
+  }
+  const data = fromDbs.data;
+
   // Everything still sitting on the source org. Re-read every call, so this
   // doubles as the resume cursor and the completion check.
   // Normal mode scans what still sits on the source org. `conversation_ids`
@@ -405,7 +434,7 @@ mergeOrgs.post("/merge-orgs", async (c) => {
   if (Array.isArray(body.conversation_ids) && body.conversation_ids.length > 0) {
     pendingIds = body.conversation_ids.filter((x): x is string => typeof x === "string");
   } else {
-    const pending = await c.env.DB.prepare(
+    const pending = await data.prepare(
       "SELECT id FROM conversations WHERE organization_id = ? ORDER BY created_at",
     )
       .bind(from.id)
@@ -413,14 +442,14 @@ mergeOrgs.post("/merge-orgs", async (c) => {
     pendingIds = (pending.results ?? []).map((r) => r.id);
   }
 
-  const privateToSeats = await countPrivateSeatConversations(c.env, from.id);
+  const privateToSeats = await countPrivateSeatConversations(data, from.id);
 
   if (dryRun) {
     return c.json({
       dry_run: true,
       from: {
         ...from,
-        ...(await sourceLeftovers(c.env, from.id)),
+        ...(await sourceLeftovers(c.env, from.id, data)),
         pending: pendingIds.length,
         private_to_seats: privateToSeats,
       },
@@ -459,7 +488,7 @@ mergeOrgs.post("/merge-orgs", async (c) => {
 
   for (const id of slice) {
     try {
-      const r = await moveConversation(c.env, id, from.id, to.id);
+      const r = await moveConversation(c.env, id, from.id, to.id, data);
       moved.conversations++;
       moved.messages += r.messages;
       moved.chunks += r.chunks;
@@ -489,10 +518,10 @@ mergeOrgs.post("/merge-orgs", async (c) => {
   // stays overstated and the destination understated (the cause of a merged
   // org's ~75k message undercount). COUNT-based, so it's exact and idempotent
   // across the multi-call merge.
-  await reconcileOrgCounters(c.env.DB, from.id);
-  await reconcileOrgCounters(c.env.DB, to.id);
+  await reconcileOrgCounters(c.env.DB, from.id, data);
+  await reconcileOrgCounters(c.env.DB, to.id, data);
 
-  const leftovers = await sourceLeftovers(c.env, from.id);
+  const leftovers = await sourceLeftovers(c.env, from.id, data);
   const sourceEmpty = Object.values(leftovers).every((n) => n === 0);
 
   return c.json({

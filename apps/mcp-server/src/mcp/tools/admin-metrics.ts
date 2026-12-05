@@ -1,6 +1,13 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Env, AuthContext } from "../../types.js";
+import {
+  orgSlices,
+  shardConversationCounts,
+  sumAcrossOrgs,
+  withShardCounts,
+  type OrgSlice,
+} from "../../services/shards.js";
 
 function adminGuard(auth: AuthContext) {
   if (!auth.isAdmin) {
@@ -45,6 +52,9 @@ export function registerAdminMetrics(
       const denied = adminGuard(auth);
       if (denied) return denied;
 
+      // The per-organization figures add up every database (engram#394).
+      const slices = await orgSlices(env);
+      const across = async (sql: (s: OrgSlice) => string) => ({ n: await sumAcrossOrgs(env, sql) });
       const [orgs, active, tiers, totals, dbSize] = await Promise.all([
         // Total orgs + recent signups
         env.DB.prepare(`
@@ -56,13 +66,14 @@ export function registerAdminMetrics(
         `).first<{ total: number; last_7d: number; last_30d: number }>(),
 
         // Active users (stored ≥1 message in last 30 days)
-        env.DB.prepare(`
-          SELECT COUNT(DISTINCT o.id) as active
-          FROM organizations o
-          JOIN conversations c ON c.organization_id = o.id
-          WHERE c.updated_at >= datetime('now', '-30 days')
-            AND c.message_count > 0
-        `).first<{ active: number }>(),
+        // An organization's conversations are in one database, so the
+        // distinct counts add up.
+        across(
+          (s) => `SELECT COUNT(DISTINCT organization_id) as n
+          FROM conversations
+          WHERE updated_at >= datetime('now', '-30 days')
+            AND message_count > 0${s.and("organization_id")}`,
+        ).then((r) => ({ active: r.n })),
 
         // Tier breakdown
         env.DB.prepare(`
@@ -72,20 +83,20 @@ export function registerAdminMetrics(
         `).all<{ tier: string; count: number }>(),
 
         // Total conversations + messages
-        env.DB.prepare(`
-          SELECT
-            COUNT(*) as conversations,
-            COALESCE(SUM(message_count), 0) as messages
-          FROM conversations
-        `).first<{ conversations: number; messages: number }>(),
+        Promise.all([
+          across((s) => `SELECT COUNT(*) as n FROM conversations${s.where("organization_id")}`),
+          across((s) => `SELECT COALESCE(SUM(message_count), 0) as n FROM conversations${s.where("organization_id")}`),
+        ]).then(([c, m]) => ({ conversations: c.n, messages: m.n })),
 
         // DB row counts
-        env.DB.prepare(`
-          SELECT
-            (SELECT COUNT(*) FROM conversation_chunks) as chunks,
-            (SELECT COUNT(*) FROM api_keys) as api_keys,
-            (SELECT COUNT(*) FROM audit_log) as audit_entries
-        `).first<{ chunks: number; api_keys: number; audit_entries: number }>(),
+        Promise.all([
+          across((s) => `SELECT COUNT(*) as n FROM conversation_chunks${s.where("organization_id")}`),
+          env.DB.prepare(`
+            SELECT
+              (SELECT COUNT(*) FROM api_keys) as api_keys,
+              (SELECT COUNT(*) FROM audit_log) as audit_entries
+          `).first<{ api_keys: number; audit_entries: number }>(),
+        ]).then(([chunks, rest]) => ({ chunks: chunks.n, ...rest })),
       ]);
 
       const tierMap: Record<string, number> = {};
@@ -142,6 +153,13 @@ export function registerAdminMetrics(
       const sortCol = allowedSort[params.sort] ?? "o.created_at";
       const order = params.order === "asc" ? "ASC" : "DESC";
 
+      // Conversations in a shard are counted after (engram#394); sorted by a
+      // count, the page is then cut here.
+      const slices = await orgSlices(env);
+      const own = slices.find((s) => s.binding === "DB");
+      const sharded = slices.length > 1;
+      const cutInJs = sharded && sortCol !== "o.created_at";
+
       const result = await env.DB.prepare(`
         SELECT
           o.id,
@@ -152,12 +170,12 @@ export function registerAdminMetrics(
           COUNT(c.id) as conversations,
           COALESCE(SUM(c.message_count), 0) as total_messages
         FROM organizations o
-        LEFT JOIN conversations c ON c.organization_id = o.id
+        LEFT JOIN conversations c ON c.organization_id = o.id${own?.and("c.organization_id") ?? ""}
         GROUP BY o.id
         ORDER BY ${sortCol} ${order}
-        LIMIT ?
+        ${cutInJs ? "" : "LIMIT ?"}
       `)
-        .bind(params.limit)
+        .bind(...(cutInJs ? [] : [params.limit]))
         .all<{
           id: string;
           name: string;
@@ -167,14 +185,23 @@ export function registerAdminMetrics(
           conversations: number;
           total_messages: number;
         }>();
+      const users = sharded
+        ? withShardCounts(
+            result.results ?? [],
+            await shardConversationCounts(slices),
+            cutInJs
+              ? { key: params.sort as "conversations" | "total_messages", ascending: order === "ASC", offset: 0, limit: params.limit }
+              : undefined,
+          )
+        : result.results;
 
       return {
         content: [
           {
             type: "text" as const,
             text: JSON.stringify({
-              users: result.results,
-              total: result.results.length,
+              users,
+              total: users.length,
             }, null, 2),
           },
         ],

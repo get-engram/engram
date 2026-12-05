@@ -100,3 +100,164 @@ export async function orgDatabaseArgs(
 export async function dbFor(env: Env, organizationId: string): Promise<D1Database> {
   return (await orgDatabases(env, organizationId)).data;
 }
+
+/**
+ * One database's share of the per-organization tables, for a read across
+ * every organization (engram#394 step 2).
+ *
+ * A moved organization's old rows stay in its former database for a while
+ * after the move, so "every row in every database" would count it twice.
+ * Each slice therefore narrows its database to the organizations whose
+ * catalog home it is: `and(col)` / `where(col)` give the SQL to append and
+ * `binds` the values it needs, after every other value of the statement.
+ *
+ * With no shard bound there is one slice, `DB`, and both return "": the
+ * statement is exactly what it was before sharding, plans included.
+ */
+export interface OrgSlice {
+  binding: string;
+  db: D1Database;
+  /** " AND <filter>", or "" when the slice needs none. */
+  and(column: string): string;
+  /** " WHERE <filter>", or "" when the slice needs none. */
+  where(column: string): string;
+  binds: unknown[];
+}
+
+function slice(binding: string, db: D1Database, filter: ((column: string) => string) | null, binds: unknown[]): OrgSlice {
+  return {
+    binding,
+    db,
+    and: (column) => (filter ? ` AND ${filter(column)}` : ""),
+    where: (column) => (filter ? ` WHERE ${filter(column)}` : ""),
+    binds,
+  };
+}
+
+/**
+ * The slices to read for a cross-organization figure: `DB` (less the
+ * organizations homed elsewhere), then each shard that is home to at least
+ * one organization. Throws OrgDatabaseMissingError when the catalog homes
+ * an organization in a database this worker does not bind, rather than
+ * leave it out of the figure.
+ */
+export async function orgSlices(env: Env): Promise<OrgSlice[]> {
+  const shards = shardBindings(env);
+  if (shards.length === 0) return [slice("DB", env.DB, null, [])];
+  const homed = await env.DB
+    .prepare("SELECT organization_id, binding FROM org_databases WHERE binding != 'DB'")
+    .all<{ organization_id: string; binding: string }>();
+  const byBinding = new Map<string, string[]>();
+  for (const r of homed.results ?? []) {
+    if (!shards.includes(r.binding)) throw new OrgDatabaseMissingError(r.organization_id, r.binding);
+    byBinding.set(r.binding, [...(byBinding.get(r.binding) ?? []), r.organization_id]);
+  }
+  const bindings = env as unknown as Record<string, D1Database>;
+  return [
+    // The catalog lives in DB, so DB can leave the others out itself.
+    slice(
+      "DB",
+      env.DB,
+      byBinding.size === 0
+        ? null
+        : (column) => `${column} NOT IN (SELECT organization_id FROM org_databases WHERE binding != 'DB')`,
+      [],
+    ),
+    ...[...byBinding].map(([binding, orgs]) =>
+      slice(binding, bindings[binding], (column) => `${column} IN (SELECT value FROM json_each(?))`, [
+        JSON.stringify(orgs),
+      ]),
+    ),
+  ];
+}
+
+/** Add up one number across every slice. `sql(s)` must name it `n`. */
+export async function sumAcrossOrgs(
+  env: Env,
+  sql: (s: OrgSlice) => string,
+  binds: unknown[] = [],
+): Promise<number> {
+  let total = 0;
+  for (const s of await orgSlices(env)) {
+    const row = await s.db.prepare(sql(s)).bind(...binds, ...s.binds).first<{ n: number | null }>();
+    total += row?.n ?? 0;
+  }
+  return total;
+}
+
+/**
+ * Rows keyed by organization, gathered from every slice. An organization
+ * has one home, so no key comes from two slices.
+ */
+export async function rowsAcrossOrgs<T>(
+  env: Env,
+  sql: (s: OrgSlice) => string,
+  binds: unknown[] = [],
+): Promise<T[]> {
+  const out: T[] = [];
+  for (const s of await orgSlices(env)) {
+    const res = await s.db.prepare(sql(s)).bind(...binds, ...s.binds).all<T>();
+    out.push(...(res.results ?? []));
+  }
+  return out;
+}
+
+/** The database a binding name refers to, for the operator's one-database tools. */
+export function databaseNamed(env: Env, binding: string | undefined): D1Database | null {
+  if (!binding || binding === "DB") return env.DB;
+  if (!SHARD_BINDING.test(binding)) return null;
+  return ((env as unknown as Record<string, D1Database | undefined>)[binding]) ?? null;
+}
+
+/**
+ * Conversation and message counts per organization in the shards, for the
+ * account lists that join organizations to conversations in the main
+ * database (engram#394). Empty while no shard is home to an organization.
+ */
+export async function shardConversationCounts(
+  slices: OrgSlice[],
+): Promise<Map<string, { conversations: number; total_messages: number }>> {
+  const counts = new Map<string, { conversations: number; total_messages: number }>();
+  for (const s of slices) {
+    if (s.binding === "DB") continue;
+    const res = await s.db
+      .prepare(
+        `SELECT organization_id, COUNT(*) AS conversations, COALESCE(SUM(message_count), 0) AS total_messages
+         FROM conversations${s.where("organization_id")}
+         GROUP BY organization_id`,
+      )
+      .bind(...s.binds)
+      .all<{ organization_id: string; conversations: number; total_messages: number }>();
+    for (const r of res.results ?? []) {
+      counts.set(r.organization_id, { conversations: r.conversations, total_messages: r.total_messages });
+    }
+  }
+  return counts;
+}
+
+/**
+ * Add the shards' counts to account rows read from the main database and,
+ * when the list is sorted by one of those counts, sort and cut the page
+ * here (the database could only sort by its own part).
+ */
+export function withShardCounts<
+  T extends { id: string; created_at: string; conversations: number; total_messages: number },
+>(
+  rows: T[],
+  counts: Map<string, { conversations: number; total_messages: number }>,
+  cut?: { key: "conversations" | "total_messages"; ascending: boolean; offset: number; limit: number },
+): T[] {
+  let out = rows.map((r) => {
+    const more = counts.get(r.id);
+    return more
+      ? { ...r, conversations: r.conversations + more.conversations, total_messages: r.total_messages + more.total_messages }
+      : r;
+  });
+  if (cut) {
+    const sign = cut.ascending ? 1 : -1;
+    out = out
+      .sort((a, b) => sign * (a[cut.key] - b[cut.key]) || (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0))
+      .slice(cut.offset, cut.offset + cut.limit);
+  }
+  return out;
+}

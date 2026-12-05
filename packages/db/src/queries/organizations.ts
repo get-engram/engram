@@ -460,7 +460,20 @@ export function getStorageUsed(db: D1Database, organizationId: string) {
  * idempotent, so it both fixes a merge and heals pre-existing drift. Safe to
  * call repeatedly and safe to wire into a periodic reconcile.
  */
-export function reconcileOrgCounters(db: D1Database, organizationId: string) {
+export async function reconcileOrgCounters(db: D1Database, organizationId: string, data: D1Database = db) {
+  if (data !== db) {
+    // The org's rows are in a shard (engram#394) and its counters in the
+    // main database: count there, then write here. A save landing between
+    // the two is left out until the next reconcile.
+    const [messages, conversations] = await data.batch<{ n: number }>([
+      data.prepare("SELECT COUNT(*) AS n FROM messages WHERE organization_id = ?").bind(organizationId),
+      data.prepare("SELECT COUNT(*) AS n FROM conversations WHERE organization_id = ?").bind(organizationId),
+    ]);
+    return db
+      .prepare("UPDATE organizations SET messages_stored_total = ?, conversation_count = ? WHERE id = ?")
+      .bind(messages.results?.[0]?.n ?? 0, conversations.results?.[0]?.n ?? 0, organizationId)
+      .run();
+  }
   return db
     .prepare(
       `UPDATE organizations SET

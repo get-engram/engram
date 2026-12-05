@@ -12,6 +12,7 @@ import {
   type AnnualPlans,
 } from "./annual-plans.js";
 import { websiteBearer } from "./secrets.js";
+import { sumAcrossOrgs, type OrgSlice } from "./shards.js";
 import { PRIORITY_SUPPORT_TIERS, sqlTierList } from "@getengram/shared";
 
 export interface DailyReport {
@@ -71,6 +72,7 @@ export interface DailyReport {
 
 export async function buildDailyReport(env: Env): Promise<DailyReport> {
   const db = env.DB;
+  const across = async (sql: (s: OrgSlice) => string) => ({ n: await sumAcrossOrgs(env, sql) });
 
   // D1 health probe: time one simple indexed point-read BEFORE the heavy
   // batch below, so the number reflects baseline latency, not contention
@@ -117,25 +119,22 @@ export async function buildDailyReport(env: Env): Promise<DailyReport> {
     // NOT COUNT(*) over the 3.2M-row messages table — that full scan grows
     // every day and was timing the worker out (the report stopped sending
     // around Aug 4). This mirrors how /admin/metrics stays fast.
-    db
-      .prepare("SELECT COALESCE(SUM(message_count), 0) AS n FROM conversations")
-      .first<{ n: number }>(),
-    db.prepare("SELECT COUNT(*) AS n FROM conversations").first<{ n: number }>(),
+    // Each of the per-organization figures below is added up across every
+    // database that holds organizations' data (engram#394).
+    across((s) => `SELECT COALESCE(SUM(message_count), 0) AS n FROM conversations${s.where("organization_id")}`),
+    across((s) => `SELECT COUNT(*) AS n FROM conversations${s.where("organization_id")}`),
     db
       .prepare(
         "SELECT COUNT(*) AS n FROM organizations WHERE deleted_at IS NULL AND created_at >= datetime('now','-1 day')",
       )
       .first<{ n: number }>(),
-    db
-      .prepare(
-        "SELECT COUNT(*) AS n FROM messages WHERE created_at >= datetime('now','-1 day')",
-      )
-      .first<{ n: number }>(),
-    db
-      .prepare(
-        "SELECT COUNT(*) AS n FROM conversations WHERE created_at >= datetime('now','-1 day')",
-      )
-      .first<{ n: number }>(),
+    across(
+      (s) => `SELECT COUNT(*) AS n FROM messages WHERE created_at >= datetime('now','-1 day')${s.and("organization_id")}`,
+    ),
+    across(
+      (s) =>
+        `SELECT COUNT(*) AS n FROM conversations WHERE created_at >= datetime('now','-1 day')${s.and("organization_id")}`,
+    ),
     // Orgs that stored a message in the last 24 h. INDEXED BY is load-bearing
     // (engram#740). With no planner statistics, SQLite answers the DISTINCT by
     // walking idx_messages_org, every message in the database, and checks
@@ -145,11 +144,12 @@ export async function buildDailyReport(env: Env): Promise<DailyReport> {
     // three report attempts failed. The hint makes it a range read of one
     // day's entries in idx_messages_created; daily-report-plans.d1.test.ts
     // pins it.
-    db
-      .prepare(
-        "SELECT COUNT(DISTINCT organization_id) AS n FROM messages INDEXED BY idx_messages_created WHERE created_at >= datetime('now','-1 day')",
-      )
-      .first<{ n: number }>(),
+    // An organization's messages are in one database, so the distinct
+    // counts add up.
+    across(
+      (s) =>
+        `SELECT COUNT(DISTINCT organization_id) AS n FROM messages INDEXED BY idx_messages_created WHERE created_at >= datetime('now','-1 day')${s.and("organization_id")}`,
+    ),
     db
       .prepare(
         "SELECT email, name, tier, referral_source FROM organizations WHERE deleted_at IS NULL AND created_at >= datetime('now','-1 day') ORDER BY created_at DESC LIMIT 50",

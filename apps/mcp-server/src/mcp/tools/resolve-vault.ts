@@ -4,6 +4,7 @@ import { getVaultEntriesByIds } from "@getengram/db";
 import { audit } from "../../services/audit.js";
 import { hasScope, scopeError } from "../scopes.js";
 import type { Env, AuthContext } from "../../types.js";
+import { dbFor } from "../../services/shards.js";
 
 export function registerResolveVault(
   server: McpServer,
@@ -28,9 +29,10 @@ export function registerResolveVault(
       openWorldHint: false,
     },
     async (params) => {
+      const orgDb = await dbFor(env, auth.organizationId);
       if (!hasScope(auth, "read")) return scopeError("read");
       const result = await getVaultEntriesByIds(
-        env.DB,
+        orgDb,
         params.vault_ids,
         auth.organizationId
       );

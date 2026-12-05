@@ -58,6 +58,7 @@ import {
   authorizationServerMetadata,
 } from "./oauth/metadata.js";
 import type { Env, AuthContext } from "./types.js";
+import { OrgMovingError, SHARD_BINDING } from "./services/shards.js";
 
 type HonoEnv = {
   Bindings: Env;
@@ -109,6 +110,12 @@ app.onError((err, c) => {
   // the client to slow down; a 503 + Retry-After lets callers retry instead of
   // hammering a struggling database. (The CLI daemon retries a 503 on its next
   // flush; honoring Retry-After is engram#596.)
+  // An account being moved between databases (engram#394): a pause, not a
+  // failure. Clients retry a 503.
+  if (err instanceof OrgMovingError) {
+    c.header("Retry-After", String(err.retryAfterSeconds));
+    return c.json({ error: "service_unavailable", message: err.message }, 503);
+  }
   const msg = err.message || "";
   // Shares the retry layer's predicate so the two can't drift. It is kept at
   // least as broad as the regex it replaced — reaching here means retries were
@@ -524,10 +531,15 @@ app.route("/api/v1", v1);
  * Durable Object — can apply it explicitly.
  */
 export function resilient<E>(env: E): E {
-  const e = env as { DB?: D1Database } | undefined;
+  const e = env as ({ DB?: D1Database } & Record<string, unknown>) | undefined;
   // Health checks and some tests invoke fetch with no env, or a partial one.
   if (!e?.DB) return env;
-  return { ...e, DB: withD1Retry(e.DB) } as E;
+  const out: Record<string, unknown> = { ...e, DB: withD1Retry(e.DB) };
+  // Shards (engram#394) get the same retry layer as the main database.
+  for (const name of Object.keys(e)) {
+    if (SHARD_BINDING.test(name)) out[name] = withD1Retry(e[name] as D1Database);
+  }
+  return out as E;
 }
 
 export default {

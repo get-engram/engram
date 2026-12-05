@@ -1,5 +1,6 @@
 import type { Env } from "../types.js";
 import { lifecycleMail } from "../services/secrets.js";
+import { dbFor } from "../services/shards.js";
 
 /**
  * Weekly memory digest (engram#256), sent Mondays from the 13:00 cron.
@@ -43,6 +44,7 @@ export async function sendWeeklyDigests(env: Env): Promise<number> {
   let sent = 0;
   for (const org of active.results ?? []) {
     try {
+      const orgDb = await dbFor(env, org.id);
       const [searches, titles] = await Promise.all([
         env.DB.prepare(
           `SELECT COUNT(*) AS n FROM audit_log
@@ -51,7 +53,7 @@ export async function sendWeeklyDigests(env: Env): Promise<number> {
         )
           .bind(org.id)
           .first<{ n: number }>(),
-        env.DB.prepare(
+        orgDb.prepare(
           `SELECT title FROM conversations
            WHERE organization_id = ? AND updated_at >= datetime('now', '-7 days')
              AND title IS NOT NULL AND title != ''

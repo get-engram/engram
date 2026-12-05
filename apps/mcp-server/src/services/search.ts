@@ -4,6 +4,7 @@ import { generateEmbedding } from "./embedding.js";
 import { getChunksByVectorizeIds, getChunksByIds, searchChunksFts, type ChunkKeywordHit } from "@getengram/db";
 import { isTextInR2Only, loadChunkTexts } from "./chunk-store.js";
 import { relevanceCheckEnabled, scoreRelevance, WEAK_MATCH_SCORE } from "./relevance-check.js";
+import { dbFor } from "./shards.js";
 
 interface VectorizeMatch {
   id: string;
@@ -191,6 +192,7 @@ export async function searchConversations(
   project?: string,
   viewerSeatId?: string | null
 ): Promise<SearchResult[]> {
+  const orgDb = await dbFor(env, organizationId);
   const cappedSnippet = Math.min(
     Math.max(snippetChars, 0),
     MAX_SNIPPET_CHARS
@@ -215,7 +217,7 @@ export async function searchConversations(
         console.error(`[search] embedding failed, falling back to FTS-only: ${err instanceof Error ? err.message : err}`);
         return { ok: false as const, embedding: null };
       }),
-    searchChunksFts(env.DB, query, organizationId, fetchK, conversationId)
+    searchChunksFts(orgDb, query, organizationId, fetchK, conversationId)
       .then((r) => {
         // A declined search is not a failure, but counting them is how the
         // cap gets tuned (engram#564). Never log the query: it is user content.
@@ -261,10 +263,10 @@ export async function searchConversations(
 
   const [vectorChunksResult, ftsChunksResult] = await Promise.all([
     vectorizeIds.length > 0
-      ? getChunksByVectorizeIds(env.DB, vectorizeIds, organizationId)
+      ? getChunksByVectorizeIds(orgDb, vectorizeIds, organizationId)
       : { results: [] },
     ftsChunkIds.length > 0
-      ? getChunksByIds(env.DB, ftsChunkIds, organizationId)
+      ? getChunksByIds(orgDb, ftsChunkIds, organizationId)
       : { results: [] },
   ]);
 
@@ -314,7 +316,7 @@ export async function searchConversations(
   for (let i = 0; i < uniqueConvIds.length; i += CONVERSATION_LOOKUP_BATCH) {
     const batch = uniqueConvIds.slice(i, i + CONVERSATION_LOOKUP_BATCH);
     const placeholders = batch.map(() => "?").join(",");
-    const rows = await env.DB.prepare(
+    const rows = await orgDb.prepare(
       `SELECT id, title, tags, updated_at, visibility, seat_id, metadata FROM conversations WHERE id IN (${placeholders}) AND organization_id = ?`
     )
       .bind(...batch, organizationId)

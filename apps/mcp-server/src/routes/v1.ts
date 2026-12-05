@@ -43,6 +43,7 @@ import {
 } from "@getengram/shared";
 import type { Env, AuthContext } from "../types.js";
 import type { Context } from "hono";
+import { dbFor, orgDatabaseArgs, orgDatabases } from "../services/shards.js";
 
 type HonoEnv = { Bindings: Env; Variables: { auth: AuthContext } };
 
@@ -106,14 +107,16 @@ v1.post("/conversations", async (c) => {
     );
   }
 
+  const where = await orgDatabases(c.env, auth.organizationId);
   const created = await createConversationDedup(
-    c.env.DB,
+    where.data,
     auth.organizationId,
     parsed.data.title,
     parsed.data.agent_id,
     parsed.data.tags,
     parsed.data.metadata as Record<string, unknown>,
     { seatId: auth.seatId, visibility: parsed.data.visibility },
+    where.main,
   );
   if (created.existing) {
     // Idempotent import (engram#254): fingerprint matched — no new row.
@@ -325,7 +328,7 @@ v1.post("/messages", async (c) => {
   try {
     conversationId =
       parsed.data.conversation_id ??
-      (await getOrCreateDefaultConversation(c.env.DB, auth.organizationId));
+      (await getOrCreateDefaultConversation(...(await orgDatabaseArgs(c.env, auth.organizationId))));
     // `auth` as the viewer: another seat's private conversation is refused
     // as not-found here too, as on the MCP tool (engram#264).
     messages = await appendMessages(
@@ -463,17 +466,18 @@ v1.get("/conversations/:id/messages/:messageId/revisions", async (c) => {
 
   const conversationId = c.req.param("id");
   const messageId = c.req.param("messageId");
+  const orgDb = await dbFor(c.env, auth.organizationId);
 
   // Org-scoped, and the message must really live in this conversation —
   // otherwise history is a way to read across conversations by id.
-  const conv = await getConversationById(c.env.DB, conversationId, auth.organizationId);
+  const conv = await getConversationById(orgDb, conversationId, auth.organizationId);
   if (!conv) {
     return c.json(
       { error: "conversation_not_found", message: "No conversation with that id exists in this account." },
       404,
     );
   }
-  const msg = (await getMessageById(c.env.DB, messageId, auth.organizationId)) as
+  const msg = (await getMessageById(orgDb, messageId, auth.organizationId)) as
     | (Record<string, unknown> & { conversation_id: string })
     | null;
   if (!msg || msg.conversation_id !== conversationId) {
@@ -484,7 +488,7 @@ v1.get("/conversations/:id/messages/:messageId/revisions", async (c) => {
   }
 
   const privacy = await loadPrivacy(c.env.DB, auth.organizationId);
-  const rows = await listMessageRevisions(c.env.DB, messageId, auth.organizationId);
+  const rows = await listMessageRevisions(orgDb, messageId, auth.organizationId);
 
   const revisions = await Promise.all(
     (rows.results ?? []).map(async (r) => ({

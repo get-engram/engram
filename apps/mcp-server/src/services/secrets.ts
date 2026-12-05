@@ -163,6 +163,31 @@ export async function offerSigValid(env: Env, offer: string, orgId: string, sig:
   return crypto.subtle.verify("HMAC", await hmacKey(key, "verify"), mac, signedOffer(offer, orgId));
 }
 
+function signedAttachment(id: string, exp: number): Uint8Array {
+  return new TextEncoder().encode(`attachment:${id}:${exp}`);
+}
+
+/**
+ * The signature on a link to one kept file (engram#829), valid until `exp`
+ * (unix seconds). Same key as the other links, over its own message
+ * (`attachment:<id>:<exp>`), so no other link can stand in for it. Null when
+ * no signing key is set.
+ */
+export async function attachmentSig(env: Env, id: string, exp: number): Promise<string | null> {
+  const key = signingKey(env);
+  return key === null ? null : macHex(key, signedAttachment(id, exp));
+}
+
+/** Whether `sig` signs a file link for `id` until `exp`. Constant-time; current key only. */
+export async function attachmentSigValid(env: Env, id: string, exp: number, sig: string): Promise<boolean> {
+  if (!/^[0-9a-f]{64}$/.test(sig)) return false;
+  const key = signingKey(env);
+  if (key === null) return false;
+  const mac = new Uint8Array(32);
+  for (let i = 0; i < mac.length; i++) mac[i] = parseInt(sig.slice(i * 2, i * 2 + 2), 16);
+  return crypto.subtle.verify("HMAC", await hmacKey(key, "verify"), mac, signedAttachment(id, exp));
+}
+
 /** What the worker needs to ask engram-web for a lifecycle email. */
 export interface LifecycleMail {
   /** For the Authorization header. */

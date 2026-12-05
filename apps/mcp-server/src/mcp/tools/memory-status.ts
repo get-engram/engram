@@ -3,6 +3,7 @@ import { z } from "zod";
 import { TIER_LIMITS } from "@getengram/shared";
 import { getUsage, getOrganizationById, getStorageUsed } from "@getengram/db";
 import { storageLimitFor } from "../../services/tier.js";
+import { attachmentLimitFor, attachmentUsage } from "../../services/attachments.js";
 import { usageMeter, meterBar, storageNote } from "../usage-messaging.js";
 import { isExternalOAuthClient } from "../auth-kind.js";
 import { firstRunActivationForCount } from "../coaching.js";
@@ -41,6 +42,14 @@ export function registerMemoryStatus(
           })
           .optional()
           .describe("Monthly velocity meter — only present on tiers with a monthly limit"),
+        files: z
+          .object({
+            used_bytes: z.number(),
+            limit_bytes: z.number().describe("0 means the plan keeps notes only; -1 means unlimited"),
+            max_file_bytes: z.number(),
+          })
+          .optional()
+          .describe("Images and files kept byte for byte (paid plans)"),
         note: z.string(),
       },
       annotations: {
@@ -52,7 +61,7 @@ export function registerMemoryStatus(
       },
     },
     async () => {
-      const [org, usage, storageRow] = await Promise.all([
+      const [org, usage, storageRow, files] = await Promise.all([
         getOrganizationById(env.DB, auth.organizationId) as Promise<{
           seat_limit?: number;
         } | null>,
@@ -60,6 +69,7 @@ export function registerMemoryStatus(
           messages_stored: number;
         } | null>,
         getStorageUsed(env.DB, auth.organizationId),
+        attachmentUsage(env.DB, auth.organizationId, auth.tier).catch(() => null),
       ]);
 
       const storageUsed = storageRow?.messages_stored_total ?? 0;
@@ -88,6 +98,15 @@ export function registerMemoryStatus(
               monthly: {
                 ...monthlyMeter,
                 bar: meterBar(monthlyUsed, monthlyLimit),
+              },
+            }
+          : {}),
+        ...(files && files.limit_bytes !== 0
+          ? {
+              files: {
+                ...files,
+                // Team pools per seat, known only once the org row is read.
+                limit_bytes: attachmentLimitFor(auth.tier, org?.seat_limit ?? 1),
               },
             }
           : {}),

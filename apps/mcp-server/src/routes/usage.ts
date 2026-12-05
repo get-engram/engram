@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { TIER_LIMITS } from "@getengram/shared";
 import { getUsage, getUsageHistory, getApiKeyCount, getSeatCount, getOrganizationById } from "@getengram/db";
 import { checkFeatureAccess, storageLimitFor } from "../services/tier.js";
+import { attachmentUsage } from "../services/attachments.js";
 import type { Env, AuthContext } from "../types.js";
 
 type HonoEnv = { Bindings: Env; Variables: { auth: AuthContext } };
@@ -66,6 +67,11 @@ usage.get("/", async (c) => {
     api_requests: {
       used: u?.api_requests ?? 0,
     },
+    // Images and files kept byte for byte (engram#829), in bytes. 0 limit =
+    // the plan keeps notes only; -1 = unlimited.
+    attachments: await attachmentUsage(c.env.DB, auth.organizationId, auth.tier, org?.seat_limit ?? 1).then(
+      (a) => ({ used: a.used_bytes, limit: a.limit_bytes, max_file: a.max_file_bytes }),
+    ),
     api_keys: {
       used: keyCount?.count ?? 0,
       limit: -1,

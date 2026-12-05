@@ -58,6 +58,11 @@ import {
 import { deleteVectorsByIds } from "./vectorize.js";
 import type { Env, AuthContext } from "../types.js";
 import { canAccessConversation } from "./spaces.js";
+import {
+  deleteConversationAttachments,
+  deleteMessageAttachments,
+  linkAttachments,
+} from "./attachments.js";
 import { importStartsAt, recordImportCursorStatement, takeImportCursor } from "./import-cursor.js";
 
 export async function createConversation(
@@ -393,7 +398,18 @@ export async function appendMessages(
     );
   }
 
-  // Committed. Nothing below may throw (see the doc comment): indexing
+  // Committed. Nothing below may throw (see the doc comment).
+  //
+  // Files these messages name (engram#829) now belong to them. Read from the
+  // text as sent, so a redaction can't hide an id. An unlinked upload is
+  // kept a day before the sweep, so a failure here loses nothing at once.
+  try {
+    await linkAttachments(env.DB, organizationId, conversationId, messages);
+  } catch (err) {
+    console.warn(`[attachments] linking for ${conversationId} failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // Indexing
   // (chunking, embeddings, Vectorize) is best-effort — if it fails, the
   // messages are still stored and become searchable on the next successful
   // index run, and an AI-model or Vectorize rate limit can't fail the append.
@@ -654,6 +670,13 @@ export async function updateMessage(
     stored.content,
     stored.encoding
   );
+
+  // A file the new text names, uploaded since (engram#829). Best-effort.
+  try {
+    await linkAttachments(env.DB, organizationId, conversationId, [{ id: messageId, content: updated.content }]);
+  } catch (err) {
+    console.warn(`[attachments] linking for ${messageId} failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
 
   // Rebuild the affected slice of the search index — planned above, before
   // the write, so the budget could refuse first.
@@ -1182,6 +1205,10 @@ export async function deleteMessage(
   // Edit history goes with it. The revision ROWS cascade from messages, but
   // D1 does not cascade R2, so a superseded body would otherwise stay in the
   // bucket after the user deleted the message it belonged to.
+  //
+  // The message's kept files (engram#829) go first, objects before rows; it
+  // throws, so a failure leaves the message whole for the retry.
+  await deleteMessageAttachments(env, organizationId, messageId);
   const revIds = await getR2RevisionIdsByMessage(env.DB, messageId);
   await deleteContent(env, [messageId, ...(revIds.results ?? []).map((r) => r.id)]);
 
@@ -1282,6 +1309,9 @@ export async function deleteConversation(
   // leaves the conversation whole and readable for the retry; behind them,
   // it would strand a conversation whose messages are already gone.
   await deleteConversationChunkObjects(env, conversationId);
+  // Kept images and files (engram#829), objects before rows. Throws, like
+  // the sweep above, while the conversation is still whole.
+  await deleteConversationAttachments(env, organizationId, conversationId);
   const r2Ids = await getR2MessageIdsByConversation(
     env.DB,
     conversationId,

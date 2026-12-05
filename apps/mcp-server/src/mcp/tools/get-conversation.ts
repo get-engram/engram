@@ -5,6 +5,7 @@ import { audit } from "../../services/audit.js";
 import { loadPrivacy, PRIVACY_BODIES_NOTICE } from "../../services/privacy.js";
 import { canAccessConversation } from "../../services/spaces.js";
 import { hasScope, scopeError } from "../scopes.js";
+import { attachmentsByMessage } from "../../services/attachments.js";
 import type { Env, AuthContext } from "../../types.js";
 
 export function registerGetConversation(
@@ -15,7 +16,8 @@ export function registerGetConversation(
   server.registerTool(
     "get_conversation",
     {
-      description: "Get a conversation with its full verbatim messages. Supports pagination.",
+      description:
+        "Get a conversation with its full verbatim messages. Supports pagination. A message with kept images or files lists them under `attachments`, each with a link that works for 15 minutes.",
       inputSchema: {
       conversation_id: z.string().describe("The conversation to retrieve"),
       message_limit: z
@@ -100,6 +102,10 @@ export function registerGetConversation(
       // marketplaces flag (internal account IDs, storage encoding).
       const { organization_id: _o, ...conversation } = result.conversation;
       const privacy = await loadPrivacy(env.DB, auth.organizationId);
+      // Kept images and files (engram#829), only where bodies may be read.
+      const files = privacy.canReadBodies
+        ? await attachmentsByMessage(env, auth.organizationId, params.conversation_id).catch(() => new Map())
+        : new Map();
       const messages = result.messages.map((m) => {
         const {
           organization_id: _mo,
@@ -113,8 +119,9 @@ export function registerGetConversation(
         };
         // Honor the org's privacy setting: when bodies are hidden, return
         // message metadata (role, sequence, timestamps) but not content.
+        const kept = files.get((m as { id: string }).id);
         return privacy.canReadBodies
-          ? { ...rest, content }
+          ? { ...rest, content, ...(kept ? { attachments: kept } : {}) }
           : { ...rest, body_hidden: true };
       });
 

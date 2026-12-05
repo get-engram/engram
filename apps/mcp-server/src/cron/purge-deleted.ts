@@ -8,8 +8,11 @@ import {
   deleteRevisionRowsByIds,
   countOrgHeavyData,
   deleteOrganizationById,
+  getAttachmentPurgeBatch,
+  deleteAttachmentRowsByIds,
 } from "@getengram/db";
 import { deleteContent } from "../services/content-store.js";
+import { attachmentKey } from "../services/attachments.js";
 import { chunkObjectKey, deleteChunkObjects } from "../services/chunk-store.js";
 import { deleteVectorsByIds } from "../services/vectorize.js";
 import type { Env } from "../types.js";
@@ -120,9 +123,23 @@ export async function purgeDeletedOrganizations(
         if (rows.length < BATCH) break;
       }
 
+      // ── Kept images and files (engram#829): objects, then rows ─────────
+      // The rows are the only record of the object keys, so they must be
+      // drained before the org row goes, like the message bodies above.
+      let attachmentsLeft = 0;
+      for (let drained = 0; drained < MAX_PER_STORE_PER_RUN; drained += BATCH) {
+        const batch = await getAttachmentPurgeBatch(env.DB, id, BATCH);
+        const ids = (batch.results ?? []).map((r) => r.id);
+        attachmentsLeft = ids.length === BATCH ? 1 : 0;
+        if (ids.length === 0) break;
+        for (let i = 0; i < ids.length; i += 100) await env.CONTENT.delete(ids.slice(i, i + 100).map(attachmentKey));
+        await deleteAttachmentRowsByIds(env.DB, ids);
+        if (ids.length < BATCH) break;
+      }
+
       // ── Finalize only when empty ────────────────────────────────────────
       const remaining = await countOrgHeavyData(env.DB, id);
-      if ((remaining?.messages ?? 0) === 0 && (remaining?.chunks ?? 0) === 0) {
+      if (attachmentsLeft === 0 && (remaining?.messages ?? 0) === 0 && (remaining?.chunks ?? 0) === 0) {
         // Drops conversations, tags, api_keys, usage, audit_log, email_log,
         // oauth tokens (cascade), and the org row — all now-small.
         await deleteOrganizationById(env.DB, id);

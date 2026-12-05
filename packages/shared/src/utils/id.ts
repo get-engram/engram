@@ -16,6 +16,7 @@ const PREFIXES = {
   clm: "clm_", // org claim link (migration 0040)
   rev: "rev_", // superseded message body (migration 0041)
   rk: "rk_", // held-back reindex (migration 0053)
+  att: "att_", // kept image or file (migration 0057)
 } as const;
 
 type PrefixKey = keyof typeof PREFIXES;

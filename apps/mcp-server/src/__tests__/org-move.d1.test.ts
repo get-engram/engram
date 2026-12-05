@@ -10,11 +10,13 @@ import {
   abortMove,
   copyPage,
   currentMove,
+  dropOldCopy,
   finishMove,
   MOVED_TABLES,
   startMove,
   verifyMove,
 } from "../services/org-move.js";
+import { purgeDeletedOrganizations } from "../cron/purge-deleted.js";
 import { applyAllMigrations, applyShardMigrations } from "./miniflare.js";
 import type { Env } from "../types.js";
 
@@ -96,6 +98,14 @@ describe("moving an organization to a shard (engram#394), against real SQLite", 
       main.prepare("INSERT INTO conversation_tags (conversation_id, organization_id, tag) VALUES (?, ?, 'harbour')").bind(conv, org),
       chunk(`chk_${conv}_inline`, "the tide tables at the harbour", null),
       chunk(`chk_${conv}_r2`, "", CHUNK_R2_ENCODING),
+      ...[
+        [`chk_${conv}_inline`, "the tide tables at the harbour"],
+        [`chk_${conv}_r2`, "the ferry timetable for the island"],
+      ].map(([id, text]) =>
+        main
+          .prepare("INSERT INTO chunks_fts_v2 (rowid, chunk_text, org) VALUES (?, ?, ?)")
+          .bind(ftsRowid(id), text, orgFtsToken(org)),
+      ),
       main
         .prepare(
           `INSERT INTO secrets_vault (id, organization_id, conversation_id, secret_type, encrypted_value, iv)
@@ -245,6 +255,66 @@ describe("moving an organization to a shard (engram#394), against real SQLite", 
 
     await expect(finishMove(env, "org_left")).rejects.toThrow(/not being moved/);
     await expect(abortMove(env, "org_left")).rejects.toThrow(/not being moved/);
+  });
+
+  it("drops the old copy a week after the move, a page at a time, and nothing else", async () => {
+    const conv = await seeded("org_old", 4);
+    await seeded("org_stays", 2);
+    await startMove(env, "org_old", "SHARD_A");
+    await copyAll("org_old");
+    await finishMove(env, "org_old");
+
+    // Until the copy is gone, the organization cannot move again.
+    await expect(startMove(env, "org_old", "DB")).rejects.toThrow(/drop it first/);
+    await expect(dropOldCopy(env, "org_old")).rejects.toThrow(/stays until/);
+    const sixDays = new Date(Date.now() + 6 * 86_400_000);
+    await expect(dropOldCopy(env, "org_old", sixDays)).rejects.toThrow(/stays until/);
+
+    const later = new Date(Date.now() + 8 * 86_400_000);
+    let calls = 0;
+    for (;;) {
+      calls++;
+      const page = await dropOldCopy(env, "org_old", later, 2);
+      if (page.done) break;
+      expect(page.deleted).toBeLessThanOrEqual(2);
+    }
+    expect(calls).toBeGreaterThan(MOVED_TABLES.length);
+    for (const table of MOVED_TABLES) expect(await count(main, table, "org_old")).toBe(0);
+    // The main database's keyword index holds the organization that stayed, and only it.
+    expect(await keyword(main, "harbour")).toEqual(["chk_conv_org_stays_inline"]);
+    expect(
+      (await main.prepare("SELECT COUNT(*) AS n FROM chunks_fts_v2").first<{ n: number }>())?.n,
+    ).toBe(2);
+    // The shard copy, and the organization that stayed, are untouched.
+    expect((await getConversation(env, "org_old", conv, 50, 0))?.messages).toHaveLength(4);
+    expect((await getConversation(env, "org_stays", "conv_org_stays", 50, 0))?.messages).toHaveLength(2);
+    await expect(dropOldCopy(env, "org_old", later)).rejects.toThrow(/no old copy/);
+    await expect(dropOldCopy(env, "org_stays", later)).rejects.toThrow(/no old copy/);
+  });
+
+  it("erasing a deleted account takes the old copy too, without waiting out the week", async () => {
+    await seeded("org_gone", 3);
+    await startMove(env, "org_gone", "SHARD_A");
+    await copyAll("org_gone");
+    await finishMove(env, "org_gone");
+    await main.prepare("UPDATE organizations SET deleted_at = datetime('now', '-31 days') WHERE id = 'org_gone'").run();
+    const vectors: string[] = [];
+    const purgeEnv = {
+      ...env,
+      VECTORIZE: { async deleteByIds(ids: string[]) { vectors.push(...ids); return { mutationId: "m" }; } },
+    } as unknown as Env;
+    const failures: Array<{ id: string; error: string }> = [];
+    expect(await purgeDeletedOrganizations(purgeEnv, failures)).toBe(1);
+    expect(failures).toEqual([]);
+    for (const table of MOVED_TABLES) {
+      expect(await count(main, table, "org_gone")).toBe(0);
+      expect(await count(shard, table, "org_gone")).toBe(0);
+    }
+    for (const db of [main, shard]) {
+      expect((await db.prepare("SELECT COUNT(*) AS n FROM chunks_fts_v2").first<{ n: number }>())?.n).toBe(0);
+    }
+    expect(await main.prepare("SELECT COUNT(*) AS n FROM org_databases").first<{ n: number }>()).toEqual({ n: 0 });
+    expect(vectors.sort()).toEqual(["vec_chk_conv_org_gone_inline", "vec_chk_conv_org_gone_r2"]);
   });
 
   it("the admin routes take the steps in order and say what is wrong", async () => {

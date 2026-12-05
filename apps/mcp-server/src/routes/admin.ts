@@ -73,6 +73,7 @@ import {
   abortMove,
   copyPage,
   currentMove,
+  dropOldCopy,
   finishMove,
   MOVED_TABLES,
   MoveError,
@@ -2161,6 +2162,7 @@ admin.get("/chunk-mover/status", async (c) => {
 //   GET  /admin/org-move/verify?org=...
 //   POST /admin/org-move/finish  {"org": "..."}
 //   POST /admin/org-move/abort   {"org": "..."}
+//   POST /admin/org-move/drop    {"org": "..."}   a week after finish, until done
 async function moveRoute(c: Context<{ Bindings: Env }>, run: () => Promise<unknown>) {
   try {
     return c.json(await run());
@@ -2216,6 +2218,10 @@ admin.post("/org-move/finish", async (c) => {
 admin.post("/org-move/abort", async (c) => {
   const b = await moveBody(c);
   return moveRoute(c, () => abortMove(c.env, needOrg(b.org)));
+});
+admin.post("/org-move/drop", async (c) => {
+  const b = await moveBody(c);
+  return moveRoute(c, () => dropOldCopy(c.env, needOrg(b.org)));
 });
 
 // POST /admin/reindex-tags?after=<rowid>&pages=<n> — rebuild missing

@@ -1,3 +1,4 @@
+import { eraseOldCopy } from "../services/org-move.js";
 import {
   getExpiredOrganizations,
   getChunkPurgeBatch,
@@ -16,7 +17,7 @@ import { attachmentKey } from "../services/attachments.js";
 import { chunkObjectKey, deleteChunkObjects } from "../services/chunk-store.js";
 import { deleteVectorsByIds } from "../services/vectorize.js";
 import type { Env } from "../types.js";
-import { dbFor } from "../services/shards.js";
+import { databaseBindings, dbFor } from "../services/shards.js";
 
 // Rows fetched+deleted per IN(...) statement. Kept at a value D1 handles
 // comfortably as bound parameters, and Vectorize/R2 accept per call.
@@ -142,7 +143,17 @@ export async function purgeDeletedOrganizations(
 
       // ── Finalize only when empty ────────────────────────────────────────
       const remaining = await countOrgHeavyData(orgDb, id);
-      if (attachmentsLeft === 0 && (remaining?.messages ?? 0) === 0 && (remaining?.chunks ?? 0) === 0) {
+      // The copy a move left behind (engram#394) goes too, before the
+      // catalog row that points at it. No shard bound means nothing was
+      // ever moved.
+      const oldCopyGone =
+        databaseBindings(env).length === 1 || (await eraseOldCopy(env, id, MAX_PER_STORE_PER_RUN / BATCH, BATCH));
+      if (
+        attachmentsLeft === 0 &&
+        (remaining?.messages ?? 0) === 0 &&
+        (remaining?.chunks ?? 0) === 0 &&
+        oldCopyGone
+      ) {
         // A split-out organization's conversations, tags and vault are in
         // its own database, out of reach of the cascade below (engram#394).
         if (orgDb !== env.DB) await deleteOrgDataRows(orgDb, id);

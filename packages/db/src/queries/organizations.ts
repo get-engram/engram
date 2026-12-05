@@ -266,6 +266,9 @@ export function deleteOrganizationById(db: D1Database, id: string) {
     db.prepare("DELETE FROM attachments WHERE organization_id = ?").bind(id),
     db.prepare("DELETE FROM named_secrets WHERE organization_id = ?").bind(id),
     db.prepare("DELETE FROM secrets_vault WHERE organization_id = ?").bind(id),
+    // Where its data lived (engram#394); cascades too, said explicitly for
+    // the same reason.
+    db.prepare("DELETE FROM org_databases WHERE organization_id = ?").bind(id),
     db.prepare("DELETE FROM organizations WHERE id = ?").bind(id),
   ]);
 }

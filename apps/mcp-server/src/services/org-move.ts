@@ -15,12 +15,14 @@ import type { Env } from "../types.js";
  *   verify  every table's row count matches, and every chunk in the target
  *           is in its keyword index.
  *   finish  only after a verify that passes: the catalog names the target,
- *           state 'live'. The source rows stay for a week, unread (the
- *           catalog points away from them), as the way back.
+ *           state 'live', and moved_from the source. The source rows stay
+ *           for a week, unread (the catalog points away from them), as the
+ *           way back.
  *   abort   before finish: drops what was copied and returns to 'live' in
  *           the source, as if nothing happened.
+ *   drop    a week after finish: deletes the old copy, a page at a time.
  *
- * Nothing here deletes a source row. Vectors and R2 objects are keyed by
+ * Only drop deletes a source row, and only an old copy nothing reads. Vectors and R2 objects are keyed by
  * ids that do not change, so they need nothing. The account row and its
  * counters stay in the main database throughout.
  */
@@ -57,6 +59,8 @@ interface CatalogRow {
   binding: string;
   state: string;
   moving_to: string | null;
+  moved_from: string | null;
+  updated_at: string;
 }
 
 export interface Move {
@@ -68,7 +72,7 @@ export interface Move {
 }
 
 async function catalog(env: Env, org: string): Promise<CatalogRow | null> {
-  return env.DB.prepare("SELECT binding, state, moving_to FROM org_databases WHERE organization_id = ?")
+  return env.DB.prepare("SELECT binding, state, moving_to, moved_from, updated_at FROM org_databases WHERE organization_id = ?")
     .bind(org)
     .first<CatalogRow>();
 }
@@ -107,6 +111,9 @@ export async function startMove(env: Env, org: string, to: string): Promise<Move
     throw new MoveError(`organization ${org} is already moving to ${row.moving_to}`);
   }
   if (from === to) throw new MoveError(`organization ${org} is already in ${to}`);
+  if (row?.moved_from) {
+    throw new MoveError(`the copy left in ${row.moved_from} by the last move is still there; drop it first`);
+  }
   const source = bound(env, from);
   // A target that already holds rows of this organization is left over
   // from an earlier move; copying over it would hide what changed since.
@@ -259,10 +266,10 @@ export async function finishMove(env: Env, org: string): Promise<Verification & 
   const v = await verifyMove(move);
   if (!v.ok) throw new MoveError(`not finished, the copies differ: ${v.problems.join("; ")}`);
   const flipped = await env.DB.prepare(
-    `UPDATE org_databases SET binding = ?, state = 'live', moving_to = NULL, updated_at = datetime('now')
+    `UPDATE org_databases SET binding = ?, state = 'live', moving_to = NULL, moved_from = ?, updated_at = datetime('now')
       WHERE organization_id = ? AND state = 'moving' AND moving_to = ?`,
   )
-    .bind(move.to, org, move.to)
+    .bind(move.to, move.from, org, move.to)
     .run();
   if ((flipped.meta.changes ?? 0) !== 1) throw new MoveError(`organization ${org} changed while finishing; nothing flipped`);
   return { ...v, home: move.to };
@@ -296,4 +303,88 @@ export async function abortMove(env: Env, org: string): Promise<{ home: string; 
     .bind(org)
     .run();
   return { home: move.from, dropped };
+}
+
+/** How long the old copy stays after a move, as the way back. */
+export const KEEP_OLD_COPY_DAYS = 7;
+export const DROP_PAGE = 200;
+
+export interface DropPage {
+  from: string;
+  deleted: number;
+  done: boolean;
+}
+
+/**
+ * Delete one page of the copy a finished move left behind, children before
+ * parents, keyword index entries with their chunks. Refuses before the
+ * week is up, while a move is under way, or when the copy is where the
+ * catalog now reads from. Once nothing is left, moved_from is cleared.
+ * Call until done.
+ */
+export async function dropOldCopy(
+  env: Env,
+  org: string,
+  now: Date = new Date(),
+  limit = DROP_PAGE,
+): Promise<DropPage> {
+  const row = await catalog(env, org);
+  if (!row?.moved_from) throw new MoveError(`organization ${org} has no old copy to drop`);
+  if (row.state !== "live") throw new MoveError(`organization ${org} is being moved`);
+  if (row.moved_from === row.binding) {
+    throw new MoveError(`the old copy is in ${row.binding}, where ${org} is read from; nothing dropped`);
+  }
+  const finished = Date.parse(`${row.updated_at.replace(" ", "T")}Z`);
+  const keepUntil = finished + KEEP_OLD_COPY_DAYS * 86_400_000;
+  if (!(now.getTime() >= keepUntil)) {
+    throw new MoveError(`the old copy stays until ${new Date(keepUntil).toISOString()}`);
+  }
+  return dropPage(env, org, row.moved_from, limit);
+}
+
+/**
+ * For the account purge (cron/purge-deleted.ts): the copy a finished move
+ * left behind is the deleted organization's data too, so it goes without
+ * waiting out the week. Deletes up to `pages` pages; true once none is
+ * left (or there never was one). The live copy is the purge's own job.
+ */
+export async function eraseOldCopy(env: Env, org: string, pages: number, limit = DROP_PAGE): Promise<boolean> {
+  const row = await catalog(env, org);
+  if (!row?.moved_from) return true;
+  if (row.moved_from === row.binding) {
+    // Never the copy being read; just forget the pointer.
+    await env.DB.prepare("UPDATE org_databases SET moved_from = NULL WHERE organization_id = ?").bind(org).run();
+    return true;
+  }
+  for (let i = 0; i < pages; i++) {
+    if ((await dropPage(env, org, row.moved_from, limit)).done) return true;
+  }
+  return false;
+}
+
+async function dropPage(env: Env, org: string, from: string, limit: number): Promise<DropPage> {
+  const old = bound(env, from);
+  for (const table of [...MOVED_TABLES].reverse()) {
+    const page = `SELECT rowid FROM ${table} WHERE organization_id = ? LIMIT ?`;
+    const stmts: D1PreparedStatement[] = [];
+    if (table === "conversation_chunks") {
+      stmts.push(
+        old
+          .prepare(
+            `DELETE FROM chunks_fts_v2 WHERE rowid IN
+               (SELECT fts_rowid FROM conversation_chunks WHERE rowid IN (${page}) AND fts_rowid IS NOT NULL)`,
+          )
+          .bind(org, limit),
+      );
+    }
+    stmts.push(old.prepare(`DELETE FROM ${table} WHERE rowid IN (${page})`).bind(org, limit));
+    const results = await old.batch(stmts);
+    const n = results[results.length - 1].meta.changes ?? 0;
+    // One table's page per call keeps each call small on a busy database.
+    if (n > 0) return { from, deleted: n, done: false };
+  }
+  await env.DB.prepare("UPDATE org_databases SET moved_from = NULL WHERE organization_id = ? AND moved_from = ?")
+    .bind(org, from)
+    .run();
+  return { from, deleted: 0, done: true };
 }

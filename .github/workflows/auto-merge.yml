@@ -53,16 +53,14 @@ jobs:
 
       - name: Merge
         if: steps.pr.outputs.number
-        # The repository is public: the squash commit carries the no-reply
-        # address, never an account's own email. If GitHub refuses it, the
-        # PR stays open for a person.
-        # The merge is made by this workflow's own token, which may only sign
-        # it with its own address: anyone else's is refused as "Invalid email
-        # address". Naming it keeps a person's real email out of a public log.
+        # The merge is made by this workflow's own token, so GitHub signs it
+        # as github-actions[bot], which keeps every person's email out of
+        # this public repository's history. Naming an author email is refused
+        # as "Invalid email address", even the bot's own no-reply one, so none
+        # is given. If GitHub refuses the merge, the PR stays open for a person.
         run: >-
           gh pr merge "${{ steps.pr.outputs.number }}" --squash --delete-branch
           --match-head-commit "$SHA"
-          --author-email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Deploy
         if: steps.pr.outputs.number

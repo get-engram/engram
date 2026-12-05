@@ -70,6 +70,17 @@ import { loadConversationGrowth } from "../services/conversation-growth.js";
 import { ftsRowid, orgFtsToken } from "@getengram/db";
 import { loadChunkTexts } from "../services/chunk-store.js";
 import {
+  abortMove,
+  copyPage,
+  currentMove,
+  finishMove,
+  MOVED_TABLES,
+  MoveError,
+  startMove,
+  verifyMove,
+  type MovedTable,
+} from "../services/org-move.js";
+import {
   chunkMoverName,
   databaseNamed,
   orgDatabases,
@@ -2139,6 +2150,72 @@ admin.get("/chunk-mover/status", async (c) => {
   const m = chunkMoverFor(c.env, c.req.query("db"), "/status");
   if (!m) return unknownDb(c);
   return passThrough(await m.stub.fetch(m.url));
+});
+
+// Moving one organization to another database (engram#394 step 4). One
+// step per call, in order: start, copy (until every table says done),
+// verify, finish. abort undoes a move that has not finished. See
+// services/org-move.ts for what each step does and does not touch.
+//   POST /admin/org-move/start   {"org": "...", "to": "SHARD_X"}
+//   POST /admin/org-move/copy    {"org": "...", "table": "messages", "after": 0}
+//   GET  /admin/org-move/verify?org=...
+//   POST /admin/org-move/finish  {"org": "..."}
+//   POST /admin/org-move/abort   {"org": "..."}
+async function moveRoute(c: Context<{ Bindings: Env }>, run: () => Promise<unknown>) {
+  try {
+    return c.json(await run());
+  } catch (err) {
+    if (err instanceof MoveError) return c.json({ error: err.message }, err.status);
+    throw err;
+  }
+}
+async function moveBody(c: Context<{ Bindings: Env }>): Promise<Record<string, unknown>> {
+  try {
+    return (await c.req.json()) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
+const needOrg = (org: unknown): string => {
+  if (typeof org !== "string" || org === "") throw new MoveError("pass the organization's id as org", 400);
+  return org;
+};
+admin.post("/org-move/start", async (c) => {
+  const b = await moveBody(c);
+  return moveRoute(c, async () => {
+    if (typeof b.to !== "string") throw new MoveError("pass the database to move to as to", 400);
+    const m = await startMove(c.env, needOrg(b.org), b.to);
+    return {
+      org: m.org,
+      from: m.from,
+      to: m.to,
+      state: "moving",
+      next: "wait a minute for requests already under way, then copy each table in order",
+      tables: MOVED_TABLES,
+    };
+  });
+});
+admin.post("/org-move/copy", async (c) => {
+  const b = await moveBody(c);
+  return moveRoute(c, async () => {
+    const table = b.table as MovedTable;
+    if (!MOVED_TABLES.includes(table)) throw new MoveError(`table must be one of ${MOVED_TABLES.join(", ")}`, 400);
+    const after = Number(b.after ?? 0);
+    if (!Number.isSafeInteger(after) || after < 0) throw new MoveError("after must be a rowid", 400);
+    const move = await currentMove(c.env, needOrg(b.org));
+    return copyPage(c.env, move, table, after);
+  });
+});
+admin.get("/org-move/verify", async (c) =>
+  moveRoute(c, async () => verifyMove(await currentMove(c.env, needOrg(c.req.query("org"))))),
+);
+admin.post("/org-move/finish", async (c) => {
+  const b = await moveBody(c);
+  return moveRoute(c, () => finishMove(c.env, needOrg(b.org)));
+});
+admin.post("/org-move/abort", async (c) => {
+  const b = await moveBody(c);
+  return moveRoute(c, () => abortMove(c.env, needOrg(b.org)));
 });
 
 // POST /admin/reindex-tags?after=<rowid>&pages=<n> — rebuild missing

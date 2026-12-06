@@ -23,6 +23,7 @@ usage.get("/", async (c) => {
       stripe_subscription_id: string | null;
       grace_ends_at: string | null;
       messages_stored_total: number;
+      payment_paused_tier: string | null;
     } | null>,
   ]);
 
@@ -41,6 +42,10 @@ usage.get("/", async (c) => {
     tier: auth.tier,
     has_subscription: !!org?.stripe_subscription_id,
     grace_ends_at: org?.grace_ends_at ?? null,
+    // The paid plan paused for a failed renewal (engram#831), or null. The
+    // dashboard offers the billing portal to update the card, not an
+    // upgrade (engram#834).
+    payment_paused_tier: org?.payment_paused_tier ?? null,
     period: u?.period ?? null,
     messages: {
       used: u?.messages_stored ?? 0,

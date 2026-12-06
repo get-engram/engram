@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { clearPaymentPause, pauseForPayment } from "../services/payment-pause.js";
+import { sendBillingNotice, sendPausedNotice } from "../services/billing-notice.js";
 import {
   claimStripeWebhookEvent,
   getOrganizationById,
@@ -26,7 +27,6 @@ import {
   offerClosedBody,
   offerSessionExpiry,
 } from "../services/black-friday.js";
-import { websiteBearer } from "../services/secrets.js";
 import { denyUnlessOwner } from "./guards.js";
 import type { Env, AuthContext } from "../types.js";
 
@@ -411,34 +411,6 @@ async function resolveOrgIdFromEvent(
 // engram-web from hello@getengram.app.
 // ---------------------------------------------------------------------------
 
-type BillingNotice = "payment-failed" | "plan-ended";
-
-/**
- * Hand a billing notice to engram-web. One that could not be handed over
- * throws: the webhook then gives its claim back and answers 500, so Stripe's
- * redelivery sends it again instead of the customer never hearing. Both
- * callers are safe to run twice.
- */
-async function sendBillingNotice(
-  env: Env,
-  notice: BillingNotice,
-  body: { to: string; org_id: string } & Record<string, unknown>,
-): Promise<void> {
-  const bearer = websiteBearer(env);
-  if (!env.APP_URL || !bearer) {
-    console.error(`[billing] ${notice} email for org ${body.org_id}: no APP_URL or website bearer, not sent`);
-    return;
-  }
-  const res = await fetch(`${env.APP_URL}/api/email/${notice}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    throw new Error(`[billing] ${notice} email for org ${body.org_id}: website answered ${res.status}`);
-  }
-}
-
 type NoticeOrg = {
   email: string | null;
   tier: string | null;
@@ -476,23 +448,7 @@ async function handlePaymentFailed(env: Env, invoice: Record<string, unknown>): 
   // of theirs to pause, so nothing to tell them either.
   const pausedTier = await pauseForPayment(env.DB, orgId, subscriptionId);
   if (!pausedTier || invoice.attempt_count !== 1) return;
-
-  const org = (await getOrganizationById(env.DB, orgId)) as NoticeOrg | null;
-  if (!org || org.deleted_at) return;
-  const to = org.email ?? (typeof invoice.customer_email === "string" ? invoice.customer_email : null);
-  if (!to) return;
-
-  const next = invoice.next_payment_attempt;
-  await sendBillingNotice(env, "payment-failed", {
-    to,
-    tier: pausedTier,
-    paused: true,
-    amount_due: invoice.amount_due,
-    currency: invoice.currency,
-    next_payment_attempt: typeof next === "number" && next > 0 ? new Date(next * 1000).toISOString() : null,
-    hosted_invoice_url: invoice.hosted_invoice_url,
-    org_id: orgId,
-  });
+  await sendPausedNotice(env, orgId, pausedTier, invoice);
 }
 
 /**

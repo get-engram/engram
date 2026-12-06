@@ -69,8 +69,31 @@ export async function pauseForPayment(
 export async function clearPaymentPause(db: Env["DB"], orgId: string): Promise<void> {
   await db
     .prepare(
-      "UPDATE organizations SET payment_paused_tier = NULL, payment_paused_at = NULL WHERE id = ? AND payment_paused_tier IS NOT NULL",
+      `UPDATE organizations
+          SET payment_paused_tier = NULL, payment_paused_at = NULL, payment_pause_notified_at = NULL
+        WHERE id = ? AND payment_paused_tier IS NOT NULL`,
     )
     .bind(orgId)
     .run();
+}
+
+/**
+ * Claim the one "your plan is paused" email for the org's current pause.
+ * True for exactly one caller; false when the org is not paused or the
+ * email has already gone (or is going) out.
+ */
+export async function claimPauseNotice(db: Env["DB"], orgId: string): Promise<boolean> {
+  const r = await db
+    .prepare(
+      `UPDATE organizations SET payment_pause_notified_at = datetime('now')
+        WHERE id = ? AND payment_paused_tier IS NOT NULL AND payment_pause_notified_at IS NULL`,
+    )
+    .bind(orgId)
+    .run();
+  return (r.meta?.changes ?? 0) === 1;
+}
+
+/** Give a claim back after the email could not be sent, so a later try sends it. */
+export async function releasePauseNotice(db: Env["DB"], orgId: string): Promise<void> {
+  await db.prepare("UPDATE organizations SET payment_pause_notified_at = NULL WHERE id = ?").bind(orgId).run();
 }

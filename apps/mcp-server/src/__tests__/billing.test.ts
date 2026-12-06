@@ -13,6 +13,15 @@ import {
 import { bindStripeCustomer } from "../services/stripe-customer.js";
 import { getOrganizationById, insertOrganizationWithEmail } from "@getengram/db";
 import { createMockD1, createMockEnv } from "./helpers.js";
+
+// The mock D1 can't run the conditional UPDATE that claims a pause's one
+// email (it reports no changes), so the claim is granted here.
+// payment-pause.d1.test.ts runs the real claim against SQLite (engram#831).
+vi.mock("../services/payment-pause.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/payment-pause.js")>()),
+  claimPauseNotice: vi.fn(async () => true),
+  releasePauseNotice: vi.fn(async () => {}),
+}));
 import type { Env, AuthContext } from "../types.js";
 
 // ---------------------------------------------------------------------------

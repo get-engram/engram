@@ -1,6 +1,7 @@
 import type { Env } from "../types.js";
 import { priceToTier } from "./stripe.js";
 import { clearPaymentPause, pauseForPayment } from "./payment-pause.js";
+import { sendPausedNotice } from "./billing-notice.js";
 import { resolveCachedCustomer, type ResolvedCustomer } from "./stripe-customer.js";
 
 // ---------------------------------------------------------------------------
@@ -61,6 +62,7 @@ interface StripeSub {
   cancel_at_period_end: boolean;
   cancel_at: number | null;
   canceled_at: number | null;
+  latest_invoice?: string | null;
 }
 
 // D1 datetimes are stored UTC-naive ("YYYY-MM-DD HH:MM:SS"); parse as UTC.
@@ -195,7 +197,10 @@ export async function syncOrganizationFromStripe(
     // case the webhook that should have paused it was missed.
     if (recoverable.status === "past_due") {
       const paused = await pauseForPayment(env.DB, org.id, recoverable.id);
-      if (paused) return { synced: false, reason: "in_dunning", tier: "free" };
+      if (paused) {
+        await announcePause(env, org.id, paused, recoverable.latest_invoice);
+        return { synced: false, reason: "in_dunning", tier: "free" };
+      }
     }
     return { synced: false, reason: "in_dunning", tier: org.tier };
   }
@@ -219,4 +224,25 @@ export async function syncOrganizationFromStripe(
     .bind(churnedAt, org.id)
     .run();
   return { synced: true, tier: "free", subscription_id: null, churned_at: churnedAt ?? "now" };
+}
+
+/**
+ * Send the "your plan is paused" email for a pause the webhook never
+ * announced (engram#831): one made here because the webhook was missed, or
+ * one from before the email existed. Only for an open renewal invoice; a
+ * failure is logged and the next tick tries again.
+ */
+async function announcePause(env: Env, orgId: string, pausedTier: string, invoiceId: string | null | undefined) {
+  if (!invoiceId) return;
+  try {
+    const res = await fetch(`https://api.stripe.com/v1/invoices/${encodeURIComponent(invoiceId)}`, {
+      headers: { Authorization: `Bearer ${env.STRIPE_SECRET_KEY}` },
+    });
+    if (!res.ok) throw new Error(`invoice lookup answered ${res.status}`);
+    const invoice = (await res.json()) as Record<string, unknown>;
+    if (invoice.status !== "open" || invoice.billing_reason !== "subscription_cycle") return;
+    await sendPausedNotice(env, orgId, pausedTier, invoice);
+  } catch (err) {
+    console.error(`[stripe-sync] org ${orgId}: paused-plan email not sent: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }

@@ -59,6 +59,8 @@ describe("Black Friday 2026 (engram#763), against real SQLite", () => {
   let webAnswer: (mail: Mail) => number | "throw";
   /** Customers Stripe reports a live subscription for. */
   let subscribed: Set<string>;
+  /** The status the subscribed customers' subscription has. */
+  let subStatus: string;
 
   beforeAll(async () => {
     mf = new Miniflare({
@@ -79,6 +81,7 @@ describe("Black Friday 2026 (engram#763), against real SQLite", () => {
     mails = [];
     webAnswer = () => 200;
     subscribed = new Set();
+    subStatus = "active";
     vi.mocked(createCheckoutSession).mockClear();
     vi.mocked(createOrGetCustomer).mockClear();
     vi.mocked(createPortalSession).mockClear();
@@ -91,7 +94,7 @@ describe("Black Friday 2026 (engram#763), against real SQLite", () => {
       vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
         const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
         if (url.origin === "https://api.stripe.com" && url.pathname === "/v1/subscriptions") {
-          const live = subscribed.has(url.searchParams.get("customer") ?? "") && url.searchParams.get("status") === "active";
+          const live = subscribed.has(url.searchParams.get("customer") ?? "") && url.searchParams.get("status") === subStatus;
           return new Response(JSON.stringify({ data: live ? [{ id: "sub_1" }] : [] }), { status: 200 });
         }
         // A second try finds the customer saved by the first and re-reads it.
@@ -400,6 +403,17 @@ describe("Black Friday 2026 (engram#763), against real SQLite", () => {
       subscribed.add("cus_org_a");
       const res = await checkout({ offer: "black-friday" });
       expect(res.body).toMatchObject({ already_subscribed: true, url: "https://billing.stripe.test/bps_1" });
+      expect(createCheckoutSession).not.toHaveBeenCalled();
+    });
+
+    it("sends a paused plan's owner to the billing portal, never to a second subscription (engram#834)", async () => {
+      await org("org_a");
+      subscribed.add("cus_org_a");
+      for (const status of ["past_due", "unpaid"]) {
+        subStatus = status;
+        const res = await checkout({ plan: "pro" });
+        expect(res.body).toMatchObject({ already_subscribed: true, url: "https://billing.stripe.test/bps_1" });
+      }
       expect(createCheckoutSession).not.toHaveBeenCalled();
     });
 

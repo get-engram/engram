@@ -77,8 +77,11 @@ export async function checkoutForOrg(
 
   // One subscription per customer. Without the trialing check, a user who
   // starts a free trial and comes back the next day would bypass this guard
-  // and create a duplicate.
-  for (const status of ["active", "trialing"] as const) {
+  // and create a duplicate. A past_due or unpaid one counts too (engram#834):
+  // its plan is paused, so the dashboard offers an upgrade, and a second
+  // subscription would be charged while Stripe keeps retrying the first.
+  // The portal is where its card is updated.
+  for (const status of ["active", "trialing", "past_due", "unpaid"] as const) {
     const subsRes = await fetch(
       `https://api.stripe.com/v1/subscriptions?customer=${encodeURIComponent(customerId)}&status=${status}&limit=1`,
       { headers: { Authorization: `Bearer ${env.STRIPE_SECRET_KEY}` } },

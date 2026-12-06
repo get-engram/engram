@@ -2,7 +2,7 @@
 -- organizations' data while their accounts stay in the main database.
 --
 -- The eight per-organization tables, with the columns and indexes they
--- have in the main database after migrations/0054. What differs: no
+-- have in the main database after migrations/0057. What differs: no
 -- foreign key to organizations, whose rows are not here (D1 always
 -- enforces foreign keys). An account deleted in the main database
 -- therefore leaves its rows here until the purge deletes them

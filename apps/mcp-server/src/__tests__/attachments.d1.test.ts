@@ -284,6 +284,30 @@ describe("kept images and files (engram#829), against real SQLite and R2", () =>
     expect(await rowCount("id = ?", fresh.attachment.id)).toBe(1);
   });
 
+  it("the sweep leaves a split-out account's files alone: its conversations are in another database (engram#394)", async () => {
+    await addOrg("org_split");
+    for (const [id, binding, state] of [
+      ["org_split", "SHARD_A", "live"],
+      ["org_sweep_moving", "DB", "moving"],
+    ] as const) {
+      if (id !== "org_split") await addOrg(id);
+      await db
+        .prepare("INSERT INTO org_databases (organization_id, binding, state) VALUES (?, ?, ?)")
+        .bind(id, binding, state)
+        .run();
+      await db
+        .prepare(
+          "INSERT INTO attachments (id, organization_id, conversation_id, message_id, media_type, size_bytes, sha256) VALUES (?, ?, 'conv_elsewhere', 'msg_elsewhere', 'image/png', 1, 'z')",
+        )
+        .bind(`att_${id}`, id)
+        .run();
+    }
+
+    await sweepAttachments(makeEnv());
+    expect(await rowCount("id = ?", "att_org_split")).toBe(1);
+    expect(await rowCount("id = ?", "att_org_sweep_moving")).toBe(1);
+  });
+
   // ── The routes ───────────────────────────────────────────────────────────
 
   it("routes: upload, list, read the bytes, a signed link, and delete", async () => {

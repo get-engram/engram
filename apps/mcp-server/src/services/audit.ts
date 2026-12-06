@@ -11,6 +11,8 @@ export type AuditAction =
   | "messages.append"
   | "message.update"
   | "message.delete"
+  | "attachment.create"
+  | "attachment.delete"
   | "account.update_email"
   | "account.delete"
   | "account.restore"

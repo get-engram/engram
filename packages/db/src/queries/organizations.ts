@@ -261,6 +261,9 @@ export function deleteOrganizationById(db: D1Database, id: string) {
     // a user's (encrypted) secrets after account deletion, breaking the
     // "deleted when you delete your account" guarantee. Pinned by
     // purge-completeness.test.ts on an FK-enforcing SQLite.
+    // Kept files (engram#829) have no FK on purpose; the purge drains their
+    // R2 objects and rows first, so this only catches a straggler row.
+    db.prepare("DELETE FROM attachments WHERE organization_id = ?").bind(id),
     db.prepare("DELETE FROM named_secrets WHERE organization_id = ?").bind(id),
     db.prepare("DELETE FROM secrets_vault WHERE organization_id = ?").bind(id),
     db.prepare("DELETE FROM organizations WHERE id = ?").bind(id),

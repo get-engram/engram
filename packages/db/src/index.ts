@@ -15,3 +15,4 @@ export * from "./queries/identities.js";
 export * from "./queries/message-revisions.js";
 export * from "./queries/stripe-events.js";
 export * from "./queries/reindex-kept.js";
+export * from "./queries/attachments.js";

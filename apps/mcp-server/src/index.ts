@@ -28,6 +28,9 @@ import { invites } from "./routes/invites.js";
 import { v1 } from "./routes/v1.js";
 import { meterApiRequest } from "./middleware/meter.js";
 import { restApiPlanGate } from "./middleware/rest-plan.js";
+import { attachments, signedFiles } from "./routes/attachments.js";
+import { sweepAttachments } from "./services/attachments.js";
+import { ATTACHMENT_MAX_FILE_BYTES } from "@getengram/shared";
 import { purgeDeletedOrganizations } from "./cron/purge-deleted.js";
 import { expireGracePeriods } from "./cron/expire-grace.js";
 import { enforceRetentionPolicies } from "./cron/retention-policy.js";
@@ -77,7 +80,15 @@ app.use("*", securityHeaders);
 // cap (200 x 100k characters is over 20 MB), and clients batch by size: the CLI
 // keeps each request to at most 2 MB of content and halves a batch this refuses
 // (engram#750).
-app.use("*", bodyLimit({ maxSize: 8 * 1024 * 1024 }));
+// An uploaded image or file (engram#829) is the one body allowed past 8 MB:
+// up to ATTACHMENT_MAX_FILE_BYTES, which the route checks again.
+const defaultBodyLimit = bodyLimit({ maxSize: 8 * 1024 * 1024 });
+const attachmentBodyLimit = bodyLimit({ maxSize: ATTACHMENT_MAX_FILE_BYTES });
+app.use("*", (c, next) =>
+  c.req.method === "POST" && /^\/api\/attachments\/?$/.test(c.req.path)
+    ? attachmentBodyLimit(c, next)
+    : defaultBodyLimit(c, next),
+);
 
 // Global error handler — catches any uncaught exception and returns a
 // structured 500 instead of letting Cloudflare surface `scriptThrewException`.
@@ -472,6 +483,9 @@ app.use(
 // middleware below never runs for this one path.
 app.route("/api/student", studentPublic);
 
+// A signed link to one kept file (engram#829): the signature is the credential.
+app.route("/files", signedFiles);
+
 app.use("/api/*", authMiddleware);
 
 // Billing routes are exempt from rate limiting — never block someone trying to pay.
@@ -492,6 +506,8 @@ app.route("/api/export", dataExport);
 app.route("/api/v1/export", dataExport);
 app.route("/api/oauth/connections", oauthConnections);
 app.route("/api/memories", memories);
+// Outside /api/v1: keeping files is a plan feature, not an API one (engram#829).
+app.route("/api/attachments", attachments);
 
 // Public REST API (engram#287) — the six MCP memory tools as REST
 // endpoints, metered as API usage.
@@ -639,6 +655,12 @@ export default {
     // Enterprise custom-retention policies (engram#289) — no-op unless an
     // admin has explicitly set retention_policy_days on an org.
     await runJob("retention policy", () => enforceRetentionPolicies(env));
+    // Kept files (engram#829): uploads no message used within a day, and
+    // files a delete left behind when it stopped between its steps.
+    await runJob("sweep attachments", async () => {
+      const { unlinked, orphaned } = await sweepAttachments(env);
+      return unlinked + orphaned;
+    });
     // D1 hygiene (engram#469): reclaim dead OAuth tokens nightly, and hold
     // audit_log to its stated retention floor instead of an emergency wipe.
     //

@@ -139,6 +139,7 @@ describe("org merge then purge (engram#562), against real SQLite and R2", () => 
     revisions: 0,
     vault: 0,
     kept: 0,
+    attachments: 0,
     named_secrets: 0,
   };
 
@@ -223,6 +224,7 @@ describe("org merge then purge (engram#562), against real SQLite and R2", () => 
       revisions: 1,
       vault: 1,
       kept: 1,
+      attachments: 0,
       named_secrets: 1,
     });
     expect(first.done).toBe(true);

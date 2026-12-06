@@ -16,6 +16,9 @@ const db = vi.hoisted(() => ({
 
 vi.mock("@getengram/db", () => ({
   getExpiredOrganizations: vi.fn(async () => ({ results: db.expired })),
+  // Kept files (engram#829): none here; attachments.d1.test.ts drains real ones.
+  getAttachmentPurgeBatch: vi.fn(async () => ({ results: [] })),
+  deleteAttachmentRowsByIds: vi.fn(async () => null),
   getChunkPurgeBatch: vi.fn(async (_d: unknown, org: string) => {
     db.chunkFetches++;
     const h = db.heavy.get(org)!;

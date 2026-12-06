@@ -77,6 +77,21 @@ export function sqlTierList(tiers: readonly string[]): string {
   return tiers.map((t) => `'${t}'`).join(",");
 }
 
+const GB = 1024 ** 3;
+
+/** The largest single image or file a paid plan keeps (engram#829). */
+export const ATTACHMENT_MAX_FILE_BYTES = 10 * 1024 * 1024;
+
+/** What can be kept: checked against the file's first bytes, never its name. */
+export const ATTACHMENT_MEDIA_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "application/pdf",
+] as const;
+export type AttachmentMediaType = (typeof ATTACHMENT_MEDIA_TYPES)[number];
+
 export const TIER_LIMITS: Record<Tier, {
   /**
    * Lifetime message storage (engram#275) — the primary billing gate,
@@ -108,6 +123,12 @@ export const TIER_LIMITS: Record<Tier, {
    */
   searches_per_month: number;
   conversations: number;
+  /**
+   * Images and files kept byte for byte (engram#829), in bytes. 0 = the plan
+   * keeps only the note. For team, PER SEAT like storage_messages. -1 =
+   * unlimited. Each file is also held to ATTACHMENT_MAX_FILE_BYTES.
+   */
+  attachment_bytes: number;
   seats: number;
   api_keys: number;
   webhooks: boolean;
@@ -119,6 +140,7 @@ export const TIER_LIMITS: Record<Tier, {
     chunks_indexed_per_month: 100_000, // abuse guard only (3–10x a full 10k cap)
     searches_per_month: 50_000, // abuse guard only
     conversations: -1,
+    attachment_bytes: 0,
     seats: 1,
     api_keys: -1, // unlimited — usage caps are the billing gate, not key count
     webhooks: false,
@@ -130,6 +152,7 @@ export const TIER_LIMITS: Record<Tier, {
     chunks_indexed_per_month: 2_000_000, // abuse guard only
     searches_per_month: 500_000, // abuse guard only
     conversations: -1,
+    attachment_bytes: 5 * GB,
     seats: 1,
     api_keys: -1,
     // Every paid plan has both (engram#766). What Team adds is seats and
@@ -144,6 +167,7 @@ export const TIER_LIMITS: Record<Tier, {
     chunks_indexed_per_month: 2_000_000, // abuse guard only
     searches_per_month: 500_000, // abuse guard only
     conversations: -1,
+    attachment_bytes: 5 * GB,
     seats: 1,
     api_keys: -1,
     webhooks: true,
@@ -155,6 +179,7 @@ export const TIER_LIMITS: Record<Tier, {
     chunks_indexed_per_month: 10_000_000, // abuse guard only
     searches_per_month: 2_000_000, // abuse guard only
     conversations: -1,
+    attachment_bytes: 10 * GB, // per seat, pooled across the org
     seats: -1, // dynamic — enforced via org.seat_limit from Stripe quantity
     api_keys: -1,
     webhooks: true,
@@ -166,6 +191,7 @@ export const TIER_LIMITS: Record<Tier, {
     chunks_indexed_per_month: -1, // unlimited
     searches_per_month: -1, // unlimited
     conversations: -1,
+    attachment_bytes: -1,
     seats: -1,
     api_keys: -1,
     webhooks: true,

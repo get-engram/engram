@@ -459,7 +459,7 @@ describe("daemon.db version 4 records whether a row's server is known (engram#68
 
     const raw = new Database(path, { readonly: true });
     expect(raw.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
-    expect(SCHEMA_VERSION).toBe(4);
+    expect(SCHEMA_VERSION).toBe(5);
     raw.close();
     const after = serverKnown(path);
     expect(after).toEqual({

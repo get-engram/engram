@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { createPrivateFileSync, PRIVATE_DIR_MODE, restrictSync } from "../private-files.js";
 import { claudeProjectDir } from "./parser.js";
-import type { ParsedMessage, PendingRow, SessionMeta } from "./types.js";
+import type { ParsedMessage, PendingAttachment, PendingRow, SessionMeta } from "./types.js";
 
 /** Queue id for messages whose conversation doesn't exist yet. */
 export function pendingConversationId(sessionId: string): string {
@@ -161,8 +161,32 @@ CREATE TABLE IF NOT EXISTS gone_conversations (
  */
 const SERVER_KNOWN_TABLES = ["pending_messages", "session_map", "remote_deletes"] as const;
 
+/**
+ * Schema version 5 (engram#829): files Engram can keep on a paid plan wait
+ * here beside their message until it is sent. `note` is the text that
+ * stands for the file in the message; the syncer uploads the file and adds
+ * its id to that note. A file goes when its message is sent, or deleted.
+ */
+const SCHEMA_V5 = `
+CREATE TABLE IF NOT EXISTS pending_attachments (
+  message_id INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  note TEXT NOT NULL,
+  media_type TEXT NOT NULL,
+  filename TEXT,
+  data BLOB NOT NULL,
+  PRIMARY KEY (message_id, seq)
+);
+
+CREATE TRIGGER IF NOT EXISTS pending_attachments_go_with_message
+  AFTER DELETE ON pending_messages
+BEGIN
+  DELETE FROM pending_attachments WHERE message_id = old.id;
+END;
+`;
+
 /** The schema version this code brings a daemon.db up to (user_version). */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 /**
  * Deletes up to `limit` rows sent before a time, oldest first (engram#598).
@@ -211,6 +235,7 @@ function migrate(db: Database.Database): void {
     }
     db.exec(SCHEMA_V2);
     db.exec(SCHEMA_V3);
+    db.exec(SCHEMA_V5);
     for (const table of SERVER_KNOWN_TABLES) {
       if (!hasColumn(db, table, "server_known")) {
         db.exec(`ALTER TABLE ${table} ADD COLUMN server_known INTEGER NOT NULL DEFAULT 0`);
@@ -621,10 +646,14 @@ export class DaemonDb {
        VALUES (?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)`,
     );
     const serverKnown = keyFp === null ? 0 : 1;
+    const file = this.db.prepare(
+      `INSERT INTO pending_attachments (message_id, seq, note, media_type, filename, data)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
 
     const insertMany = this.db.transaction((msgs: ParsedMessage[]) => {
       for (const m of msgs) {
-        stmt.run(
+        const { lastInsertRowid } = stmt.run(
           conversationId,
           m.role,
           m.content,
@@ -634,10 +663,38 @@ export class DaemonDb {
           keyFp,
           serverKnown,
         );
+        (m.attachments ?? []).forEach((a, seq) => {
+          file.run(lastInsertRowid, seq, a.note, a.mediaType, a.filename ?? null, Buffer.from(a.data, "base64"));
+        });
       }
     });
 
     insertMany(messages);
+  }
+
+  // ── Files waiting beside their message (engram#829) ──
+
+  /** The files queued with a message, in the order they are in it. */
+  attachmentsOf(messageId: number): PendingAttachment[] {
+    return this.db
+      .prepare(
+        `SELECT seq, note, media_type, filename, data FROM pending_attachments
+          WHERE message_id = ? ORDER BY seq`,
+      )
+      .all(messageId) as PendingAttachment[];
+  }
+
+  /** Whether any of these messages has a file queued with it. */
+  hasAttachments(messageIds: number[]): boolean {
+    if (messageIds.length === 0) return false;
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM pending_attachments
+            WHERE message_id IN (${messageIds.map(() => "?").join(",")}) LIMIT 1`,
+        )
+        .get(...messageIds) !== undefined
+    );
   }
 
   /** Conversation ids with unsent messages queued under `keyFp`, but for
@@ -745,12 +802,16 @@ export class DaemonDb {
   markSent(ids: number[]): void {
     if (ids.length === 0) return;
     const placeholders = ids.map(() => "?").join(",");
-    this.db
-      .prepare(
-        `UPDATE pending_messages SET sent_at = datetime('now')
-         WHERE id IN (${placeholders})`,
-      )
-      .run(...ids);
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE pending_messages SET sent_at = datetime('now')
+           WHERE id IN (${placeholders})`,
+        )
+        .run(...ids);
+      // Sent: Engram has the files, or the message went with its notes only.
+      this.db.prepare(`DELETE FROM pending_attachments WHERE message_id IN (${placeholders})`).run(...ids);
+    })();
   }
 
   // ── Pruning sent rows (engram#598) ──

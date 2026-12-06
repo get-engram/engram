@@ -316,7 +316,12 @@ describe("kept images and files (engram#829), against real SQLite and R2", () =>
     const viaLink = await a.request(`${u.pathname}${u.search}`, {}, env);
     expect(viaLink.status).toBe(200);
     expect(new Uint8Array(await viaLink.arrayBuffer())).toEqual(PNG);
-    const tampered = await a.request(`${u.pathname}${u.search.replace(/sig=./, "sig=0")}`, {}, env);
+    // Its first character changed, always: setting it to a fixed one left
+    // the link as it was whenever it already started with that one.
+    const sig = u.searchParams.get("sig")!;
+    const bad = new URL(u);
+    bad.searchParams.set("sig", `${sig[0] === "0" ? "1" : "0"}${sig.slice(1)}`);
+    const tampered = await a.request(`${bad.pathname}${bad.search}`, {}, env);
     expect(tampered.status).toBe(403);
     const exp = u.searchParams.get("exp")!;
     expect(await signedAttachmentValid(env, made.id, exp, u.searchParams.get("sig")!, (Number(exp) + 1) * 1000)).toBe(

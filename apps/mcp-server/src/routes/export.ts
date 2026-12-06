@@ -11,6 +11,7 @@ import { isExternalOAuthClient } from "../mcp/auth-kind.js";
 import { denyUnlessScope } from "./guards.js";
 import { mapConcurrent } from "../utils/map-concurrent.js";
 import type { Env, AuthContext } from "../types.js";
+import { dbFor } from "../services/shards.js";
 
 type HonoEnv = { Bindings: Env; Variables: { auth: AuthContext } };
 
@@ -70,6 +71,7 @@ export function decodeCursor(raw: string | undefined): ExportCursor | null {
 dataExport.get("/", async (c) => {
   const auth = c.get("auth");
   const orgId = auth.organizationId;
+  const orgDb = await dbFor(c.env, orgId);
 
   // Portability is for the account holder, not for a connected assistant.
   //
@@ -136,7 +138,7 @@ dataExport.get("/", async (c) => {
 
   walk: while (budget > 0) {
     const batch = await listConversationsAfterId(
-      c.env.DB,
+      orgDb,
       orgId,
       position.conversationId,
       CONVERSATION_BATCH,
@@ -155,7 +157,7 @@ dataExport.get("/", async (c) => {
       // one starts at its first message.
       const offset = convId === position.conversationId ? position.messageOffset : 0;
 
-      const msgResult = await getMessagesByConversation(c.env.DB, convId, orgId, budget, offset);
+      const msgResult = await getMessagesByConversation(orgDb, convId, orgId, budget, offset);
       const msgRows = msgResult.results as Array<Record<string, unknown>>;
 
       if (msgRows.length === 0 && offset > 0) {
@@ -210,7 +212,7 @@ dataExport.get("/", async (c) => {
     }
   }
 
-  const total = await countConversations(c.env.DB, orgId, visibility);
+  const total = await countConversations(orgDb, orgId, visibility);
 
   const exportData = {
     export_version: "1.1",

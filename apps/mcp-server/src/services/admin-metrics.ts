@@ -1,6 +1,7 @@
 import { createTtlMemo } from "../utils/ttl-memo.js";
 import { RECALL_EVIDENCE, SEARCH_EVIDENCE } from "./activation-milestones.js";
 import { annualPlansStatement, type AnnualPlanRow } from "./annual-plans.js";
+import type { OrgSlice } from "./shards.js";
 
 /**
  * The queries behind GET /admin/metrics, split by cost (engram#551).
@@ -102,8 +103,59 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** The cheap figures, as one D1 batch. Always live. */
-export async function loadFastMetrics(db: D1Database): Promise<FastMetrics> {
+/**
+ * The per-organization figures in the shards (engram#394): one batch per
+ * shard, plus one probe of organizations for the active count, whose
+ * deleted_at is in the main database. Nothing at all while no shard holds
+ * an organization.
+ */
+async function shardFastFigures(
+  db: D1Database,
+  slices: OrgSlice[],
+): Promise<{ active: number; conversations: number; messages: number }> {
+  const out = { active: 0, conversations: 0, messages: 0 };
+  for (const s of slices) {
+    if (s.db === db) continue;
+    const [active, totals] = await s.db.batch([
+      s.db
+        .prepare(
+          `SELECT DISTINCT organization_id AS id FROM conversations
+           WHERE updated_at >= datetime('now', '-30 days') AND message_count > 0${s.and("organization_id")}`,
+        )
+        .bind(...s.binds),
+      s.db
+        .prepare(
+          `SELECT COUNT(*) as conversations, COALESCE(SUM(message_count), 0) as messages
+           FROM conversations${s.where("organization_id")}`,
+        )
+        .bind(...s.binds),
+    ]);
+    const ids = rows<{ id: string }>(active).map((r) => r.id);
+    if (ids.length > 0) {
+      const live = await db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM organizations WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL",
+        )
+        .bind(JSON.stringify(ids))
+        .first<{ n: number }>();
+      out.active += live?.n ?? 0;
+    }
+    const sums = row<{ conversations: number; messages: number }>(totals);
+    out.conversations += sums?.conversations ?? 0;
+    out.messages += sums?.messages ?? 0;
+  }
+  return out;
+}
+
+/**
+ * The cheap figures, as one D1 batch. Always live. `slices` (orgSlices)
+ * narrow the main database to the organizations it holds and add the
+ * shards'; without them the main database is taken to hold every one.
+ */
+export async function loadFastMetrics(db: D1Database, slices: OrgSlice[] = []): Promise<FastMetrics> {
+  const own = slices.find((s) => s.db === db);
+  const and = (column: string) => own?.and(column) ?? "";
+  const where = (column: string) => own?.where(column) ?? "";
   const [orgs, active, tiers, totals, keys, referrals, today, annual] = await db.batch([
     db.prepare(`
       SELECT
@@ -120,7 +172,7 @@ export async function loadFastMetrics(db: D1Database): Promise<FastMetrics> {
       JOIN conversations c ON c.organization_id = o.id
       WHERE c.updated_at >= datetime('now', '-30 days')
         AND c.message_count > 0
-        AND o.deleted_at IS NULL
+        AND o.deleted_at IS NULL${and("c.organization_id")}
     `),
 
     db.prepare(`
@@ -133,7 +185,7 @@ export async function loadFastMetrics(db: D1Database): Promise<FastMetrics> {
       SELECT
         COUNT(*) as conversations,
         COALESCE(SUM(message_count), 0) as messages
-      FROM conversations
+      FROM conversations${where("organization_id")}
     `),
 
     db.prepare(`SELECT COUNT(*) as api_keys FROM api_keys`),
@@ -165,6 +217,7 @@ export async function loadFastMetrics(db: D1Database): Promise<FastMetrics> {
   for (const r of rows<{ source: string; count: number }>(referrals)) referralMap[r.source] = r.count;
 
   const t = row<{ conversations: number; messages: number }>(totals);
+  const shards = await shardFastFigures(db, slices);
 
   return {
     signups: {
@@ -173,11 +226,11 @@ export async function loadFastMetrics(db: D1Database): Promise<FastMetrics> {
       last_7d: o?.last_7d ?? 0,
       last_30d: o?.last_30d ?? 0,
     },
-    active_users_30d: row<{ active: number }>(active)?.active ?? 0,
+    active_users_30d: (row<{ active: number }>(active)?.active ?? 0) + shards.active,
     tiers: tierMap,
     referrals: referralMap,
-    conversations: t?.conversations ?? 0,
-    messages: t?.messages ?? 0,
+    conversations: (t?.conversations ?? 0) + shards.conversations,
+    messages: (t?.messages ?? 0) + shards.messages,
     api_keys: row<{ api_keys: number }>(keys)?.api_keys ?? 0,
     today_signups: rows<TodaySignup>(today),
     annual_plans: rows<AnnualPlanRow>(annual),
@@ -199,7 +252,8 @@ const slowMemo = createTtlMemo<SlowMetrics>({
  * refusing the recompute. A cold isolate with a failing D1 throws, exactly
  * as the uncached code did.
  */
-export function loadSlowMetrics(db: D1Database): Promise<SlowMetrics> {
+export function loadSlowMetrics(db: D1Database, slices: OrgSlice[] = []): Promise<SlowMetrics> {
+  const own = slices.find((s) => s.db === db);
   return slowMemo.get(async () => {
     const [funnel, chunks] = await db.batch([
       // Activation funnel (engram#onboarding) — replaces the misleading
@@ -250,8 +304,17 @@ export function loadSlowMetrics(db: D1Database): Promise<SlowMetrics> {
         FROM organizations o
         WHERE o.deleted_at IS NULL AND COALESCE(o.referral_source,'') != 'internal'
       `),
-      db.prepare(`SELECT COUNT(*) as chunks FROM conversation_chunks`),
+      db.prepare(`SELECT COUNT(*) as chunks FROM conversation_chunks${own?.where("organization_id") ?? ""}`),
     ]);
+    let shardChunks = 0;
+    for (const s of slices) {
+      if (s.db === db) continue;
+      const r = await s.db
+        .prepare(`SELECT COUNT(*) as chunks FROM conversation_chunks${s.where("organization_id")}`)
+        .bind(...s.binds)
+        .first<{ chunks: number }>();
+      shardChunks += r?.chunks ?? 0;
+    }
 
     const f = row<AdminActivation>(funnel);
     return {
@@ -263,7 +326,7 @@ export function loadSlowMetrics(db: D1Database): Promise<SlowMetrics> {
         second_session: f?.second_session ?? 0,
         returned_after_7_days: f?.returned_after_7_days ?? 0,
       },
-      chunks: row<{ chunks: number }>(chunks)?.chunks ?? 0,
+      chunks: (row<{ chunks: number }>(chunks)?.chunks ?? 0) + shardChunks,
       computed_at: new Date().toISOString(),
     };
   });

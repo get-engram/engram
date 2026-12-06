@@ -9,6 +9,7 @@ import { isExternalOAuthClient } from "../auth-kind.js";
 import { limitMessage } from "../usage-messaging.js";
 import { hasScope, scopeError } from "../scopes.js";
 import type { Env, AuthContext } from "../../types.js";
+import { orgDatabases } from "../../services/shards.js";
 
 export function registerCreateConversation(
   server: McpServer,
@@ -86,14 +87,16 @@ export function registerCreateConversation(
         };
       }
 
+      const where = await orgDatabases(env, auth.organizationId);
       const created = await createConversationDedup(
-        env.DB,
+        where.data,
         auth.organizationId,
         params.title,
         params.agent_id,
         params.tags,
         params.metadata as Record<string, unknown>,
-        { seatId: auth.seatId, visibility: params.visibility }
+        { seatId: auth.seatId, visibility: params.visibility },
+        where.main,
       );
       const id = created.id;
 

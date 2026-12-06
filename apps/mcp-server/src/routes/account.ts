@@ -14,6 +14,7 @@ import { hasScope } from "../mcp/scopes.js";
 import { isExternalOAuthClient } from "../mcp/auth-kind.js";
 import type { Context } from "hono";
 import type { Env, AuthContext } from "../types.js";
+import { dbFor } from "../services/shards.js";
 
 type HonoEnv = { Bindings: Env; Variables: { auth: AuthContext } };
 
@@ -216,7 +217,7 @@ account.delete("/", async (c) => {
     return c.json({ error: "Organization not found" }, 404);
   }
 
-  const stats = await getOrganizationStats(c.env.DB, orgId);
+  const stats = await getOrganizationStats(await dbFor(c.env, orgId), orgId);
 
   // Soft-delete: set deleted_at timestamp. Data is purged after 30 days by cron.
   await softDeleteOrganization(c.env.DB, orgId);

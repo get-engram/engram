@@ -20,6 +20,7 @@ import { audit } from "../services/audit.js";
 import { denyUnlessScope } from "./guards.js";
 import { usageMeter, meterBar } from "../mcp/usage-messaging.js";
 import type { Env, AuthContext } from "../types.js";
+import { orgDatabaseArgs } from "../services/shards.js";
 
 type HonoEnv = { Bindings: Env; Variables: { auth: AuthContext } };
 
@@ -76,7 +77,8 @@ memories.post("/", async (c) => {
   let messages;
   try {
     conversationId =
-      conversation_id ?? (await getOrCreateDefaultConversation(c.env.DB, auth.organizationId));
+      conversation_id ??
+      (await getOrCreateDefaultConversation(...(await orgDatabaseArgs(c.env, auth.organizationId))));
     // `auth` as the viewer: another seat's private conversation is refused
     // as not-found (engram#264).
     messages = await appendMessages(

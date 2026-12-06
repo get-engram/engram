@@ -7,22 +7,28 @@ export function insertConversation(
   tags: string[],
   metadata: Record<string, unknown>,
   seatId: string | null = null,
-  visibility: "shared" | "private" = "shared"
+  visibility: "shared" | "private" = "shared",
+  main: D1Database = db,
 ) {
   // Insert the row, bump the denormalized org counter (engram#41), and populate
   // the conversation_tags junction index (engram#42) — all atomically.
+  //
+  // `main` holds the counter; `db` the organization's data (engram#394).
+  // When they differ (a split-out organization) the data is written first
+  // and the counter after: a failure between them leaves the counter one
+  // short, which reconcileOrgCounters repairs, never a counted conversation
+  // that does not exist.
+  const counter = main
+    .prepare("UPDATE organizations SET conversation_count = conversation_count + 1 WHERE id = ?")
+    .bind(organizationId);
   const statements = [
     db
       .prepare(
         "INSERT INTO conversations (id, organization_id, title, agent_id, tags, metadata, seat_id, visibility) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
       )
       .bind(id, organizationId, title, agentId, JSON.stringify(tags), JSON.stringify(metadata), seatId, visibility),
-    db
-      .prepare(
-        "UPDATE organizations SET conversation_count = conversation_count + 1 WHERE id = ?"
-      )
-      .bind(organizationId),
   ];
+  if (main === db) statements.push(counter);
   for (const tag of tags) {
     if (!tag) continue;
     statements.push(
@@ -33,7 +39,8 @@ export function insertConversation(
         .bind(id, organizationId, tag),
     );
   }
-  return db.batch(statements);
+  if (main === db) return db.batch(statements);
+  return db.batch(statements).then(async (results) => [...results, await counter.run()]);
 }
 
 /**
@@ -239,8 +246,18 @@ export function getOrgConversationCount(db: D1Database, organizationId: string) 
     .first<{ count: number }>();
 }
 
-export function deleteConversationById(db: D1Database, id: string, organizationId: string) {
-  return db.batch([
+export function deleteConversationById(
+  db: D1Database,
+  id: string,
+  organizationId: string,
+  main: D1Database = db,
+) {
+  // `main` holds the counter (engram#394). When it is another database the
+  // counter follows the delete; see insertConversation.
+  const counter = main
+    .prepare("UPDATE organizations SET conversation_count = MAX(conversation_count - 1, 0) WHERE id = ?")
+    .bind(organizationId);
+  const statements = [
     // FTS delete must come before chunks delete (subquery references conversation_chunks).
     // Targets chunks_fts_v2 by rowid — the contentless index (migration 0035)
     // cannot be addressed by chunk_id, and the old chunks_fts is being dropped.
@@ -253,9 +270,10 @@ export function deleteConversationById(db: D1Database, id: string, organizationI
     db.prepare("DELETE FROM messages INDEXED BY idx_messages_conv_seq WHERE conversation_id = ? AND organization_id = ?").bind(id, organizationId),
     db.prepare("DELETE FROM conversation_tags INDEXED BY sqlite_autoindex_conversation_tags_1 WHERE conversation_id = ? AND organization_id = ?").bind(id, organizationId),
     db.prepare("DELETE FROM conversations WHERE id = ? AND organization_id = ?").bind(id, organizationId),
-    // Keep the denormalized org counter in sync; clamp at 0 defensively.
-    db.prepare("UPDATE organizations SET conversation_count = MAX(conversation_count - 1, 0) WHERE id = ?").bind(organizationId),
-  ]);
+  ];
+  // Keep the denormalized org counter in sync; clamp at 0 defensively.
+  if (main === db) return db.batch([...statements, counter]);
+  return db.batch(statements).then(async (results) => [...results, await counter.run()]);
 }
 
 /**

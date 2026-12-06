@@ -11,7 +11,7 @@ import { loadChunkTexts } from "./chunk-store.js";
 import { audit } from "./audit.js";
 import { mapConcurrent } from "../utils/map-concurrent.js";
 import type { Env } from "../types.js";
-import { allDatabases } from "./shards.js";
+import { allDatabases, dbFor } from "./shards.js";
 
 /**
  * Content-integrity scan and repair for R2-backed messages (engram#541).
@@ -123,9 +123,10 @@ export async function scanContentIntegrity(
   env: Env,
   opts: IntegrityScanOptions,
 ): Promise<IntegrityScanResult> {
+  const orgDb = await dbFor(env, opts.organizationId);
   const batch = Math.min(SCAN_BATCH_MAX, Math.max(1, Math.floor(opts.batch ?? SCAN_BATCH_DEFAULT)));
   const page = await getMessagePointerPage(
-    env.DB,
+    orgDb,
     opts.organizationId,
     opts.after ?? null,
     batch,
@@ -326,7 +327,8 @@ export async function loadChunkWindows(
   conversationId: string,
   sequence: number,
 ): Promise<{ windows: ChunkWindow[]; failures: string[] }> {
-  const res = await getChunkTextsCoveringSequence(env.DB, conversationId, organizationId, sequence);
+  const orgDb = await dbFor(env, organizationId);
+  const res = await getChunkTextsCoveringSequence(orgDb, conversationId, organizationId, sequence);
   const covering = (res.results ?? []).filter(
     (c) => c.start_sequence <= sequence && sequence <= c.end_sequence,
   );
@@ -405,8 +407,9 @@ async function extractFromWindow(
   row: PointerRow,
   w: ChunkWindow,
 ): Promise<string | { reason: string }> {
+  const orgDb = await dbFor(env, organizationId);
   const windowRes = await getMessagesBySequenceRange(
-    env.DB,
+    orgDb,
     row.conversation_id,
     organizationId,
     w.start,

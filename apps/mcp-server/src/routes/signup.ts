@@ -97,6 +97,8 @@ const WELCOME_TAGS = ["welcome", "getting-started"];
  * memory_status reported. Everything is in one batch so the counters can
  * never diverge from the rows again.
  */
+// One batch with the organization's counter: a new organization has no
+// catalog row, so its data starts in the main database (engram#394).
 export async function seedWelcomeConversation(db: D1Database, orgId: string): Promise<void> {
   const convId = generateId("conv");
   const msgId = generateId("msg");

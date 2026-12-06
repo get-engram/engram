@@ -39,6 +39,7 @@ import { loadContentOrNull } from "./content-store.js";
 import { loadChunkWindows, writeBackBody, type ChunkWindow } from "./content-integrity.js";
 import { reapplyKeptWindow } from "./conversation.js";
 import type { Env } from "../types.js";
+import { dbFor } from "./shards.js";
 
 /** Records read per call; whole conversations only. */
 const RECORDS_PER_CALL = 200;
@@ -81,7 +82,8 @@ export async function runReindexKept(
   env: Env,
   opts: { organizationId: string; conversationId?: string; after?: string; apply: boolean },
 ): Promise<KeptRunResult> {
-  const res = await listOpenReindexKept(env.DB, opts.organizationId, {
+  const orgDb = await dbFor(env, opts.organizationId);
+  const res = await listOpenReindexKept(orgDb, opts.organizationId, {
     conversationId: opts.conversationId,
     after: opts.after,
     limit: RECORDS_PER_CALL + 1,
@@ -196,6 +198,7 @@ async function reapplyAll(
   records: ReindexKeptRow[],
   apply: boolean,
 ): Promise<{ open: ReindexKeptRow[]; unreadable: string[] }> {
+  const orgDb = await dbFor(env, organizationId);
   const open: ReindexKeptRow[] = [];
   const unreadable = new Set<string>();
   for (const r of records) {
@@ -206,7 +209,7 @@ async function reapplyAll(
       continue;
     }
     if (out.state === "applied") {
-      await resolveReindexKept(env.DB, r.id, organizationId, "reindexed");
+      await resolveReindexKept(orgDb, r.id, organizationId, "reindexed");
     }
   }
   return { open, unreadable: [...unreadable] };
@@ -250,6 +253,7 @@ async function alignConversation(
   records: ReindexKeptRow[],
   unreadable: string[],
 ): Promise<{ bodies: RestoredBody[] } | { reason: string }> {
+  const orgDb = await dbFor(env, organizationId);
   // Every kept window around the records and their missing messages.
   const windows = new Map<string, ChunkWindow>();
   const failures: string[] = [];
@@ -268,7 +272,7 @@ async function alignConversation(
   const rowsIn = async (): Promise<MessageRow[]> => {
     const lo = Math.min(...[...windows.values()].map((w) => w.start));
     const hi = Math.max(...[...windows.values()].map((w) => w.end));
-    const res = await getMessagesBySequenceRange(env.DB, conversationId, organizationId, lo, hi);
+    const res = await getMessagesBySequenceRange(orgDb, conversationId, organizationId, lo, hi);
     return (res.results as unknown as MessageRow[]).filter((m) => m.sequence >= lo && m.sequence <= hi);
   };
   // A missing message's other windows hold its words too, and must agree.
@@ -302,7 +306,7 @@ async function alignConversation(
     } else {
       addText(body);
     }
-    for (const rev of (await listMessageRevisions(env.DB, m.id, organizationId)).results ?? []) {
+    for (const rev of (await listMessageRevisions(orgDb, m.id, organizationId)).results ?? []) {
       const text = await loadContentOrNull(env, rev);
       if (text === null || text.startsWith(PLACEHOLDER_PREFIX)) unknownEarlier = true;
       else addText(text);

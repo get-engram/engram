@@ -63,6 +63,7 @@ import {
   deleteMessageAttachments,
   linkAttachments,
 } from "./attachments.js";
+import { dbFor } from "./shards.js";
 import { importStartsAt, recordImportCursorStatement, takeImportCursor } from "./import-cursor.js";
 
 export async function createConversation(
@@ -72,10 +73,11 @@ export async function createConversation(
   agentId?: string,
   tags?: string[],
   metadata?: Record<string, unknown>,
-  space?: { seatId?: string | null; visibility?: "shared" | "private" }
+  space?: { seatId?: string | null; visibility?: "shared" | "private" },
+  main: D1Database = db,
 ): Promise<string> {
   const created = await createConversationDedup(
-    db, organizationId, title, agentId, tags, metadata, space,
+    db, organizationId, title, agentId, tags, metadata, space, main,
   );
   return created.id;
 }
@@ -86,6 +88,9 @@ export async function createConversation(
  * that fingerprint already exists for the org, return it instead of
  * creating a duplicate. The fingerprint is also promoted to its indexed
  * column on insert.
+ *
+ * `db` is the organization's database and `main` the one holding its
+ * counters (orgDatabases, engram#394); they are the same until it moves.
  */
 export async function createConversationDedup(
   db: D1Database,
@@ -94,7 +99,8 @@ export async function createConversationDedup(
   agentId?: string,
   tags?: string[],
   metadata?: Record<string, unknown>,
-  space?: { seatId?: string | null; visibility?: "shared" | "private" }
+  space?: { seatId?: string | null; visibility?: "shared" | "private" },
+  main: D1Database = db,
 ): Promise<{ id: string; existing: boolean; message_count: number }> {
   const fingerprint =
     typeof metadata?.import_fingerprint === "string" && metadata.import_fingerprint
@@ -116,7 +122,8 @@ export async function createConversationDedup(
     tags ?? [],
     metadata ?? {},
     space?.seatId ?? null,
-    space?.visibility ?? "shared"
+    space?.visibility ?? "shared",
+    main,
   );
   if (fingerprint) {
     await db
@@ -135,12 +142,13 @@ export async function createConversationDedup(
 export async function getOrCreateDefaultConversation(
   db: D1Database,
   organizationId: string,
+  main: D1Database = db,
 ): Promise<string> {
   const existing = await getDefaultConversationId(db, organizationId);
   if (existing?.id) return existing.id;
-  return createConversation(db, organizationId, "Memory", undefined, [
-    DEFAULT_CONVERSATION_TAG,
-  ]);
+  return createConversation(
+    db, organizationId, "Memory", undefined, [DEFAULT_CONVERSATION_TAG], undefined, undefined, main,
+  );
 }
 
 export interface VaultEntryInput {
@@ -276,6 +284,7 @@ export async function appendMessages(
   vaultEntries?: VaultEntryInput[],
   viewer?: AuthContext,
 ): Promise<Message[]> {
+  const orgDb = await dbFor(env, organizationId);
   assertWritesEnabled(env);
 
   // An import's progress marker (engram#751) describes the conversation, not
@@ -287,7 +296,7 @@ export async function appendMessages(
 
   // The lookup is org-scoped, so another tenant's id is indistinguishable
   // from a nonexistent one — the correct answer either way.
-  const conv = await getConversationById(env.DB, conversationId, organizationId);
+  const conv = await getConversationById(orgDb, conversationId, organizationId);
   if (
     !conv ||
     (viewer &&
@@ -304,7 +313,7 @@ export async function appendMessages(
   if (importCursor && !importStartsAt(conv, importFrom)) throw importMoved();
 
   // Get current max sequence
-  const seqResult = await getMaxSequence(env.DB, conversationId);
+  const seqResult = await getMaxSequence(orgDb, conversationId);
   let nextSeq = (seqResult?.max_seq ?? 0) + 1;
 
   // Build message records
@@ -341,7 +350,7 @@ export async function appendMessages(
   const vaultStatements =
     vaultEntries && vaultEntries.length > 0
       ? insertVaultEntryStatements(
-          env.DB,
+          orgDb,
           vaultEntries.map((e) => ({
             id: e.id,
             organizationId,
@@ -363,7 +372,7 @@ export async function appendMessages(
   // exactly when the messages it counts are.
   try {
     await insertMessagesWithCount(
-      env.DB,
+      orgDb,
       redacted.map((m, i) => ({
         id: m.id,
         conversationId: m.conversation_id,
@@ -380,14 +389,14 @@ export async function appendMessages(
       importCursor
         ? [
             ...vaultStatements,
-            recordImportCursorStatement(env.DB, conversationId, organizationId, importCursor, importFrom),
+            recordImportCursorStatement(orgDb, conversationId, organizationId, importCursor, importFrom),
           ]
         : vaultStatements,
     );
   } catch (err) {
     // The batch undoes itself when another got in after the check above.
     if (importCursor) {
-      const now = await getConversationById(env.DB, conversationId, organizationId).catch(() => null);
+      const now = await getConversationById(orgDb, conversationId, organizationId).catch(() => null);
       if (now && !importStartsAt(now, importFrom)) throw importMoved();
     }
     throw err;
@@ -447,7 +456,7 @@ export async function appendMessages(
 
       // Insert chunks into D1
       await insertChunks(
-        env.DB,
+        orgDb,
         chunkRecords.map((c) => ({
           id: c.id,
           conversationId: c.conversationId,
@@ -506,7 +515,8 @@ export async function getConversation(
   messageLimit: number,
   messageOffset: number
 ): Promise<{ conversation: Conversation; messages: Message[] } | null> {
-  const conv = await getConversationById(env.DB, conversationId, organizationId);
+  const orgDb = await dbFor(env, organizationId);
+  const conv = await getConversationById(orgDb, conversationId, organizationId);
   if (!conv) return null;
 
   const raw = conv as Record<string, unknown>;
@@ -523,7 +533,7 @@ export async function getConversation(
   };
 
   const msgsResult = await getMessagesByConversation(
-    env.DB,
+    orgDb,
     conversationId,
     organizationId,
     messageLimit,
@@ -568,7 +578,8 @@ export async function updateMessage(
   newContent: string,
   viewer?: AuthContext
 ): Promise<Message | null> {
-  const conv = await getConversationById(env.DB, conversationId, organizationId);
+  const orgDb = await dbFor(env, organizationId);
+  const conv = await getConversationById(orgDb, conversationId, organizationId);
   if (!conv) return null;
   if (
     viewer &&
@@ -580,7 +591,7 @@ export async function updateMessage(
     return null;
   }
 
-  const existing = (await getMessageById(env.DB, messageId, organizationId)) as
+  const existing = (await getMessageById(orgDb, messageId, organizationId)) as
     | (Record<string, unknown> & { conversation_id: string; sequence: number })
     | null;
   if (!existing || existing.conversation_id !== conversationId) return null;
@@ -649,9 +660,9 @@ export async function updateMessage(
           content_encoding: (existing.content_encoding as string | null) ?? null,
         });
   const revisionId = generateId("rev");
-  const revisionNo = await nextRevisionNumber(env.DB, messageId);
+  const revisionNo = await nextRevisionNumber(orgDb, messageId);
   const archived = await storeContent(env, revisionId, previousText);
-  await insertMessageRevision(env.DB, {
+  await insertMessageRevision(orgDb, {
     id: revisionId,
     messageId,
     conversationId,
@@ -664,7 +675,7 @@ export async function updateMessage(
   // Overwrite the R2 object for this message (same key) — falls back to inline.
   const stored = await storeContent(env, messageId, updated.content);
   await updateMessageContent(
-    env.DB,
+    orgDb,
     messageId,
     organizationId,
     stored.content,
@@ -763,8 +774,9 @@ async function planReindex(
   sequence: number,
   opts: PlanOptions
 ): Promise<ReindexPlan> {
+  const orgDb = await dbFor(env, organizationId);
   const overlapping = await getChunksOverlappingSequence(
-    env.DB,
+    orgDb,
     conversationId,
     organizationId,
     sequence
@@ -778,7 +790,7 @@ async function planReindex(
     : sequence;
 
   const windowResult = await getMessagesBySequenceRange(
-    env.DB,
+    orgDb,
     conversationId,
     organizationId,
     startSeq,
@@ -937,6 +949,7 @@ async function noteKept(
   message: Record<string, unknown> & { sequence: number },
   kept: KeptWindow
 ): Promise<void> {
+  const orgDb = await dbFor(env, organizationId);
   const messageId = message.id as string;
   console.error(
     `[reindex] kept ${kept.chunks.length} chunk(s) of ${conversationId} after the ${trigger} of ${messageId}: no readable body for ${kept.unreadable.join(", ")}, and those chunks may be the last copy of its words`
@@ -948,7 +961,7 @@ async function noteKept(
     kept_chunks: kept.chunks,
   });
   try {
-    await insertReindexKept(env.DB, {
+    await insertReindexKept(orgDb, {
       id: generateId("rk"),
       organizationId,
       conversationId,
@@ -1032,6 +1045,7 @@ async function applyReindex(
   organizationId: string,
   plan: ReindexPlan
 ): Promise<void> {
+  const orgDb = await dbFor(env, organizationId);
   const { old, chunks } = plan;
   if (old.length === 0 && chunks.length === 0) return;
   const texts = chunks.map((c) => c.text);
@@ -1068,7 +1082,7 @@ async function applyReindex(
   // never ran), but the swap is idempotent: a second run leaves the same rows.
   const swap = () =>
     replaceChunks(
-      env.DB,
+      orgDb,
       conversationId,
       organizationId,
       old.map((c) => c.id),
@@ -1161,7 +1175,8 @@ export async function deleteMessage(
   messageId: string,
   viewer?: AuthContext
 ): Promise<boolean> {
-  const conv = await getConversationById(env.DB, conversationId, organizationId);
+  const orgDb = await dbFor(env, organizationId);
+  const conv = await getConversationById(orgDb, conversationId, organizationId);
   if (!conv) return false;
   if (
     viewer &&
@@ -1173,7 +1188,7 @@ export async function deleteMessage(
     return false;
   }
 
-  const existing = (await getMessageById(env.DB, messageId, organizationId)) as
+  const existing = (await getMessageById(orgDb, messageId, organizationId)) as
     | (Record<string, unknown> & { conversation_id: string; sequence: number })
     | null;
   if (!existing || existing.conversation_id !== conversationId) return false;
@@ -1209,7 +1224,7 @@ export async function deleteMessage(
   // The message's kept files (engram#829) go first, objects before rows; it
   // throws, so a failure leaves the message whole for the retry.
   await deleteMessageAttachments(env, organizationId, messageId);
-  const revIds = await getR2RevisionIdsByMessage(env.DB, messageId);
+  const revIds = await getR2RevisionIdsByMessage(orgDb, messageId);
   await deleteContent(env, [messageId, ...(revIds.results ?? []).map((r) => r.id)]);
 
   // From here until the row is gone the row points at nothing — exactly the
@@ -1218,10 +1233,10 @@ export async function deleteMessage(
   // fails, name the row so the content-integrity scan or a human can finish
   // the job, then surface the error so the caller knows to retry.
   try {
-    await deleteMessageWithCount(env.DB, messageId, conversationId, organizationId);
+    await deleteMessageWithCount(orgDb, messageId, conversationId, organizationId);
   } catch {
     try {
-      await deleteMessageWithCount(env.DB, messageId, conversationId, organizationId);
+      await deleteMessageWithCount(orgDb, messageId, conversationId, organizationId);
       console.warn(`[delete] row delete for ${messageId} succeeded on retry`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1276,7 +1291,8 @@ export async function deleteConversation(
   conversationId: string,
   viewer?: AuthContext
 ): Promise<boolean> {
-  const conv = await getConversationById(env.DB, conversationId, organizationId);
+  const orgDb = await dbFor(env, organizationId);
+  const conv = await getConversationById(orgDb, conversationId, organizationId);
   if (!conv) return false;
   // Private-space enforcement (engram#264): only the owning seat can
   // delete a private conversation; report it as absent to others.
@@ -1286,7 +1302,7 @@ export async function deleteConversation(
 
   // Get vectorize IDs to delete from Vectorize
   const chunksResult = await getVectorizeIdsByConversation(
-    env.DB,
+    orgDb,
     conversationId,
     organizationId
   );
@@ -1313,14 +1329,14 @@ export async function deleteConversation(
   // the sweep above, while the conversation is still whole.
   await deleteConversationAttachments(env, organizationId, conversationId);
   const r2Ids = await getR2MessageIdsByConversation(
-    env.DB,
+    orgDb,
     conversationId,
     organizationId
   );
   // Superseded bodies live under their own R2 keys and are not reachable from
   // the message ids, so they have to be collected explicitly.
   const revR2 = await getR2RevisionIdsByConversation(
-    env.DB,
+    orgDb,
     conversationId,
     organizationId
   );
@@ -1356,7 +1372,7 @@ export async function deleteConversation(
   }
 
   // Delete from D1 (cascading: chunks, messages, conversation)
-  await deleteConversationById(env.DB, conversationId, organizationId);
+  await deleteConversationById(orgDb, conversationId, organizationId, env.DB);
 
   // Sweep the chunk prefix once more. An append racing this delete can put
   // a chunk copy after the first sweep; with the rows now gone nothing else

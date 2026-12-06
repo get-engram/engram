@@ -58,6 +58,8 @@ import {
   authorizationServerMetadata,
 } from "./oauth/metadata.js";
 import type { Env, AuthContext } from "./types.js";
+import { OrgMovingError, SHARD_BINDING } from "./services/shards.js";
+import { startNightlyChunkClears } from "./cron/chunk-clear.js";
 
 type HonoEnv = {
   Bindings: Env;
@@ -109,6 +111,12 @@ app.onError((err, c) => {
   // the client to slow down; a 503 + Retry-After lets callers retry instead of
   // hammering a struggling database. (The CLI daemon retries a 503 on its next
   // flush; honoring Retry-After is engram#596.)
+  // An account being moved between databases (engram#394): a pause, not a
+  // failure. Clients retry a 503.
+  if (err instanceof OrgMovingError) {
+    c.header("Retry-After", String(err.retryAfterSeconds));
+    return c.json({ error: "service_unavailable", message: err.message }, 503);
+  }
   const msg = err.message || "";
   // Shares the retry layer's predicate so the two can't drift. It is kept at
   // least as broad as the regex it replaced — reaching here means retries were
@@ -524,10 +532,15 @@ app.route("/api/v1", v1);
  * Durable Object — can apply it explicitly.
  */
 export function resilient<E>(env: E): E {
-  const e = env as { DB?: D1Database } | undefined;
+  const e = env as ({ DB?: D1Database } & Record<string, unknown>) | undefined;
   // Health checks and some tests invoke fetch with no env, or a partial one.
   if (!e?.DB) return env;
-  return { ...e, DB: withD1Retry(e.DB) } as E;
+  const out: Record<string, unknown> = { ...e, DB: withD1Retry(e.DB) };
+  // Shards (engram#394) get the same retry layer as the main database.
+  for (const name of Object.keys(e)) {
+    if (SHARD_BINDING.test(name)) out[name] = withD1Retry(e[name] as D1Database);
+  }
+  return out as E;
 }
 
 export default {
@@ -689,21 +702,8 @@ export default {
     // Student verifications lapse after 12 months; remind 14 days out.
     await runJob("student re-verify", () => sendStudentReverifyReminders(env));
     // Chunk text to R2 (engram#384, engram#820): empty the D1 copy of the
-    // chunks saved since the last clear. The mover decides whether it is safe
-    // to start and says why when it is not; the run itself goes on in its
-    // own alarms, paced, after this returns.
-    await runJob("chunk clear", async () => {
-      const mover = rawEnv.CHUNK_MOVER.get(rawEnv.CHUNK_MOVER.idFromName("chunk-mover"));
-      const res = await mover.fetch("https://do/daily", { method: "POST" });
-      const body = (await res.json()) as { started?: boolean; reason?: string; error?: string; cur?: number; upto?: number };
-      if (!res.ok) throw new Error(body.error ?? `chunk mover answered ${res.status}`);
-      if (!body.started) {
-        console.log(`[cron] chunk clear not started: ${body.reason}`);
-        return 0;
-      }
-      console.log(`[cron] chunk clear started from rowid ${body.cur} up to ${body.upto}`);
-      return 1;
-    });
+    // chunks saved since the last clear, in every database (engram#394).
+    await runJob("chunk clear", () => startNightlyChunkClears(rawEnv));
 
     // Heartbeat: one line every run naming which jobs (if any) failed, so a
     // partial cron failure is greppable instead of silent.

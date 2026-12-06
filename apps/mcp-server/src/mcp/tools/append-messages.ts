@@ -26,6 +26,7 @@ import {
 import { audit } from "../../services/audit.js";
 import { hasScope, scopeError } from "../scopes.js";
 import type { Env, AuthContext } from "../../types.js";
+import { orgDatabaseArgs } from "../../services/shards.js";
 
 export function registerAppendMessages(
   server: McpServer,
@@ -206,7 +207,9 @@ export function registerAppendMessages(
         // No conversation_id → append to the org's default memory (find-or-create).
         conversationId =
           params.conversation_id ??
-          (await getOrCreateDefaultConversation(env.DB, auth.organizationId));
+          (await getOrCreateDefaultConversation(
+            ...(await orgDatabaseArgs(env, auth.organizationId)),
+          ));
 
         // appendMessages refuses a conversation this caller can't write to
         // (absent, another tenant's, another seat's private one — engram#264)

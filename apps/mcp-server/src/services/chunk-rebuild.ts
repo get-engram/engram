@@ -14,6 +14,7 @@ import {
 import { CHUNK_R2_ENCODING, isTextInR2Only } from "./chunk-store.js";
 import { loadContentOrNull } from "./content-store.js";
 import type { Env } from "../types.js";
+import { allDatabases } from "./shards.js";
 
 /**
  * Rebuilding a lost chunk from its messages (engram#567).
@@ -47,14 +48,24 @@ export type RebuildResult =
   | { status: "unreadable"; reason: string };
 
 export async function rebuildLostChunk(env: Env, id: string): Promise<RebuildResult> {
-  const row = await getChunkForRebuild(env.DB, id);
-  if (!row || !isTextInR2Only(row)) return { status: "gone" };
+  // Found by id alone, so in whichever database holds it (engram#394); its
+  // messages and the refill are in that same database.
+  let db: D1Database | null = null;
+  let row: Awaited<ReturnType<typeof getChunkForRebuild>> = null;
+  for (const candidate of allDatabases(env)) {
+    row = await getChunkForRebuild(candidate, id);
+    if (row) {
+      db = candidate;
+      break;
+    }
+  }
+  if (!db || !row || !isTextInR2Only(row)) return { status: "gone" };
   if (row.chunk_encoding !== CHUNK_R2_ENCODING) {
     return { status: "unreadable", reason: `unknown chunk_encoding ${row.chunk_encoding}` };
   }
 
   const window = await getMessagesBySequenceRange(
-    env.DB,
+    db,
     row.conversation_id,
     row.organization_id,
     row.start_sequence,
@@ -90,7 +101,7 @@ export async function rebuildLostChunk(env: Env, id: string): Promise<RebuildRes
   if (!piece) return { status: "unreadable", reason: "no re-chunked piece is this row's" };
 
   const refilled = await refillChunkText(
-    env.DB,
+    db,
     {
       id: row.id,
       conversationId: row.conversation_id,

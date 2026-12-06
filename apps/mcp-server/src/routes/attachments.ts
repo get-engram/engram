@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { ATTACHMENT_MAX_FILE_BYTES } from "@getengram/shared";
 import { getConversationById, getOrganizationById } from "@getengram/db";
+import { dbFor } from "../services/shards.js";
 import {
   attachmentKey,
   attachmentUsage,
@@ -40,7 +41,7 @@ export const attachments = new Hono<HonoEnv>();
 
 /** The conversation, if this caller may see it. */
 async function visibleConversation(c: { env: Env }, auth: AuthContext, conversationId: string) {
-  const conv = await getConversationById(c.env.DB, conversationId, auth.organizationId);
+  const conv = await getConversationById(await dbFor(c.env, auth.organizationId), conversationId, auth.organizationId);
   if (!conv) return null;
   if (!canAccessConversation(auth, conv as { visibility?: string | null; seat_id?: string | null })) return null;
   return conv;

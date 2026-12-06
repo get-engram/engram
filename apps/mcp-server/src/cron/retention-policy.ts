@@ -1,6 +1,7 @@
 import { deleteConversation } from "../services/conversation.js";
 import { audit } from "../services/audit.js";
 import type { Env } from "../types.js";
+import { dbFor } from "../services/shards.js";
 
 // Bound the daily sweep so a huge backlog can't blow the cron budget;
 // anything left is picked up on subsequent days.
@@ -27,7 +28,7 @@ export async function enforceRetentionPolicies(env: Env): Promise<number> {
     const days = org.retention_policy_days;
     if (!Number.isInteger(days) || days < 7) continue; // defensive: never honor a foot-gun value
 
-    const stale = await env.DB.prepare(
+    const stale = await (await dbFor(env, org.id)).prepare(
       `SELECT id FROM conversations
        WHERE organization_id = ?
          AND updated_at < datetime('now', '-' || ? || ' days')

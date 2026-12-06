@@ -1,3 +1,4 @@
+import { eraseOldCopy } from "../services/org-move.js";
 import {
   getExpiredOrganizations,
   getChunkPurgeBatch,
@@ -16,6 +17,7 @@ import { attachmentKey } from "../services/attachments.js";
 import { chunkObjectKey, deleteChunkObjects } from "../services/chunk-store.js";
 import { deleteVectorsByIds } from "../services/vectorize.js";
 import type { Env } from "../types.js";
+import { databaseBindings, dbFor } from "../services/shards.js";
 
 // Rows fetched+deleted per IN(...) statement. Kept at a value D1 handles
 // comfortably as bound parameters, and Vectorize/R2 accept per call.
@@ -53,6 +55,8 @@ export async function purgeDeletedOrganizations(
 
   for (const { id } of expired.results) {
     try {
+      // The database holding this organization's data (engram#394).
+      const orgDb = await dbFor(env, id);
       // ── Drain chunks: R2 text copies + Vectorize vectors + FTS rows + chunk rows
       // Copies, vectors and FTS go before the chunk rows so a mid-batch
       // failure just retries next run (deleting an already-gone object,
@@ -60,7 +64,7 @@ export async function purgeDeletedOrganizations(
       // chunk-copy keys (engram#384), so the copies must go first.
       let chunkDone = 0;
       while (chunkDone < MAX_PER_STORE_PER_RUN) {
-        const batch = await getChunkPurgeBatch(env.DB, id, BATCH);
+        const batch = await getChunkPurgeBatch(orgDb, id, BATCH);
         const rows = batch.results ?? [];
         if (rows.length === 0) break;
         const copyKeys = rows.map((r) => chunkObjectKey(r.conversation_id, r.id));
@@ -68,7 +72,7 @@ export async function purgeDeletedOrganizations(
         const vectorIds = rows.map((r) => r.vectorize_id).filter((v): v is string => !!v);
         if (vectorIds.length > 0) await deleteVectorsByIds(env, vectorIds);
         await deleteChunkRowsAndFts(
-          env.DB,
+          orgDb,
           rows.map((r) => r.id),
           rows.map((r) => r.fts_rowid).filter((n): n is number => n != null),
         );
@@ -95,14 +99,14 @@ export async function purgeDeletedOrganizations(
       // forever — after the user asked to be erased. Bounded per run like
       // every other store here.
       for (let drained = 0; drained < MAX_PER_STORE_PER_RUN; drained += BATCH) {
-        const batch = await getRevisionPurgeBatch(env.DB, id, BATCH);
+        const batch = await getRevisionPurgeBatch(orgDb, id, BATCH);
         const rows = batch.results ?? [];
         if (rows.length === 0) break;
         const r2Ids = rows
           .filter((r) => (r.content_encoding ?? "").startsWith("r2:"))
           .map((r) => r.id);
         if (r2Ids.length > 0) await deleteContent(env, r2Ids);
-        await deleteRevisionRowsByIds(env.DB, rows.map((r) => r.id));
+        await deleteRevisionRowsByIds(orgDb, rows.map((r) => r.id));
         if (rows.length < BATCH) break;
       }
 
@@ -113,12 +117,12 @@ export async function purgeDeletedOrganizations(
       // erasure we didn't perform.
       let msgDone = 0;
       while (msgDone < MAX_PER_STORE_PER_RUN) {
-        const batch = await getMessagePurgeBatch(env.DB, id, BATCH);
+        const batch = await getMessagePurgeBatch(orgDb, id, BATCH);
         const rows = batch.results ?? [];
         if (rows.length === 0) break;
         const r2Ids = rows.filter((r) => (r.content_encoding ?? "").startsWith("r2:")).map((r) => r.id);
         if (r2Ids.length > 0) await deleteContent(env, r2Ids);
-        await deleteMessageRowsByIds(env.DB, rows.map((r) => r.id));
+        await deleteMessageRowsByIds(orgDb, rows.map((r) => r.id));
         msgDone += rows.length;
         if (rows.length < BATCH) break;
       }
@@ -138,8 +142,21 @@ export async function purgeDeletedOrganizations(
       }
 
       // ── Finalize only when empty ────────────────────────────────────────
-      const remaining = await countOrgHeavyData(env.DB, id);
-      if (attachmentsLeft === 0 && (remaining?.messages ?? 0) === 0 && (remaining?.chunks ?? 0) === 0) {
+      const remaining = await countOrgHeavyData(orgDb, id);
+      // The copy a move left behind (engram#394) goes too, before the
+      // catalog row that points at it. No shard bound means nothing was
+      // ever moved.
+      const oldCopyGone =
+        databaseBindings(env).length === 1 || (await eraseOldCopy(env, id, MAX_PER_STORE_PER_RUN / BATCH, BATCH));
+      if (
+        attachmentsLeft === 0 &&
+        (remaining?.messages ?? 0) === 0 &&
+        (remaining?.chunks ?? 0) === 0 &&
+        oldCopyGone
+      ) {
+        // A split-out organization's conversations, tags and vault are in
+        // its own database, out of reach of the cascade below (engram#394).
+        if (orgDb !== env.DB) await deleteOrgDataRows(orgDb, id);
         // Drops conversations, tags, api_keys, usage, audit_log, email_log,
         // oauth tokens (cascade), and the org row — all now-small.
         await deleteOrganizationById(env.DB, id);
@@ -163,4 +180,21 @@ export async function purgeDeletedOrganizations(
 
   if (draining > 0) console.log(`[purge] ${draining} org(s) still draining after this run`);
   return purged;
+}
+
+/**
+ * The per-organization rows left once messages and chunks are drained, in a
+ * database other than the main one, where deleting the organization's row
+ * cascades to nothing (engram#394). Children first: a shard keeps the
+ * foreign keys between its own tables.
+ */
+async function deleteOrgDataRows(db: D1Database, organizationId: string): Promise<void> {
+  await db.batch(
+    [
+      "DELETE FROM reindex_kept WHERE organization_id = ?",
+      "DELETE FROM conversation_tags WHERE organization_id = ?",
+      "DELETE FROM conversations WHERE organization_id = ?",
+      "DELETE FROM secrets_vault WHERE organization_id = ?",
+    ].map((sql) => db.prepare(sql).bind(organizationId)),
+  );
 }

@@ -463,9 +463,15 @@ export async function sweepAttachments(env: Env, limit = 500): Promise<{ unlinke
   )
     .bind(`-${UNLINKED_GRACE_HOURS} hours`, limit)
     .all<{ id: string }>();
+  // Attachment rows stay in the main database for every organization, but
+  // an organization split out (engram#394) has its conversations in its own
+  // database, where this join can't see them: its files are left alone here.
+  // Its deletes remove its files themselves, and its purge drains them.
   const orphans = await env.DB.prepare(
     `SELECT a.id FROM attachments a
      WHERE NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = a.conversation_id)
+       AND a.organization_id NOT IN
+         (SELECT organization_id FROM org_databases WHERE binding <> 'DB' OR state <> 'live')
      LIMIT ?`,
   )
     .bind(limit)

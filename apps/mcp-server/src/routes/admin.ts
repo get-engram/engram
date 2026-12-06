@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import {
   getAuditLogs,
   revokeApiKeysByOrg,
@@ -69,6 +69,26 @@ import {
 import { loadConversationGrowth } from "../services/conversation-growth.js";
 import { ftsRowid, orgFtsToken } from "@getengram/db";
 import { loadChunkTexts } from "../services/chunk-store.js";
+import {
+  abortMove,
+  copyPage,
+  currentMove,
+  dropOldCopy,
+  finishMove,
+  MOVED_TABLES,
+  MoveError,
+  startMove,
+  verifyMove,
+  type MovedTable,
+} from "../services/org-move.js";
+import {
+  chunkMoverName,
+  databaseNamed,
+  orgDatabases,
+  orgSlices,
+  shardConversationCounts,
+  withShardCounts,
+} from "../services/shards.js";
 import { PAID_TIERS, sqlTierList } from "@getengram/shared";
 
 type AdminEnv = { Bindings: Env };
@@ -90,8 +110,10 @@ admin.get("/metrics", async (c) => {
   const [{ fast, slow }, subscriptions, sales] = await Promise.all([
     (async () => {
       // Sequential on purpose: one D1 request in flight per call, not eight.
-      const fast = await loadFastMetrics(c.env.DB);
-      const slow = await loadSlowMetrics(c.env.DB);
+      // The per-organization figures add up every database (engram#394).
+      const slices = await orgSlices(c.env);
+      const fast = await loadFastMetrics(c.env.DB, slices);
+      const slow = await loadSlowMetrics(c.env.DB, slices);
       return { fast, slow };
     })(),
     // Live MRR from Stripe. Shared with the daily report so the email and the
@@ -221,6 +243,15 @@ admin.get("/users", async (c) => {
   };
   const sortCol = allowedSort[sort] ?? "o.created_at";
 
+  // An organization's conversations can be in a shard (engram#394). The
+  // join below counts only those the main database is home to; the shards'
+  // are added after. Sorting by a count then needs every row before the
+  // page is cut, so that one case reads the whole list.
+  const slices = await orgSlices(c.env);
+  const own = slices.find((s) => s.binding === "DB");
+  const shards = slices.filter((s) => s.binding !== "DB");
+  const cutInJs = shards.length > 0 && (sortCol === "total_messages" || sortCol === "conversations");
+
   const result = await c.env.DB.prepare(`
     SELECT
       o.id,
@@ -250,13 +281,13 @@ admin.get("/users", async (c) => {
       COUNT(c.id) as conversations,
       COALESCE(SUM(c.message_count), 0) as total_messages
     FROM organizations o
-    LEFT JOIN conversations c ON c.organization_id = o.id
+    LEFT JOIN conversations c ON c.organization_id = o.id${own?.and("c.organization_id") ?? ""}
     WHERE o.deleted_at IS NULL
     GROUP BY o.id
     ORDER BY ${sortCol} ${order}
-    LIMIT ? OFFSET ?
+    ${cutInJs ? "" : "LIMIT ? OFFSET ?"}
   `)
-    .bind(limit, offset)
+    .bind(...(cutInJs ? [] : [limit, offset]))
     .all<{
       id: string;
       name: string;
@@ -273,14 +304,23 @@ admin.get("/users", async (c) => {
       total_messages: number;
     }>();
 
+  const users =
+    shards.length === 0
+      ? (result.results ?? [])
+      : withShardCounts(
+          result.results ?? [],
+          await shardConversationCounts(slices),
+          cutInJs ? { key: sortCol as "conversations" | "total_messages", ascending: order === "ASC", offset, limit } : undefined,
+        );
+
   const total = await c.env.DB.prepare(
     "SELECT COUNT(*) as count FROM organizations WHERE deleted_at IS NULL"
   ).first<{ count: number }>();
 
-  const returned = (result.results ?? []).length;
+  const returned = users.length;
   const totalCount = total?.count ?? 0;
   return c.json({
-    users: result.results,
+    users,
     total: totalCount,
     limit,
     offset,
@@ -346,7 +386,7 @@ admin.post("/run-purge", async (c) => {
 // ---------------------------------------------------------------------------
 admin.post("/users/:id/reconcile-counters", async (c) => {
   const id = c.req.param("id");
-  await reconcileOrgCounters(c.env.DB, id);
+  await reconcileOrgCounters(c.env.DB, id, (await orgDatabases(c.env, id)).data);
   const row = await c.env.DB.prepare(
     "SELECT messages_stored_total, conversation_count FROM organizations WHERE id = ?",
   ).bind(id).first<{ messages_stored_total: number; conversation_count: number }>();
@@ -1488,13 +1528,17 @@ admin.get("/stripe-customer/:customerId", async (c) => {
 // true UTF-8 byte length (content is base64-of-gzip in a TEXT column).
 // Read-only; changes nothing.
 admin.get("/content-sizing", async (c) => {
+  // One database at a time: ?db=SHARD_<NAME> for a shard, the main one by
+  // default (engram#394).
+  const db = databaseNamed(c.env, c.req.query("db"));
+  if (!db) return c.json({ error: "unknown or unbound database" }, 400);
   const SAMPLE = 10000;
   const sampleAvg = async (
     table: string,
     col: string,
     order: "ASC" | "DESC",
   ) => {
-    const row = await c.env.DB.prepare(
+    const row = await db.prepare(
       `SELECT AVG(LENGTH(CAST(${col} AS BLOB))) AS avg_bytes,
               COUNT(*) AS n
        FROM (SELECT ${col} FROM ${table} ORDER BY rowid ${order} LIMIT ?)`,
@@ -1507,13 +1551,13 @@ admin.get("/content-sizing", async (c) => {
   // Exact counts (both cheap: denormalized sum + a COUNT that /metrics already runs).
   const msgCount =
     (
-      await c.env.DB.prepare(
+      await db.prepare(
         "SELECT COALESCE(SUM(message_count),0) AS n FROM conversations",
       ).first<{ n: number }>()
     )?.n ?? 0;
   const chunkCount =
     (
-      await c.env.DB.prepare(
+      await db.prepare(
         "SELECT COUNT(*) AS n FROM conversation_chunks",
       ).first<{ n: number }>()
     )?.n ?? 0;
@@ -1529,7 +1573,7 @@ admin.get("/content-sizing", async (c) => {
   const sHead = await sampleAvg("conversation_chunks", "chunk_summary", "ASC");
   const sTail = await sampleAvg("conversation_chunks", "chunk_summary", "DESC");
   // gzip adoption in the tail (recent writes).
-  const gz = await c.env.DB.prepare(
+  const gz = await db.prepare(
     `SELECT SUM(CASE WHEN content_encoding='gzip+base64' THEN 1 ELSE 0 END) AS gz,
             COUNT(*) AS n
      FROM (SELECT content_encoding FROM messages ORDER BY rowid DESC LIMIT ?)`,
@@ -1548,7 +1592,7 @@ admin.get("/content-sizing", async (c) => {
   // This is the redundant third copy of the text + the inverted index.
   let ftsDataBytes = 0;
   try {
-    const f = await c.env.DB.prepare(
+    const f = await db.prepare(
       "SELECT SUM(LENGTH(CAST(block AS BLOB))) AS bytes FROM chunks_fts_data",
     ).first<{ bytes: number | null }>();
     ftsDataBytes = f?.bytes ?? 0;
@@ -1585,12 +1629,16 @@ admin.get("/content-sizing", async (c) => {
 // stored copy of chunk_text) and chunks_fts_data.block (the inverted index).
 // Read-only.
 admin.get("/content-sizing-v2", async (c) => {
+  // One database at a time: ?db=SHARD_<NAME> for a shard, the main one by
+  // default (engram#394).
+  const db = databaseNamed(c.env, c.req.query("db"));
+  if (!db) return c.json({ error: "unknown or unbound database" }, 400);
   const buckets = Math.min(40, Math.max(4, parseInt(c.req.query("buckets") ?? "16", 10)));
   const per = Math.min(5000, Math.max(500, parseInt(c.req.query("per") ?? "2000", 10)));
   const GB = 1024 * 1024 * 1024;
 
   const stratifiedAvg = async (table: string, col: string) => {
-    const mm = await c.env.DB.prepare(
+    const mm = await db.prepare(
       `SELECT MIN(rowid) AS mn, MAX(rowid) AS mx FROM ${table}`,
     ).first<{ mn: number | null; mx: number | null }>();
     const mn = mm?.mn ?? 0;
@@ -1600,7 +1648,7 @@ admin.get("/content-sizing-v2", async (c) => {
     let total = 0;
     for (let k = 0; k < buckets; k++) {
       const off = mn + Math.floor((k * (mx - mn)) / buckets);
-      const r = await c.env.DB.prepare(
+      const r = await db.prepare(
         `SELECT AVG(LENGTH(CAST(${col} AS BLOB))) AS a, COUNT(*) AS n
          FROM (SELECT ${col} FROM ${table} WHERE rowid >= ? LIMIT ?)`,
       )
@@ -1616,7 +1664,7 @@ admin.get("/content-sizing-v2", async (c) => {
 
   const sumBytes = async (table: string, col: string) => {
     try {
-      const r = await c.env.DB.prepare(
+      const r = await db.prepare(
         `SELECT SUM(LENGTH(CAST(${col} AS BLOB))) AS b FROM ${table}`,
       ).first<{ b: number | null }>();
       return r?.b ?? 0;
@@ -1627,13 +1675,13 @@ admin.get("/content-sizing-v2", async (c) => {
 
   const msgCount =
     (
-      await c.env.DB.prepare(
+      await db.prepare(
         "SELECT COALESCE(SUM(message_count),0) AS n FROM conversations",
       ).first<{ n: number }>()
     )?.n ?? 0;
   const chunkCount =
     (
-      await c.env.DB.prepare(
+      await db.prepare(
         "SELECT COUNT(*) AS n FROM conversation_chunks",
       ).first<{ n: number }>()
     )?.n ?? 0;
@@ -1669,12 +1717,16 @@ admin.get("/content-sizing-v2", async (c) => {
 // partial gap — messages whose sequence falls beyond the last chunk's
 // end_sequence in conversations that were only partly indexed. Read-only.
 admin.get("/search-coverage", async (c) => {
-  const totals = await c.env.DB.prepare(
+  // One database at a time: ?db=SHARD_<NAME> for a shard, the main one by
+  // default (engram#394).
+  const db = databaseNamed(c.env, c.req.query("db"));
+  if (!db) return c.json({ error: "unknown or unbound database" }, 400);
+  const totals = await db.prepare(
     "SELECT COUNT(*) AS convs, COALESCE(SUM(message_count),0) AS msgs FROM conversations WHERE message_count > 0",
   ).first<{ convs: number; msgs: number }>();
 
   // Per-conversation chunk coverage (max end_sequence reached, chunk count).
-  const cov = await c.env.DB.prepare(
+  const cov = await db.prepare(
     `SELECT
         COALESCE(SUM(c.message_count), 0) AS total_msgs,
         COALESCE(SUM(CASE WHEN g.max_end IS NULL THEN c.message_count ELSE 0 END), 0) AS msgs_zero_chunks,
@@ -1715,9 +1767,13 @@ admin.get("/search-coverage", async (c) => {
 // falls inside a chunk range in its conversation (catches interior gaps the
 // max-end metric misses). Read-only.
 admin.get("/search-coverage-v2", async (c) => {
+  // One database at a time: ?db=SHARD_<NAME> for a shard, the main one by
+  // default (engram#394).
+  const db = databaseNamed(c.env, c.req.query("db"));
+  if (!db) return c.json({ error: "unknown or unbound database" }, 400);
   const buckets = Math.min(24, Math.max(4, parseInt(c.req.query("buckets") ?? "12", 10)));
   const per = Math.min(3000, Math.max(500, parseInt(c.req.query("per") ?? "1500", 10)));
-  const mm = await c.env.DB.prepare(
+  const mm = await db.prepare(
     "SELECT MIN(rowid) AS mn, MAX(rowid) AS mx FROM messages",
   ).first<{ mn: number | null; mx: number | null }>();
   const mn = mm?.mn ?? 0;
@@ -1726,7 +1782,7 @@ admin.get("/search-coverage-v2", async (c) => {
   let covered = 0;
   for (let k = 0; k < buckets && mx > mn; k++) {
     const off = mn + Math.floor((k * (mx - mn)) / buckets);
-    const r = await c.env.DB.prepare(
+    const r = await db.prepare(
       `SELECT COUNT(*) AS n,
               COALESCE(SUM(CASE WHEN EXISTS(
                  SELECT 1 FROM conversation_chunks cc
@@ -1767,10 +1823,14 @@ admin.get("/search-coverage-v2", async (c) => {
 // still exists — nothing reads v2 until the deploy that switches the queries.
 // ---------------------------------------------------------------------------
 admin.post("/backfill-fts", async (c) => {
+  // One database at a time: ?db=SHARD_<NAME> for a shard, the main one by
+  // default (engram#394).
+  const db = databaseNamed(c.env, c.req.query("db"));
+  if (!db) return c.json({ error: "unknown or unbound database" }, 400);
   const batch = Math.min(1000, Math.max(1, parseInt(c.req.query("batch") ?? "500", 10)));
   const after = parseInt(c.req.query("after") ?? "0", 10);
 
-  const rows = await c.env.DB.prepare(
+  const rows = await db.prepare(
     `SELECT rowid AS rid, id, conversation_id, organization_id, chunk_text, chunk_encoding
        FROM conversation_chunks
       WHERE rowid > ? AND fts_rowid IS NULL
@@ -1803,20 +1863,20 @@ admin.post("/backfill-fts", async (c) => {
     return [
       // Clear any prior entry first: a re-run must overwrite, not duplicate
       // the terms for this chunk.
-      c.env.DB.prepare("DELETE FROM chunks_fts_v2 WHERE rowid = ?").bind(rid),
-      c.env.DB.prepare(
+      db.prepare("DELETE FROM chunks_fts_v2 WHERE rowid = ?").bind(rid),
+      db.prepare(
         "INSERT INTO chunks_fts_v2(rowid, chunk_text, org) VALUES (?, ?, ?)",
       ).bind(rid, texts.get(r.id) as string, orgFtsToken(r.organization_id)),
       // Stamped LAST in the batch so a partial failure leaves fts_rowid NULL
       // and the row is simply picked up again on the next run.
-      c.env.DB.prepare("UPDATE conversation_chunks SET fts_rowid = ? WHERE id = ?").bind(
+      db.prepare("UPDATE conversation_chunks SET fts_rowid = ? WHERE id = ?").bind(
         rid,
         r.id,
       ),
     ];
   });
 
-  if (stmts.length > 0) await c.env.DB.batch(stmts);
+  if (stmts.length > 0) await db.batch(stmts);
 
   const nextAfter = list[list.length - 1].rid;
   return c.json({
@@ -1829,10 +1889,14 @@ admin.post("/backfill-fts", async (c) => {
 });
 
 admin.post("/backfill-content-to-r2", async (c) => {
+  // One database at a time: ?db=SHARD_<NAME> for a shard, the main one by
+  // default (engram#394).
+  const db = databaseNamed(c.env, c.req.query("db"));
+  if (!db) return c.json({ error: "unknown or unbound database" }, 400);
   const batch = Math.min(800, Math.max(1, parseInt(c.req.query("batch") ?? "400", 10)));
   const after = parseInt(c.req.query("after") ?? "0", 10);
 
-  const rows = await c.env.DB.prepare(
+  const rows = await db.prepare(
     `SELECT rowid AS rid, id, content, content_encoding FROM messages
      WHERE rowid > ? AND content != ''
        AND (content_encoding IS NULL OR content_encoding NOT LIKE 'r2:%')
@@ -1860,9 +1924,9 @@ admin.post("/backfill-content-to-r2", async (c) => {
   const toSwap = outcomes.filter((o) => o.ok);
 
   if (toSwap.length > 0) {
-    await c.env.DB.batch(
+    await db.batch(
       toSwap.map((sw) =>
-        c.env.DB
+        db
           .prepare("UPDATE messages SET content = '', content_encoding = ? WHERE id = ?")
           .bind(sw.enc, sw.id),
       ),
@@ -2002,7 +2066,10 @@ admin.post("/backfill-drain", async (c) => {
 
 // Drain fleet control — POST /admin/drain-do/start|stop, GET /admin/drain-do/status.
 // 10 DrainerDO instances, each draining its own rowid window via alarms
-// (true parallel, fully serverless). Idempotent with everything else.
+// (true parallel, fully serverless). Idempotent with everything else. Walks
+// the main database only: the drain finished before any shard existed, and
+// an organization moved into one takes its already-drained rows with it.
+// For a shard, use /admin/backfill-content-to-r2?db= (engram#394).
 const DRAIN_FLEET = 10;
 const DRAIN_SPAN = 4_000_000;
 admin.post("/drain-do/start", async (c) => {
@@ -2051,25 +2118,111 @@ admin.get("/drain-do/status", async (c) => {
 // {maxClears} required); or it lists CHUNKS for objects no row points at
 // ("orphans", engram#557). Only clear writes to D1. The body goes to the
 // object as sent and is validated there (parseStart); the status reports
-// counts and chunk ids only.
-const chunkMover = (env: Env) => env.CHUNK_MOVER.get(env.CHUNK_MOVER.idFromName("chunk-mover"));
+// counts and chunk ids only. ?db=SHARD_X walks a shard instead of the main
+// database, with that database's own walker (engram#394).
 const passThrough = async (r: Response) =>
   new Response(await r.text(), {
     status: r.status,
     headers: { "content-type": "application/json" },
   });
+/** The walker for ?db=, and the URL to ask it; null when no such database is bound. */
+function chunkMoverFor(env: Env, db: string | undefined, path: string) {
+  const binding = db || "DB";
+  if (!databaseNamed(env, binding)) return null;
+  return {
+    stub: env.CHUNK_MOVER.get(env.CHUNK_MOVER.idFromName(chunkMoverName(binding))),
+    url: `https://do${path}?db=${encodeURIComponent(binding)}`,
+  };
+}
+const unknownDb = (c: Context<{ Bindings: Env }>) =>
+  c.json({ error: "unknown or unbound database" }, 400);
 admin.post("/chunk-mover/start", async (c) => {
+  const m = chunkMoverFor(c.env, c.req.query("db"), "/start");
+  if (!m) return unknownDb(c);
   const body = await c.req.text();
-  return passThrough(
-    await chunkMover(c.env).fetch("https://do/start", { method: "POST", body: body || "{}" }),
-  );
+  return passThrough(await m.stub.fetch(m.url, { method: "POST", body: body || "{}" }));
 });
-admin.post("/chunk-mover/stop", async (c) =>
-  passThrough(await chunkMover(c.env).fetch("https://do/stop", { method: "POST" })),
+admin.post("/chunk-mover/stop", async (c) => {
+  const m = chunkMoverFor(c.env, c.req.query("db"), "/stop");
+  if (!m) return unknownDb(c);
+  return passThrough(await m.stub.fetch(m.url, { method: "POST" }));
+});
+admin.get("/chunk-mover/status", async (c) => {
+  const m = chunkMoverFor(c.env, c.req.query("db"), "/status");
+  if (!m) return unknownDb(c);
+  return passThrough(await m.stub.fetch(m.url));
+});
+
+// Moving one organization to another database (engram#394 step 4). One
+// step per call, in order: start, copy (until every table says done),
+// verify, finish. abort undoes a move that has not finished. See
+// services/org-move.ts for what each step does and does not touch.
+//   POST /admin/org-move/start   {"org": "...", "to": "SHARD_X"}
+//   POST /admin/org-move/copy    {"org": "...", "table": "messages", "after": 0}
+//   GET  /admin/org-move/verify?org=...
+//   POST /admin/org-move/finish  {"org": "..."}
+//   POST /admin/org-move/abort   {"org": "..."}
+//   POST /admin/org-move/drop    {"org": "..."}   a week after finish, until done
+async function moveRoute(c: Context<{ Bindings: Env }>, run: () => Promise<unknown>) {
+  try {
+    return c.json(await run());
+  } catch (err) {
+    if (err instanceof MoveError) return c.json({ error: err.message }, err.status);
+    throw err;
+  }
+}
+async function moveBody(c: Context<{ Bindings: Env }>): Promise<Record<string, unknown>> {
+  try {
+    return (await c.req.json()) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
+const needOrg = (org: unknown): string => {
+  if (typeof org !== "string" || org === "") throw new MoveError("pass the organization's id as org", 400);
+  return org;
+};
+admin.post("/org-move/start", async (c) => {
+  const b = await moveBody(c);
+  return moveRoute(c, async () => {
+    if (typeof b.to !== "string") throw new MoveError("pass the database to move to as to", 400);
+    const m = await startMove(c.env, needOrg(b.org), b.to);
+    return {
+      org: m.org,
+      from: m.from,
+      to: m.to,
+      state: "moving",
+      next: "wait a minute for requests already under way, then copy each table in order",
+      tables: MOVED_TABLES,
+    };
+  });
+});
+admin.post("/org-move/copy", async (c) => {
+  const b = await moveBody(c);
+  return moveRoute(c, async () => {
+    const table = b.table as MovedTable;
+    if (!MOVED_TABLES.includes(table)) throw new MoveError(`table must be one of ${MOVED_TABLES.join(", ")}`, 400);
+    const after = Number(b.after ?? 0);
+    if (!Number.isSafeInteger(after) || after < 0) throw new MoveError("after must be a rowid", 400);
+    const move = await currentMove(c.env, needOrg(b.org));
+    return copyPage(c.env, move, table, after);
+  });
+});
+admin.get("/org-move/verify", async (c) =>
+  moveRoute(c, async () => verifyMove(await currentMove(c.env, needOrg(c.req.query("org"))))),
 );
-admin.get("/chunk-mover/status", async (c) =>
-  passThrough(await chunkMover(c.env).fetch("https://do/status")),
-);
+admin.post("/org-move/finish", async (c) => {
+  const b = await moveBody(c);
+  return moveRoute(c, () => finishMove(c.env, needOrg(b.org)));
+});
+admin.post("/org-move/abort", async (c) => {
+  const b = await moveBody(c);
+  return moveRoute(c, () => abortMove(c.env, needOrg(b.org)));
+});
+admin.post("/org-move/drop", async (c) => {
+  const b = await moveBody(c);
+  return moveRoute(c, () => dropOldCopy(c.env, needOrg(b.org)));
+});
 
 // POST /admin/reindex-tags?after=<rowid>&pages=<n> — rebuild missing
 // conversation_tags rows from conversations.tags (engram#562).
@@ -2091,11 +2244,15 @@ admin.get("/chunk-mover/status", async (c) =>
 // ---------------------------------------------------------------------------
 const TAG_REINDEX_PAGE = 500;
 admin.post("/reindex-tags", async (c) => {
+  // One database at a time: ?db=SHARD_<NAME> for a shard, the main one by
+  // default (engram#394).
+  const db = databaseNamed(c.env, c.req.query("db"));
+  if (!db) return c.json({ error: "unknown or unbound database" }, 400);
   const after = Math.max(0, parseInt(c.req.query("after") ?? "0", 10) || 0);
   const pages = Math.min(40, Math.max(1, parseInt(c.req.query("pages") ?? "10", 10) || 10));
 
   const top =
-    (await c.env.DB.prepare("SELECT MAX(rowid) AS top FROM conversations").first<{
+    (await db.prepare("SELECT MAX(rowid) AS top FROM conversations").first<{
       top: number | null;
     }>())?.top ?? 0;
 
@@ -2103,7 +2260,7 @@ admin.post("/reindex-tags", async (c) => {
   let inserted = 0;
   for (let i = 0; i < pages && next < top; i++) {
     const upto = Math.min(next + TAG_REINDEX_PAGE, top);
-    const res = await reindexConversationTagsRange(c.env.DB, next, upto);
+    const res = await reindexConversationTagsRange(db, next, upto);
     inserted += (res.meta as { changes?: number } | undefined)?.changes ?? 0;
     next = upto;
   }
@@ -2124,11 +2281,15 @@ admin.post("/reindex-tags", async (c) => {
 // for new writes (freed pages new inserts reuse); size_bytes vs the 10 GB cap
 // is how close we are to re-wedging. Read-only; safe to call anytime.
 admin.get("/db-stats", async (c) => {
+  // One database at a time: ?db=SHARD_<NAME> for a shard, the main one by
+  // default (engram#394).
+  const db = databaseNamed(c.env, c.req.query("db"));
+  if (!db) return c.json({ error: "unknown or unbound database" }, 400);
   const out: Record<string, unknown> = {};
   try {
-    const pc = await c.env.DB.prepare("PRAGMA page_count").first<{ page_count: number }>();
-    const ps = await c.env.DB.prepare("PRAGMA page_size").first<{ page_size: number }>();
-    const fl = await c.env.DB.prepare("PRAGMA freelist_count").first<{ freelist_count: number }>();
+    const pc = await db.prepare("PRAGMA page_count").first<{ page_count: number }>();
+    const ps = await db.prepare("PRAGMA page_size").first<{ page_size: number }>();
+    const fl = await db.prepare("PRAGMA freelist_count").first<{ freelist_count: number }>();
     const pageCount = pc?.page_count ?? 0;
     const pageSize = ps?.page_size ?? 0;
     const freelist = fl?.freelist_count ?? 0;
@@ -2143,7 +2304,7 @@ admin.get("/db-stats", async (c) => {
   }
   // Per-table sizes (best effort — dbstat may not be compiled in).
   try {
-    const t = await c.env.DB.prepare(
+    const t = await db.prepare(
       "SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC",
     ).all<{ name: string; bytes: number }>();
     out.tables = t.results ?? [];
@@ -2154,6 +2315,10 @@ admin.get("/db-stats", async (c) => {
 });
 
 admin.post("/reclaim-space", async (c) => {
+  // One database at a time: ?db=SHARD_<NAME> for a shard, the main one by
+  // default (engram#394).
+  const db = databaseNamed(c.env, c.req.query("db"));
+  if (!db) return c.json({ error: "unknown or unbound database" }, 400);
   const scope = c.req.query("scope") ?? "logs";
   const result: Record<string, unknown> = { scope };
   // audit_log — held to its stated retention floor, never wiped. This was an
@@ -2162,15 +2327,17 @@ admin.post("/reclaim-space", async (c) => {
   // of the retention window a reviewer is promised and the nightly cron
   // enforces. The lever now runs that same bounded job on demand, so the
   // most it can remove is what retention would have removed tonight anyway.
-  try {
+  // Both logs are kept in the main database only.
+  const main = db === c.env.DB;
+  if (main) try {
     result.audit_log_deleted = await enforceAuditRetention(c.env);
     result.audit_log_retention_days = AUDIT_RETENTION_DAYS;
   } catch (e) {
     result.audit_log_error = e instanceof Error ? e.message : String(e);
   }
   // email_log — keep the last 7 days for the admin section, drop the rest.
-  try {
-    const r = await c.env.DB
+  if (main) try {
+    const r = await db
       .prepare("DELETE FROM email_log WHERE sent_at < datetime('now','-7 days')")
       .run();
     result.email_log_deleted = r.meta?.changes ?? 0;
@@ -2185,8 +2352,8 @@ admin.post("/reclaim-space", async (c) => {
     // fts_rowid stamps must be cleared too or the backfill will skip every
     // row it already marked. No user data is lost either way.
     try {
-      await c.env.DB.prepare("UPDATE conversation_chunks SET fts_rowid = NULL").run();
-      const r = await c.env.DB.prepare("DELETE FROM chunks_fts_v2").run();
+      await db.prepare("UPDATE conversation_chunks SET fts_rowid = NULL").run();
+      const r = await db.prepare("DELETE FROM chunks_fts_v2").run();
       result.chunks_fts_deleted = r.meta?.changes ?? 0;
     } catch (e) {
       result.chunks_fts_error = e instanceof Error ? e.message : String(e);

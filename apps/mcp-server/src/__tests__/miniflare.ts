@@ -14,6 +14,24 @@ export const MIGRATIONS_DIR = resolve(
 );
 
 /**
+ * Split a migration into statements on ";", keeping a trigger's
+ * BEGIN ... END body, which has its own ";", in one piece.
+ */
+export function statements(sql: string): string[] {
+  const out: string[] = [];
+  let pending = "";
+  for (const part of sql.split(";")) {
+    pending = pending ? `${pending};${part}` : part;
+    const stmt = pending.trim();
+    if (/^CREATE\s+TRIGGER\b/i.test(stmt) && !/\bEND$/i.test(stmt)) continue;
+    if (stmt) out.push(stmt);
+    pending = "";
+  }
+  if (pending.trim()) out.push(pending.trim());
+  return out;
+}
+
+/**
  * Apply one migration file, found by the tail of its name (e.g.
  * "_usage_cost_counters.sql"). D1's exec() splits on newlines, so the file is
  * applied one statement at a time; comment lines are dropped first.
@@ -25,7 +43,7 @@ export async function applyMigration(db: D1Database, suffix: string): Promise<vo
     .split("\n")
     .filter((line) => !line.trim().startsWith("--"))
     .join("\n");
-  for (const stmt of sql.split(";").map((s) => s.trim()).filter(Boolean)) {
+  for (const stmt of statements(sql)) {
     await db.prepare(stmt).run();
   }
 }
@@ -61,7 +79,7 @@ export async function applyShardMigrations(db: D1Database): Promise<void> {
       .split("\n")
       .filter((line) => !line.trim().startsWith("--"))
       .join("\n");
-    for (const stmt of sql.split(";").map((s) => s.trim()).filter(Boolean)) {
+    for (const stmt of statements(sql)) {
       await db.prepare(stmt).run();
     }
   }

@@ -718,9 +718,54 @@ describe("ChunkMoverDO (engram#384)", () => {
       expect(await dailyFrom()).toBe(9_800);
     });
 
-    it("never moves its starting point back", async () => {
+    it("never moves its starting point back when no row was left waiting", async () => {
       await finishAllOrgClear(1_000, 9_000);
       await finishAllOrgClear(0, 5_000);
+      expect(await dailyFrom()).toBe(9_000);
+    });
+
+    it("starts the next night just below the first row it left as too new, not at its ceiling", async () => {
+      await finishAllOrgClear(1_000, 9_000);
+
+      // A night's rows are all under a day old when that night's clear
+      // walks them. Starting the next night at the ceiling skipped every
+      // one of them for good.
+      mover = clearMover(9_800);
+      await daily();
+      clear
+        .mockResolvedValueOnce(page({ scanned: 50, young: 50, nextAfter: 9_400, firstYoung: 9_012 }))
+        .mockResolvedValueOnce(page({ scanned: 30, young: 30, nextAfter: 9_800, firstYoung: 9_401, done: true }));
+      await fire();
+      await fire();
+      expect(fs.saved()).toMatchObject({ active: false, stoppedReason: "finished", young: 80, firstYoung: 9_012 });
+      expect(await dailyFrom()).toBe(9_011);
+
+      // The next night walks them again, settled now, and moves on.
+      mover = clearMover(10_500);
+      expect((await daily()).body).toMatchObject({ started: true, cur: 9_011, upto: 10_500, firstYoung: null });
+      clear.mockResolvedValueOnce(page({ scanned: 90, cleared: 80, young: 10, nextAfter: 10_500, firstYoung: 9_950, done: true }));
+      await fire();
+      expect(await dailyFrom()).toBe(9_949);
+    });
+
+    it("moves its starting point back for a row found waiting below it", async () => {
+      // Where the nights before the fix left it: at a ceiling, past rows
+      // that were too new each time.
+      await finishAllOrgClear(1_000, 9_000);
+
+      mover = clearMover(9_600);
+      await start({ mode: "clear", maxClears: 1_000_000, start: 8_000 });
+      clear.mockResolvedValueOnce(page({ scanned: 60, cleared: 40, young: 20, nextAfter: 9_600, firstYoung: 8_700, done: true }));
+      await fire();
+      expect(await dailyFrom()).toBe(8_699);
+    });
+
+    it("a clear of one organization that leaves rows as too new does not move the starting point", async () => {
+      await finishAllOrgClear(1_000, 9_000);
+      mover = clearMover(9_600);
+      await start({ mode: "clear", maxClears: 1_000, org: "org_1" });
+      clear.mockResolvedValueOnce(page({ scanned: 5, young: 5, nextAfter: 9_600, firstYoung: 8_700, done: true }));
+      await fire();
       expect(await dailyFrom()).toBe(9_000);
     });
 

@@ -171,9 +171,11 @@ v1.get("/conversations", async (c) => {
   };
   // The page and its count share one WHERE clause (engram#540): `total` is
   // the number of conversations the filters match, not the page size.
+  // The account's own database (engram#394).
+  const data = await dbFor(c.env, auth.organizationId);
   const [result, counted] = await Promise.all([
-    dbListConversations(c.env.DB, auth.organizationId, { limit, offset, sort, order, ...filter }),
-    dbCountConversations(c.env.DB, auth.organizationId, filter),
+    dbListConversations(data, auth.organizationId, { limit, offset, sort, order, ...filter }),
+    dbCountConversations(data, auth.organizationId, filter),
   ]);
 
   const conversations = (result.results as Array<Record<string, unknown>>).map(

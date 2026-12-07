@@ -12,6 +12,7 @@ import {
 import { hasScope, scopeError } from "../scopes.js";
 import { firstRunActivation } from "../coaching.js";
 import type { Env, AuthContext } from "../../types.js";
+import { dbFor } from "../../services/shards.js";
 
 export function registerListConversations(
   server: McpServer,
@@ -89,15 +90,17 @@ export function registerListConversations(
       };
       // The page and its count share one WHERE clause (engram#540): `total`
       // is the number of conversations the filters match, not the page size.
+      // The account's own database (engram#394).
+      const data = await dbFor(env, auth.organizationId);
       const [result, counted] = await Promise.all([
-        dbListConversations(env.DB, auth.organizationId, {
+        dbListConversations(data, auth.organizationId, {
           limit: params.limit,
           offset: params.offset,
           sort: params.sort,
           order: params.order,
           ...filter,
         }),
-        dbCountConversations(env.DB, auth.organizationId, filter),
+        dbCountConversations(data, auth.organizationId, filter),
       ]);
 
       const conversations = (result.results as Array<Record<string, unknown>>).map(

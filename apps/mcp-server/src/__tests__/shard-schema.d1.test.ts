@@ -88,12 +88,12 @@ describe("shard schema (engram#394)", () => {
     });
   }
 
-  it("holds nothing but the per-organization tables", async () => {
+  it("holds nothing but the per-organization tables, and the move's change log", async () => {
     const tables = await all<{ name: string }>(
       shard,
       "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'chunks_fts_v2_%' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name",
     );
-    expect(tables.map((t) => t.name)).toEqual([...PER_ORG_TABLES].sort());
+    expect(tables.map((t) => t.name)).toEqual([...PER_ORG_TABLES, "org_move_changes", "org_move_watch"].sort());
   });
 
   it("keeps an organization's rows without its account row, and still cascades a conversation's delete", async () => {

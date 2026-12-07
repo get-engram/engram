@@ -584,7 +584,7 @@ export async function clearChunkTexts(
         .bind(opts.encoding, r.id, r.text, settle)
     ),
   );
-  return results.map((res) => (res.meta?.changes ?? 0) === 1);
+  return results.map((res) => rowUpdated(res));
 }
 
 /**
@@ -612,7 +612,7 @@ export async function restoreChunkTexts(
         .bind(r.text, r.id, encoding)
     ),
   );
-  return results.map((res) => (res.meta?.changes ?? 0) === 1);
+  return results.map((res) => rowUpdated(res));
 }
 
 /** A chunk row as the lost-chunk rebuild reads it (engram#567). */
@@ -684,7 +684,7 @@ export async function refillChunkText(
       .prepare(`INSERT INTO chunks_fts_v2(rowid, chunk_text, org) SELECT ?, ?, ? WHERE ${holdsText.sql}`)
       .bind(rowid, row.text, orgFtsToken(row.organizationId), ...holdsText.params),
   ]);
-  return (results[0]?.meta?.changes ?? 0) === 1;
+  return rowUpdated(results[0]);
 }
 
 /** A chunk as it is now, for checking a copy against the row. */
@@ -754,4 +754,14 @@ export async function getChunkOwnersByIds(
     out.push(...res.results);
   }
   return out;
+}
+
+/**
+ * Whether a one-row UPDATE by primary key changed its row. "At least one",
+ * not "exactly one": while an organization is being moved (engram#394), a
+ * trigger records each changed row in org_move_changes, and D1 counts that
+ * row in `changes` too.
+ */
+function rowUpdated(res: D1Result | undefined): boolean {
+  return (res?.meta?.changes ?? 0) > 0;
 }

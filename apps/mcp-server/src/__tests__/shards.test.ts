@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   allDatabases,
@@ -32,14 +33,63 @@ describe("shards (engram#394)", () => {
     expect(["SHARD_", "SHARDS", "shard_a", "DB", "X_SHARD_A"].some((n) => SHARD_BINDING.test(n))).toBe(false);
   });
 
-  it("binds no shard until every per-organization query is routed to its own database", () => {
-    // Lifting this is the step that lets data live outside DB. Before it,
-    // queries that read only DB would treat a moved organization as empty
-    // (and the purge would delete its account row with its data elsewhere).
+  it("binds the shards it means to, each with the shard schema", () => {
+    // Before engram#394 this was a tripwire: no shard until every
+    // per-organization query was routed. The test below now guards that.
     const toml = readFileSync(fileURLToPath(new URL("../../wrangler.toml", import.meta.url)), "utf8");
-    const bindings = [...toml.matchAll(/^\s*binding\s*=\s*"([^"]+)"/gm)].map((m) => m[1]);
-    expect(bindings).toContain("DB");
-    expect(bindings.filter((n) => SHARD_BINDING.test(n))).toEqual([]);
+    const blocks = toml.split("[[d1_databases]]").slice(1);
+    const shards = blocks
+      .map((b) => ({
+        binding: /^\s*binding\s*=\s*"([^"]+)"/m.exec(b)?.[1] ?? "",
+        dir: /^\s*migrations_dir\s*=\s*"([^"]+)"/m.exec(b)?.[1] ?? "",
+      }))
+      .filter((d) => SHARD_BINDING.test(d.binding));
+    expect(shards.map((d) => d.binding)).toEqual(["SHARD_A"]);
+    for (const d of shards) expect(d.dir).toBe("../../packages/db/shard-migrations");
+  });
+
+  it("calls no per-organization query on the main database, except where that is the point", () => {
+    // A helper whose SQL reads or writes a table that moves with an account
+    // must get the account's database (dbFor), not env.DB: given env.DB, a
+    // moved account looks empty. The list of such calls that are right:
+    const allowed = new Set([
+      // Counters live in the main database; the rows are counted in `data`.
+      "routes/admin.ts reconcileOrgCounters",
+      "routes/merge-orgs.ts reconcileOrgCounters",
+      // The account row itself, after its data is gone.
+      "cron/purge-deleted.ts deleteOrganizationById",
+      // One mover per database: its env.DB is that database (resilient()).
+      "services/chunk-mover.ts getChunkCopyPage",
+      "services/chunk-mover.ts getChunkClearPage",
+      "services/chunk-mover.ts clearChunkTexts",
+      "services/chunk-mover.ts getChunkTextsByIds",
+      "services/chunk-mover.ts restoreChunkTexts",
+    ]);
+    const root = fileURLToPath(new URL("../../../../", import.meta.url));
+    const moved = /\b(FROM|JOIN|UPDATE|INTO)\s+(conversations|messages|conversation_chunks|conversation_tags|message_revisions|secrets_vault|reindex_kept|import_cursor)\b/;
+    const helpers = new Set<string>();
+    for (const f of walk(join(root, "packages/db/src"))) {
+      const src = readFileSync(f, "utf8");
+      for (const m of src.matchAll(/export (?:async )?function (\w+)\s*\(([\s\S]*?)\n\}/g)) {
+        if (moved.test(m[0])) helpers.add(m[1]);
+      }
+    }
+    expect(helpers.size).toBeGreaterThan(20);
+
+    const srcRoot = join(root, "apps/mcp-server/src");
+    const found: string[] = [];
+    for (const f of walk(srcRoot)) {
+      if (f.includes("__tests__")) continue;
+      const src = readFileSync(f, "utf8");
+      const names = new Map([...helpers].map((h) => [h, h]));
+      for (const m of src.matchAll(/\b(\w+)\s+as\s+(\w+)/g)) if (helpers.has(m[1])) names.set(m[2], m[1]);
+      for (const [alias, helper] of names) {
+        if (new RegExp(`\\b${alias}\\(\\s*(?:c\\.|this\\.)?env\\.DB\\b`).test(src)) {
+          found.push(`${relative(srcRoot, f)} ${helper}`);
+        }
+      }
+    }
+    expect(found.filter((h) => !allowed.has(h)).sort()).toEqual([]);
   });
 });
 
@@ -108,3 +158,12 @@ describe("orgDatabases (engram#394)", () => {
     expect(wrapped.CONTENT).toBe(env.CONTENT);
   });
 });
+
+/** Every .ts file under `dir`. */
+function* walk(dir: string): Generator<string> {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) yield* walk(p);
+    else if (e.name.endsWith(".ts")) yield p;
+  }
+}

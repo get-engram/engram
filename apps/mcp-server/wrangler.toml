@@ -23,6 +23,16 @@ database_name = "engram-db"
 database_id = "fcf57f81-8d26-4288-aee5-11c42d6ca0d5"
 migrations_dir = "../../packages/db/migrations"
 
+# The first shard (engram#394): accounts moved out of DB to keep it under
+# D1's 10 GB cap. The org_databases catalog in DB says which accounts live
+# here; an account with no catalog row stays in DB. CI applies the shard
+# schema (packages/db/shard-migrations) to every SHARD_ binding on deploy.
+[[d1_databases]]
+binding = "SHARD_A"
+database_name = "engram-shard-a"
+database_id = "10509a73-88dc-4e75-addb-b7c39c7a396d"
+migrations_dir = "../../packages/db/shard-migrations"
+
 # Verbatim message content lives here (unbounded), keyed by message id. D1
 # holds only metadata + a pointer, so it never hits the 10 GB cap again.
 [[r2_buckets]]

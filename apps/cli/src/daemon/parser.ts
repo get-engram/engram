@@ -1,5 +1,5 @@
-import type { ParsedMessage, SessionMeta, OnMessages, LineParser } from "./types.js";
-import { attachmentNote, base64Bytes, formatOf, sizeText } from "../attachment-notes.js";
+import type { ParsedAttachment, ParsedMessage, SessionMeta, OnMessages, LineParser } from "./types.js";
+import { attachmentNote, base64Bytes, formatOf, keptFile, sizeText } from "../attachment-notes.js";
 
 // Line types we skip entirely
 const SKIP_TYPES = new Set([
@@ -66,6 +66,20 @@ function describeDocument(block: ContentBlock): string {
     formatOf(src.media_type),
     sizeText(bytes),
   ]);
+}
+
+/**
+ * The file in an image or document block, when Engram can keep it on a
+ * paid plan (engram#829): base64 bytes of a kept type and size, held with
+ * the note that stands for it. A plain-text document is in the message's
+ * text already, and an image by URL has no bytes here.
+ */
+function keptAttachment(block: ContentBlock, note: string): ParsedAttachment | null {
+  const src = block.source ?? {};
+  if (src.type !== "base64" || typeof src.data !== "string") return null;
+  if (!keptFile(src.media_type, base64Bytes(src.data))) return null;
+  const filename = typeof block.title === "string" && block.title.trim() ? block.title.trim() : undefined;
+  return { note, mediaType: String(src.media_type), data: src.data, ...(filename ? { filename } : {}) };
 }
 
 /**
@@ -292,13 +306,15 @@ export class Parser implements LineParser {
     // fails, the watcher reads this line again, and the output must be
     // withheld again (engram#584).
     const withheldIds: string[] = [];
+    const attachments: ParsedAttachment[] = [];
     for (const block of content) {
       if (block.type === "text" && block.text?.trim()) {
         parts.push(block.text);
-      } else if (block.type === "image") {
-        parts.push(describeImage(block));
-      } else if (block.type === "document") {
-        parts.push(describeDocument(block));
+      } else if (block.type === "image" || block.type === "document") {
+        const note = block.type === "image" ? describeImage(block) : describeDocument(block);
+        parts.push(note);
+        const kept = keptAttachment(block, note);
+        if (kept) attachments.push(kept);
       } else if (block.type === "tool_result") {
         let withheld = false;
         if (block.tool_use_id && this.secretToolIds.has(block.tool_use_id)) {
@@ -323,7 +339,11 @@ export class Parser implements LineParser {
     // The user's own words come first; tool results are the machinery that
     // followed them.
     if (parts.length > 0) {
-      messages.unshift({ role: "user", content: parts.join("\n\n") });
+      messages.unshift({
+        role: "user",
+        content: parts.join("\n\n"),
+        ...(attachments.length > 0 ? { attachments } : {}),
+      });
     }
 
     if (messages.length > 0) {

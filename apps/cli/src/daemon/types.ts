@@ -5,6 +5,23 @@ export interface ParsedMessage {
   toolCallId?: string;
   toolName?: string;
   metadata?: Record<string, unknown>;
+  /**
+   * Files in the message that Engram can keep on a paid plan (engram#829):
+   * each one's note, exactly as it is in `content`, and its bytes. The
+   * syncer uploads them and adds each one's id to its note before the
+   * message is sent; without them the note is sent as it is.
+   */
+  attachments?: ParsedAttachment[];
+}
+
+/** A file kept beside a message until it is uploaded (engram#829). */
+export interface ParsedAttachment {
+  /** The note that stands for it in the message's content. */
+  note: string;
+  mediaType: string;
+  filename?: string;
+  /** The file, base64. */
+  data: string;
 }
 
 /** Metadata extracted from a captured session (any host). */
@@ -123,6 +140,15 @@ export interface PendingRow {
   tool_name: string | null;
   metadata: string | null;
   created_at: string;
+}
+
+/** A file queued beside its message (engram#829). */
+export interface PendingAttachment {
+  seq: number;
+  note: string;
+  media_type: string;
+  filename: string | null;
+  data: Buffer;
 }
 
 /** Stats returned by `engram status`. */

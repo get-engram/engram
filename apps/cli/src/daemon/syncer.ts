@@ -24,6 +24,8 @@ import { boundContent, stripBinaryPayloads } from "../message-bounds.js";
 import type { SecretScrubber } from "./scrubber.js";
 import { VaultKeyMismatch, VaultKeyUnreadable } from "../vault-key.js";
 import type { ParsedMessage, SessionMeta, PendingRow } from "./types.js";
+import { noteWithId } from "../attachment-notes.js";
+import { accountUploader, type Uploader } from "./uploads.js";
 
 // Claude Code transcript messages can be enormous (tool output dumps), and
 // the server does per-message work on append (R2 write, chunk, embed, index).
@@ -428,6 +430,19 @@ export class Syncer {
    *  1 so even a single pathological message eventually goes alone; restored
    *  to the full batch on the next success). */
   private batchOverride = new Map<string, number>();
+  /**
+   * Uploads files in messages so Engram keeps them on a paid plan
+   * (engram#829). Unset: the account's own (accountUploader); null: none,
+   * and messages go with their notes only.
+   */
+  private uploader: Uploader | null | undefined;
+  private uploaders = new WeakMap<Run, Uploader | null>();
+  /**
+   * The account refused files (its plan doesn't keep them, or its file
+   * storage is full), and until when that is taken as the answer: its
+   * messages go with notes only meanwhile, without asking again per file.
+   */
+  private filesRefused: { run: Run; until: number } | null = null;
 
   /**
    * With `keys`, `client` is the client for `keys.current` (built from it
@@ -459,6 +474,12 @@ export class Syncer {
     }
     this.captureFp = this.active?.fp ?? null;
     if (this.active) this.claim(this.active);
+  }
+
+  /** Who uploads files in messages (engram#829); null for nobody. Set
+   *  before start(). */
+  setUploader(uploader: Uploader | null): void {
+    this.uploader = uploader;
   }
 
   /** Hand capture to the Syncer (engram#594), which runs it while a key is
@@ -1412,9 +1433,10 @@ export class Syncer {
       }
       rows = rows.slice(0, take);
 
-      const messages = rows.map(rowToMessage);
-
       try {
+        // Files first (engram#829), so each note can name its file's id.
+        rows = await this.attachFiles(run, conversationId, rows);
+        const messages = rows.map(rowToMessage);
         await run.client.store({ conversationId, messages });
         this.requestWentThrough(run, true);
         this.db.markSent(rows.map((r) => r.id));
@@ -1507,6 +1529,62 @@ export class Syncer {
         return "retry";
       }
     }
+  }
+
+  /**
+   * Upload the files queued beside these rows, and add each one's id to its
+   * note (engram#829). A file Engram won't keep leaves its note as it is,
+   * and so does one whose note isn't in the text any more (scrubbed or cut).
+   * A failure that waiting can fix is thrown, and the batch is sent again
+   * later like any failed send: the same bytes then get the same id.
+   */
+  private async attachFiles(run: Run, conversationId: string, rows: PendingRow[]): Promise<PendingRow[]> {
+    if (!this.db.hasAttachments(rows.map((r) => r.id))) return rows;
+    const upload = this.uploaderOf(run);
+    if (!upload) return rows;
+    const out: PendingRow[] = [];
+    for (const row of rows) {
+      let content = row.content;
+      let from = 0;
+      for (const file of this.db.attachmentsOf(row.id)) {
+        if (this.filesRefused?.run === run && Date.now() < this.filesRefused.until) break;
+        const at = content.indexOf(file.note, from);
+        if (at < 0) continue;
+        const outcome = await upload(conversationId, {
+          mediaType: file.media_type,
+          filename: file.filename,
+          data: file.data,
+        });
+        if (outcome.kind === "kept") {
+          const named = noteWithId(file.note, outcome.id);
+          content = content.slice(0, at) + named + content.slice(at + file.note.length);
+          from = at + named.length;
+          continue;
+        }
+        from = at + file.note.length;
+        if (outcome.kind === "refused" && outcome.plan) {
+          if (this.filesRefused?.run !== run) {
+            console.log(
+              outcome.code === "plan_required"
+                ? "[engram] files in messages are kept on paid plans — sending their notes only"
+                : "[engram] file storage is full — sending notes for files until there is room",
+            );
+          }
+          this.filesRefused = { run, until: Date.now() + FILES_REFUSED_MS };
+        }
+      }
+      out.push(content === row.content ? row : { ...row, content });
+    }
+    return out;
+  }
+
+  /** The uploader for one account: the one set, or the account's own. */
+  private uploaderOf(run: Run): Uploader | null {
+    if (this.uploader !== undefined) return this.uploader;
+    if (!this.uploaders.has(run)) {
+      this.uploaders.set(run, run.account ? accountUploader(run.account.key, run.account.server) : null);
+    }
+    return this.uploaders.get(run) ?? null;
   }
 
   /**
@@ -1888,6 +1966,10 @@ function forgetDone(waits: Map<string, Wait>, still: readonly string[]): void {
     if (!keep.has(id)) waits.delete(id);
   }
 }
+
+/** How long an account's refusal of files stands before it is asked again
+ *  (engram#829): an upgrade, or room made, is noticed within the hour. */
+const FILES_REFUSED_MS = 60 * 60 * 1000;
 
 function rowToMessage(row: PendingRow) {
   const msg: {

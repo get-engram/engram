@@ -53,3 +53,37 @@ export function dataUrlDetails(url: unknown): { format: string; bytes: number } 
     bytes: /;base64$/i.test(head) ? Math.floor((payload * 3) / 4) : payload,
   };
 }
+
+// On a paid plan Engram keeps the file itself too (engram#829): the note
+// then ends with the file's id, `[image attached: PNG, 312 KB, id att_…]`,
+// and the message claims the file by it.
+
+/** The kinds of file Engram keeps (the server checks the bytes as well). */
+const KEPT_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf"]);
+
+/** The largest file Engram keeps: 10 MB. */
+export const MAX_KEPT_FILE_BYTES = 10 * 1024 * 1024;
+
+/** Whether Engram keeps a file of this type and decoded size. */
+export function keptFile(mediaType: unknown, bytes: number): boolean {
+  if (typeof mediaType !== "string") return false;
+  const type = mediaType.split(";")[0].trim().toLowerCase();
+  return KEPT_TYPES.has(type === "image/jpg" ? "image/jpeg" : type) && bytes > 0 && bytes <= MAX_KEPT_FILE_BYTES;
+}
+
+/** A note with the kept file's id added: `[image attached: PNG, id att_…]`. */
+export function noteWithId(note: string, id: string): string {
+  return note === "[image attached]" || note === "[file attached]"
+    ? `${note.slice(0, -1)}: id ${id}]`
+    : `${note.slice(0, -1)}, id ${id}]`;
+}
+
+/** The base64 payload of a `data:` URL, with its type; null for any other URL. */
+export function dataUrlPayload(url: unknown): { mediaType: string; data: string } | null {
+  if (typeof url !== "string" || !url.startsWith("data:")) return null;
+  const comma = url.indexOf(",");
+  if (comma < 0) return null;
+  const head = url.slice(5, comma);
+  if (!/;base64$/i.test(head)) return null;
+  return { mediaType: head.split(";")[0], data: url.slice(comma + 1) };
+}

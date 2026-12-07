@@ -1,5 +1,5 @@
-import type { LineParser, OnMessages, SessionMeta, ParsedMessage } from "./types.js";
-import { attachmentNote, dataUrlDetails, sizeText } from "../attachment-notes.js";
+import type { LineParser, OnMessages, SessionMeta, ParsedAttachment, ParsedMessage } from "./types.js";
+import { attachmentNote, base64Bytes, dataUrlDetails, dataUrlPayload, keptFile, sizeText } from "../attachment-notes.js";
 
 // Codex writes one complete JSON object per line to
 // ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl. Unlike Claude Code
@@ -106,7 +106,16 @@ export class CodexParser implements LineParser {
     // An image the user attached leaves a note, as it does for Claude Code
     // (engram#808). Before, it was dropped, and a message that was only an
     // image was skipped.
-    const notes = (p.content ?? []).filter((c) => c.type === "input_image").map(imageNote);
+    const images = (p.content ?? []).filter((c) => c.type === "input_image");
+    const notes = images.map(imageNote);
+    // On a paid plan Engram keeps the image itself too (engram#829).
+    const attachments: ParsedAttachment[] = [];
+    images.forEach((img, i) => {
+      const payload = dataUrlPayload(img.image_url);
+      if (payload && keptFile(payload.mediaType, base64Bytes(payload.data))) {
+        attachments.push({ note: notes[i], mediaType: payload.mediaType, data: payload.data });
+      }
+    });
     const text = [typed, ...notes].filter(Boolean).join("\n");
     if (!text) return;
 
@@ -122,7 +131,11 @@ export class CodexParser implements LineParser {
       projectDir: state.cwd ?? "",
       host: "codex",
     };
-    const message: ParsedMessage = { role, content: text };
+    const message: ParsedMessage = {
+      role,
+      content: text,
+      ...(attachments.length > 0 ? { attachments } : {}),
+    };
     this.onMessages(sessionId, meta, [message]);
   }
 

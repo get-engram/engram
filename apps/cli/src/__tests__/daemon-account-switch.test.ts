@@ -928,7 +928,7 @@ describe("daemon.db schema version 1 (engram#594)", () => {
     new DaemonDb(path).close();
     const after = inspect();
     // version 1, then 2 (engram#598), 3 (engram#593) and 4 (engram#685)
-    expect(after.version).toBe(4);
+    expect(after.version).toBe(5);
     expect(after.tables).toContain("remote_deletes");
     expect(after.tables).toContain("gone_conversations");
     expect(after.queueColumns).toContain("key_fp");

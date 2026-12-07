@@ -555,8 +555,8 @@ describe("daemon.db's record of them (engram#593)", () => {
     expect(version()).toEqual({ version: 2, table: false });
 
     db = new DaemonDb(join(dir, "daemon.db"));
-    expect(SCHEMA_VERSION).toBe(4);
-    expect(version()).toEqual({ version: 4, table: true });
+    expect(SCHEMA_VERSION).toBe(5);
+    expect(version()).toEqual({ version: 5, table: true });
     expect(db.getPendingCount()).toBe(2);
     expect(db.getNotSentCount()).toBe(0);
     expect(db.getPendingConversationIds(FIXED_KEY_FP)).toEqual(["conv_x"]);

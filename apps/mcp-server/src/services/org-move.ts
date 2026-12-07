@@ -8,13 +8,22 @@ import type { Env } from "../types.js";
  *
  * An operator drives it from the admin routes, one step per call:
  *
- *   start   catalog state 'moving': the organization's reads and writes get
+ *   start   the catalog records the target (moving_to) and the source starts
+ *           recording which of the organization's rows change
+ *           (org_move_watch / org_move_changes, migration 0060). The
+ *           organization stays online.
+ *   copy    page by page, table by table, source rows into the target,
+ *           while the organization keeps working. Idempotent: a page
+ *           copied twice changes nothing.
+ *   pause   catalog state 'moving': the organization's reads and writes get
  *           a retryable 503 (OrgMovingError) until the move ends.
- *   copy    page by page, table by table, source rows into the target.
- *           Idempotent: a page copied twice changes nothing.
- *   verify  every table's row count matches, and every chunk in the target
- *           is in its keyword index.
- *   finish  only after a verify that passes: the catalog names the target,
+ *   catchup copy again each row recorded as changed since start, or delete
+ *           it from the target if it is gone. Allowed before pause too, to
+ *           keep the backlog short; after pause, run it until nothing is
+ *           left.
+ *   verify  nothing is left to catch up, every table's row count matches,
+ *           and every chunk in the target is in its keyword index.
+ *   finish  only once paused, after a verify that passes: the catalog names the target,
  *           state 'live', and moved_from the source. The source rows stay
  *           for a week, unread (the catalog points away from them), as the
  *           way back.
@@ -44,6 +53,19 @@ export const MOVED_TABLES = [
 export type MovedTable = (typeof MOVED_TABLES)[number];
 
 export const COPY_PAGE = 50;
+/** The most rows one copy call takes; three statements a chunk stay well inside a batch. */
+export const COPY_PAGE_MAX = 200;
+/** Changes one catchup call replays. Kept under D1's 100 bound values for the IN lists. */
+export const CATCH_UP_PAGE = 90;
+
+/** The parent each child row needs in the target first (foreign keys). */
+const PARENT: Partial<Record<MovedTable, { column: string; table: MovedTable }>> = {
+  messages: { column: "conversation_id", table: "conversations" },
+  conversation_chunks: { column: "conversation_id", table: "conversations" },
+  message_revisions: { column: "message_id", table: "messages" },
+  reindex_kept: { column: "conversation_id", table: "conversations" },
+  secrets_vault: { column: "conversation_id", table: "conversations" },
+};
 
 export class MoveError extends Error {
   constructor(
@@ -69,6 +91,8 @@ export interface Move {
   to: string;
   source: D1Database;
   target: D1Database;
+  /** State 'moving': the organization is offline until the move ends. */
+  paused: boolean;
 }
 
 async function catalog(env: Env, org: string): Promise<CatalogRow | null> {
@@ -83,19 +107,29 @@ function bound(env: Env, binding: string): D1Database {
   return db;
 }
 
+function moveOf(env: Env, org: string, row: CatalogRow & { moving_to: string }): Move {
+  return {
+    org,
+    from: row.binding,
+    to: row.moving_to,
+    source: bound(env, row.binding),
+    target: bound(env, row.moving_to),
+    paused: row.state === "moving",
+  };
+}
+
 /** The move in progress for `org`, or a MoveError saying why there is none. */
 export async function currentMove(env: Env, org: string): Promise<Move> {
   const row = await catalog(env, org);
-  if (!row || row.state !== "moving" || !row.moving_to) {
-    throw new MoveError(`organization ${org} is not being moved`);
-  }
-  return { org, from: row.binding, to: row.moving_to, source: bound(env, row.binding), target: bound(env, row.moving_to) };
+  if (!row?.moving_to) throw new MoveError(`organization ${org} is not being moved`);
+  return moveOf(env, org, row as CatalogRow & { moving_to: string });
 }
 
 /**
- * Pause the organization and record where it is going. Requests already
- * past the catalog check may still be writing: wait a minute before the
- * first copy, and verify (which compares counts) catches any that slipped.
+ * Record where the organization is going and start recording, in the
+ * source, which of its rows change. It stays online: copy runs alongside
+ * its own reads and writes, and pause takes it offline only for the
+ * catchup at the end.
  */
 export async function startMove(env: Env, org: string, to: string): Promise<Move> {
   const target = bound(env, to);
@@ -106,10 +140,11 @@ export async function startMove(env: Env, org: string, to: string): Promise<Move
   if (account.deleted_at !== null) throw new MoveError(`organization ${org} is deleted`);
   const row = await catalog(env, org);
   const from = row?.binding ?? "DB";
-  if (row?.state === "moving") {
-    if (row.moving_to === to) return { org, from, to, source: bound(env, from), target };
+  if (row?.moving_to) {
+    if (row.moving_to === to) return moveOf(env, org, row as CatalogRow & { moving_to: string });
     throw new MoveError(`organization ${org} is already moving to ${row.moving_to}`);
   }
+  if (row && row.state !== "live") throw new MoveError(`organization ${org} is in state ${row.state}`);
   if (from === to) throw new MoveError(`organization ${org} is already in ${to}`);
   if (row?.moved_from) {
     throw new MoveError(`the copy left in ${row.moved_from} by the last move is still there; drop it first`);
@@ -124,14 +159,48 @@ export async function startMove(env: Env, org: string, to: string): Promise<Move
       .first();
     if (left) throw new MoveError(`${to} already holds ${table} rows of ${org}; clear them first`);
   }
+  // Watch before the catalog names the target, so no change made while
+  // the copy runs goes unrecorded. A log left by an abandoned attempt is
+  // cleared: nothing reached the target from it.
+  await source.batch([
+    source.prepare("DELETE FROM org_move_changes WHERE organization_id = ?").bind(org),
+    source.prepare("INSERT OR IGNORE INTO org_move_watch (organization_id) VALUES (?)").bind(org),
+  ]);
   await env.DB.prepare(
     `INSERT INTO org_databases (organization_id, binding, state, moving_to, updated_at)
-     VALUES (?, ?, 'moving', ?, datetime('now'))
-     ON CONFLICT (organization_id) DO UPDATE SET state = 'moving', moving_to = excluded.moving_to, updated_at = datetime('now')`,
+     VALUES (?, ?, 'live', ?, datetime('now'))
+     ON CONFLICT (organization_id) DO UPDATE SET moving_to = excluded.moving_to, updated_at = datetime('now')`,
   )
     .bind(org, from, to)
     .run();
-  return { org, from, to, source, target };
+  return { org, from, to, source, target, paused: false };
+}
+
+/**
+ * Take the organization offline for the end of the move: its reads and
+ * writes get a retryable 503 until finish or abort. Requests already past
+ * the catalog check may still be writing; their changes are recorded like
+ * any other, so wait a minute, then catch up until nothing is left.
+ */
+export async function pauseMove(env: Env, org: string): Promise<Move> {
+  const move = await currentMove(env, org);
+  if (move.paused) return move;
+  const r = await env.DB.prepare(
+    `UPDATE org_databases SET state = 'moving', updated_at = datetime('now')
+      WHERE organization_id = ? AND state = 'live' AND moving_to = ?`,
+  )
+    .bind(org, move.to)
+    .run();
+  if ((r.meta.changes ?? 0) !== 1) throw new MoveError(`organization ${org} changed while pausing; try again`);
+  return { ...move, paused: true };
+}
+
+/** Stop recording changes for `org` in `source` and forget the ones recorded. */
+async function stopWatching(source: D1Database, org: string): Promise<void> {
+  await source.batch([
+    source.prepare("DELETE FROM org_move_watch WHERE organization_id = ?").bind(org),
+    source.prepare("DELETE FROM org_move_changes WHERE organization_id = ?").bind(org),
+  ]);
 }
 
 const columnCache = new Map<string, string[]>();
@@ -149,6 +218,12 @@ async function columns(db: D1Database, table: MovedTable): Promise<string[]> {
 export interface CopyPage {
   table: MovedTable;
   copied: number;
+  /**
+   * Rows left out because their parent is not in the target: it was
+   * created after its own table was copied, so it and they were recorded
+   * as changes and catchup brings them.
+   */
+  waiting: number;
   /** Chunks whose text could not be read, so they are not in the keyword index yet. */
   unindexed: number;
   nextAfter: number;
@@ -176,14 +251,70 @@ export async function copyPage(
     .prepare(`SELECT rowid AS _rid, ${list} FROM ${table} WHERE organization_id = ? AND rowid > ? ORDER BY rowid LIMIT ?`)
     .bind(move.org, after, limit)
     .all<Record<string, unknown> & { _rid: number }>();
-  const page = rows.results ?? [];
-  if (page.length === 0) return { table, copied: 0, unindexed: 0, nextAfter: after, done: true };
+  const fetched = rows.results ?? [];
+  if (fetched.length === 0) return { table, copied: 0, waiting: 0, unindexed: 0, nextAfter: after, done: true };
+  const page = await withParents(move.target, table, fetched);
 
+  const { stmts, unindexed } = await rowWrites(env, move, table, cols, page, "ignore");
+  if (stmts.length > 0) await move.target.batch(stmts);
+  return {
+    table,
+    copied: page.length,
+    waiting: fetched.length - page.length,
+    unindexed,
+    nextAfter: fetched[fetched.length - 1]._rid,
+    done: fetched.length < limit,
+  };
+}
+
+/** Split `values` into lists short enough for one statement's bound values. */
+function lists<T>(values: T[], size = CATCH_UP_PAGE): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < values.length; i += size) out.push(values.slice(i, i + size));
+  return out;
+}
+
+/** The rows whose parent the target already holds (or that need none). */
+async function withParents<R extends Record<string, unknown>>(
+  target: D1Database,
+  table: MovedTable,
+  rows: R[],
+  arriving: Set<string> = new Set(),
+): Promise<R[]> {
+  const parent = PARENT[table];
+  if (!parent) return rows;
+  const wanted = [...new Set(rows.map((r) => String(r[parent.column])))].filter((id) => !arriving.has(id));
+  const present = new Set(arriving);
+  for (const ids of lists(wanted)) {
+    const found = await target
+      .prepare(`SELECT id FROM ${parent.table} WHERE id IN (${ids.map(() => "?").join(", ")})`)
+      .bind(...ids)
+      .all<{ id: string }>();
+    for (const r of found.results ?? []) present.add(r.id);
+  }
+  return rows.filter((r) => present.has(String(r[parent.column])));
+}
+
+/**
+ * The statements that write `rows` of `table` into the target: INSERT OR
+ * IGNORE for the bulk copy, an upsert by id for catchup. A chunk is indexed
+ * for keyword search in the same batch as its row, cleared first so a chunk
+ * written twice is indexed once; one whose text cannot be read gets
+ * fts_rowid NULL and counts as unindexed.
+ */
+async function rowWrites(
+  env: Env,
+  move: Move,
+  table: MovedTable,
+  cols: string[],
+  rows: Record<string, unknown>[],
+  how: "ignore" | "upsert",
+): Promise<{ stmts: D1PreparedStatement[]; unindexed: number }> {
   let texts: Map<string, string> | null = null;
-  if (table === "conversation_chunks") {
+  if (table === "conversation_chunks" && rows.length > 0) {
     texts = await loadChunkTexts(
       env,
-      page.map((r) => ({
+      rows.map((r) => ({
         id: String(r.id),
         conversation_id: String(r.conversation_id),
         chunk_text: String(r.chunk_text),
@@ -191,53 +322,184 @@ export async function copyPage(
       })),
     );
   }
-
-  const insert = `INSERT OR IGNORE INTO ${table} (${list}) VALUES (${cols.map(() => "?").join(", ")})`;
+  const values = `(${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`;
+  const sql =
+    how === "ignore"
+      ? `INSERT OR IGNORE INTO ${table} ${values}`
+      : `INSERT INTO ${table} ${values} ON CONFLICT (id) DO UPDATE SET ${cols
+          .filter((c) => c !== "id")
+          .map((c) => `${c} = excluded.${c}`)
+          .join(", ")}`;
   let unindexed = 0;
   const stmts: D1PreparedStatement[] = [];
-  for (const r of page) {
-    const values = cols.map((c) => r[c] ?? null);
-    if (texts) {
-      const text = texts.get(String(r.id));
-      const at = cols.indexOf("fts_rowid");
-      if (text === undefined) {
-        values[at] = null;
-        unindexed++;
-        stmts.push(move.target.prepare(insert).bind(...values));
-        continue;
-      }
-      const rid = ftsRowid(String(r.id));
-      values[at] = rid;
-      stmts.push(
-        move.target.prepare(insert).bind(...values),
-        // Clear first, so a page copied twice does not index a chunk twice.
-        move.target.prepare("DELETE FROM chunks_fts_v2 WHERE rowid = ?").bind(rid),
-        move.target
-          .prepare("INSERT INTO chunks_fts_v2 (rowid, chunk_text, org) VALUES (?, ?, ?)")
-          .bind(rid, text, orgFtsToken(move.org)),
-      );
+  for (const r of rows) {
+    const bound = cols.map((c) => r[c] ?? null);
+    if (!texts) {
+      stmts.push(move.target.prepare(sql).bind(...bound));
       continue;
     }
-    stmts.push(move.target.prepare(insert).bind(...values));
+    const rid = ftsRowid(String(r.id));
+    const text = texts.get(String(r.id));
+    bound[cols.indexOf("fts_rowid")] = text === undefined ? null : rid;
+    stmts.push(
+      move.target.prepare(sql).bind(...bound),
+      move.target.prepare("DELETE FROM chunks_fts_v2 WHERE rowid = ?").bind(rid),
+    );
+    if (text === undefined) {
+      unindexed++;
+      continue;
+    }
+    stmts.push(
+      move.target
+        .prepare("INSERT INTO chunks_fts_v2 (rowid, chunk_text, org) VALUES (?, ?, ?)")
+        .bind(rid, text, orgFtsToken(move.org)),
+    );
   }
-  await move.target.batch(stmts);
-  return {
-    table,
-    copied: page.length,
-    unindexed,
-    nextAfter: page[page.length - 1]._rid,
-    done: page.length < limit,
-  };
+  return { stmts, unindexed };
+}
+
+export interface CatchUp {
+  /** Changes replayed by this call. */
+  replayed: number;
+  written: number;
+  deleted: number;
+  /** Rows whose parent is in neither copy; they stay recorded until it is. */
+  waiting: number;
+  unindexed: number;
+  /** Changes still recorded after this call. */
+  left: number;
+  done: boolean;
+}
+
+/**
+ * Replay up to `limit` recorded changes, oldest first: each named row is
+ * read from the source as it is now, and written to the target, or deleted
+ * from it if the source no longer has it. A conversation's tags are
+ * replaced whole. Deletes go first, children before parents, then writes,
+ * parents before children. The changes replayed are then forgotten; any
+ * recorded while this ran come later and are replayed by the next call.
+ */
+export async function catchUp(env: Env, move: Move, limit = CATCH_UP_PAGE): Promise<CatchUp> {
+  const log =
+    (
+      await move.source
+        .prepare("SELECT seq, table_name, row_key FROM org_move_changes WHERE organization_id = ? ORDER BY seq LIMIT ?")
+        .bind(move.org, Math.min(limit, CATCH_UP_PAGE))
+        .all<{ seq: number; table_name: string; row_key: string }>()
+    ).results ?? [];
+  if (log.length === 0) return { replayed: 0, written: 0, deleted: 0, waiting: 0, unindexed: 0, left: 0, done: true };
+
+  const keys = new Map<MovedTable, string[]>();
+  for (const e of log) {
+    const table = e.table_name as MovedTable;
+    if (!MOVED_TABLES.includes(table)) continue;
+    const list = keys.get(table) ?? [];
+    if (!list.includes(e.row_key)) list.push(e.row_key);
+    keys.set(table, list);
+  }
+
+  const now = new Map<MovedTable, Record<string, unknown>[]>();
+  const deletes: D1PreparedStatement[] = [];
+  let deleted = 0;
+  for (const table of [...MOVED_TABLES].reverse()) {
+    const ids = keys.get(table);
+    if (!ids) continue;
+    const cols = await columns(move.target, table);
+    const keyCol = table === "conversation_tags" ? "conversation_id" : "id";
+    const marks = ids.map(() => "?").join(", ");
+    const rows =
+      (
+        await move.source
+          .prepare(`SELECT ${cols.join(", ")} FROM ${table} WHERE organization_id = ? AND ${keyCol} IN (${marks})`)
+          .bind(move.org, ...ids)
+          .all<Record<string, unknown>>()
+      ).results ?? [];
+    now.set(table, rows);
+    // Tags: drop the conversation's tags and write them again below.
+    const gone = table === "conversation_tags" ? ids : ids.filter((id) => !rows.some((r) => r.id === id));
+    if (gone.length === 0) continue;
+    const gmarks = gone.map(() => "?").join(", ");
+    if (table === "conversation_chunks") {
+      deletes.push(
+        move.target
+          .prepare(
+            `DELETE FROM chunks_fts_v2 WHERE rowid IN
+               (SELECT fts_rowid FROM conversation_chunks WHERE organization_id = ? AND id IN (${gmarks}) AND fts_rowid IS NOT NULL)`,
+          )
+          .bind(move.org, ...gone),
+      );
+    }
+    deletes.push(
+      move.target.prepare(`DELETE FROM ${table} WHERE organization_id = ? AND ${keyCol} IN (${gmarks})`).bind(move.org, ...gone),
+    );
+    if (table !== "conversation_tags") deleted += gone.length;
+  }
+
+  const writes: D1PreparedStatement[] = [];
+  let written = 0;
+  let waiting = 0;
+  let unindexed = 0;
+  const arriving = new Map<MovedTable, Set<string>>();
+  for (const table of MOVED_TABLES) {
+    const rows = now.get(table);
+    if (!rows || rows.length === 0) continue;
+    const parent = PARENT[table];
+    const ready = await withParents(move.target, table, rows, parent ? arriving.get(parent.table) : undefined);
+    waiting += rows.length - ready.length;
+    arriving.set(table, new Set(ready.map((r) => String(r.id))));
+    const cols = await columns(move.target, table);
+    const w = await rowWrites(env, move, table, cols, ready, table === "conversation_tags" ? "ignore" : "upsert");
+    writes.push(...w.stmts);
+    written += ready.length;
+    unindexed += w.unindexed;
+  }
+  const stmts = [...deletes, ...writes];
+  if (stmts.length > 0) await move.target.batch(stmts);
+
+  // A row still waiting for its parent keeps its change, so a later call
+  // writes it once the parent is there.
+  const keep = new Set<string>();
+  if (waiting > 0) {
+    for (const [table, rows] of now) {
+      const done = arriving.get(table) ?? new Set();
+      for (const r of rows) {
+        const key = String(table === "conversation_tags" ? r.conversation_id : r.id);
+        if (table !== "conversation_tags" && !done.has(key)) keep.add(`${table}\u0000${key}`);
+      }
+    }
+  }
+  const forget = log.filter((e) => !keep.has(`${e.table_name}\u0000${e.row_key}`)).map((e) => e.seq);
+  for (const seqs of lists(forget)) {
+    await move.source
+      .prepare(`DELETE FROM org_move_changes WHERE seq IN (${seqs.map(() => "?").join(", ")})`)
+      .bind(...seqs)
+      .run();
+  }
+  const left = await pendingChanges(move);
+  return { replayed: forget.length, written, deleted, waiting, unindexed, left, done: left === 0 };
+}
+
+async function pendingChanges(move: Move): Promise<number> {
+  return (
+    (
+      await move.source
+        .prepare("SELECT COUNT(*) AS n FROM org_move_changes WHERE organization_id = ?")
+        .bind(move.org)
+        .first<{ n: number }>()
+    )?.n ?? 0
+  );
 }
 
 export interface Verification {
   ok: boolean;
   tables: Record<MovedTable, { source: number; target: number }>;
   unindexed: number;
+  /** Changes recorded in the source and not yet caught up. */
+  pending: number;
   problems: string[];
 }
 
-/** Compare the two copies. `ok` is what finish requires. */
+/** Compare the two copies. `ok` (and a paused move) is what finish requires. */
 export async function verifyMove(move: Move): Promise<Verification> {
   const count = async (db: D1Database, table: MovedTable) =>
     (await db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE organization_id = ?`).bind(move.org).first<{ n: number }>())
@@ -257,12 +519,15 @@ export async function verifyMove(move: Move): Promise<Verification> {
         .first<{ n: number }>()
     )?.n ?? 0;
   if (unindexed > 0) problems.push(`${unindexed} chunk(s) in ${move.to} are not in the keyword index`);
-  return { ok: problems.length === 0, tables, unindexed, problems };
+  const pending = await pendingChanges(move);
+  if (pending > 0) problems.push(`${pending} change(s) in ${move.from} are not caught up yet`);
+  return { ok: problems.length === 0, tables, unindexed, pending, problems };
 }
 
 /** Point the catalog at the target, after verifying once more. */
 export async function finishMove(env: Env, org: string): Promise<Verification & { home: string }> {
   const move = await currentMove(env, org);
+  if (!move.paused) throw new MoveError(`organization ${org} is still online; pause it and catch up first`);
   const v = await verifyMove(move);
   if (!v.ok) throw new MoveError(`not finished, the copies differ: ${v.problems.join("; ")}`);
   const flipped = await env.DB.prepare(
@@ -272,12 +537,14 @@ export async function finishMove(env: Env, org: string): Promise<Verification & 
     .bind(move.to, move.from, org, move.to)
     .run();
   if ((flipped.meta.changes ?? 0) !== 1) throw new MoveError(`organization ${org} changed while finishing; nothing flipped`);
+  await stopWatching(move.source, org);
   return { ...v, home: move.to };
 }
 
 /**
  * Give up a move before finish: drop what reached the target, then let the
- * organization back in where it was. The source was never touched.
+ * organization back in where it was (if it was paused) and stop recording
+ * its changes. The source rows were never touched.
  */
 export async function abortMove(env: Env, org: string): Promise<{ home: string; dropped: number }> {
   const move = await currentMove(env, org);
@@ -298,10 +565,11 @@ export async function abortMove(env: Env, org: string): Promise<{ home: string; 
   }
   await env.DB.prepare(
     `UPDATE org_databases SET state = 'live', moving_to = NULL, updated_at = datetime('now')
-      WHERE organization_id = ? AND state = 'moving'`,
+      WHERE organization_id = ? AND moving_to = ?`,
   )
-    .bind(org)
+    .bind(org, move.to)
     .run();
+  await stopWatching(move.source, org);
   return { home: move.from, dropped };
 }
 

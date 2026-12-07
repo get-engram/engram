@@ -71,12 +71,16 @@ import { ftsRowid, orgFtsToken } from "@getengram/db";
 import { loadChunkTexts } from "../services/chunk-store.js";
 import {
   abortMove,
+  catchUp,
+  COPY_PAGE,
+  COPY_PAGE_MAX,
   copyPage,
   currentMove,
   dropOldCopy,
   finishMove,
   MOVED_TABLES,
   MoveError,
+  pauseMove,
   startMove,
   verifyMove,
   type MovedTable,
@@ -2154,11 +2158,14 @@ admin.get("/chunk-mover/status", async (c) => {
 });
 
 // Moving one organization to another database (engram#394 step 4). One
-// step per call, in order: start, copy (until every table says done),
+// step per call, in order: start, copy (until every table says done) while
+// the organization stays online, catchup, pause, catchup again (until done),
 // verify, finish. abort undoes a move that has not finished. See
 // services/org-move.ts for what each step does and does not touch.
 //   POST /admin/org-move/start   {"org": "...", "to": "SHARD_X"}
-//   POST /admin/org-move/copy    {"org": "...", "table": "messages", "after": 0}
+//   POST /admin/org-move/copy    {"org": "...", "table": "messages", "after": 0, "limit": 50}
+//   POST /admin/org-move/catchup {"org": "..."}   until done; stop if replayed stays 0
+//   POST /admin/org-move/pause   {"org": "..."}   the organization is offline from here
 //   GET  /admin/org-move/verify?org=...
 //   POST /admin/org-move/finish  {"org": "..."}
 //   POST /admin/org-move/abort   {"org": "..."}
@@ -2191,8 +2198,8 @@ admin.post("/org-move/start", async (c) => {
       org: m.org,
       from: m.from,
       to: m.to,
-      state: "moving",
-      next: "wait a minute for requests already under way, then copy each table in order",
+      state: m.paused ? "moving" : "live",
+      next: "copy each table in order while the organization stays online, then catchup, pause, catchup, verify, finish",
       tables: MOVED_TABLES,
     };
   });
@@ -2204,8 +2211,29 @@ admin.post("/org-move/copy", async (c) => {
     if (!MOVED_TABLES.includes(table)) throw new MoveError(`table must be one of ${MOVED_TABLES.join(", ")}`, 400);
     const after = Number(b.after ?? 0);
     if (!Number.isSafeInteger(after) || after < 0) throw new MoveError("after must be a rowid", 400);
+    const limit = Number(b.limit ?? COPY_PAGE);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > COPY_PAGE_MAX) {
+      throw new MoveError(`limit must be between 1 and ${COPY_PAGE_MAX}`, 400);
+    }
     const move = await currentMove(c.env, needOrg(b.org));
-    return copyPage(c.env, move, table, after);
+    return copyPage(c.env, move, table, after, limit);
+  });
+});
+admin.post("/org-move/catchup", async (c) => {
+  const b = await moveBody(c);
+  return moveRoute(c, async () => catchUp(c.env, await currentMove(c.env, needOrg(b.org))));
+});
+admin.post("/org-move/pause", async (c) => {
+  const b = await moveBody(c);
+  return moveRoute(c, async () => {
+    const m = await pauseMove(c.env, needOrg(b.org));
+    return {
+      org: m.org,
+      from: m.from,
+      to: m.to,
+      state: "moving",
+      next: "wait a minute for requests already under way, then catchup until done, verify, finish",
+    };
   });
 });
 admin.get("/org-move/verify", async (c) =>

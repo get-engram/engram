@@ -134,6 +134,12 @@ export interface ChunkMoverBatch extends ChunkMoverCounts {
   done: boolean;
   /** Chunk ids with a problem (missing, mismatched, failed, lost). */
   problems: string[];
+  /**
+   * clear: the lowest rowid on the page of a row left for a later run
+   * because it was written inside the settle window. Absent when the page
+   * had none.
+   */
+  firstYoung?: number;
 }
 
 export function emptyCounts(): ChunkMoverCounts {
@@ -402,6 +408,7 @@ export async function runChunkClearBatch(
       out.skipped++;
     } else if (r.settled !== 1) {
       out.young++;
+      if (out.firstYoung === undefined || r.rid < out.firstYoung) out.firstYoung = r.rid;
     } else {
       candidates.push(r);
     }

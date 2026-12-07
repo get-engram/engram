@@ -449,8 +449,19 @@ describe("chunk clear (engram#384 stage 2), against real SQLite and R2", () => {
       rows.map((r) => [r.chunk_text, null]),
     );
 
+    // The page names the lowest row it left, so the nightly clear can start
+    // below it next time (engram#820).
+    const lowest = await db
+      .prepare("SELECT MIN(rowid) AS rid FROM conversation_chunks WHERE conversation_id = ?")
+      .bind(conv)
+      .first<{ rid: number }>();
+    const left = await runChunkClearBatch(env, { after: 0, upto: await top(), org });
+    expect(left.firstYoung).toBe(lowest!.rid);
+
     await backdate(conv);
-    expect(await runClear(env, { upto: await top(), org })).toMatchObject({ cleared: 3, young: 0 });
+    const settled = await runChunkClearBatch(env, { after: 0, upto: await top(), org });
+    expect(settled).toMatchObject({ cleared: 3, young: 0 });
+    expect(settled.firstYoung).toBeUndefined();
   });
 
   it("never clears a row whose object is missing or differs from the column, and reports it", async () => {

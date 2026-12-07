@@ -63,8 +63,9 @@ import type { Env } from "../types.js";
  * The nightly clear (engram#820). Saves put each new chunk's text in R2
  * already; only a clear empties the D1 copy, so without one D1 keeps
  * growing at the full rate. POST /daily starts a clear across every
- * organization from `dailyFrom`: the ceiling of the last clear across
- * every organization that walked all the way to it. It starts nothing
+ * organization from `dailyFrom`: just below the first row that the last
+ * clear across every organization left as too new to clear, or that
+ * clear's ceiling when it left none. It starts nothing
  * before such a clear has finished (rows below that point may have no
  * copy yet), while another run is active, or after a clear stopped because
  * some text might exist nowhere — a person looks at that first.
@@ -94,6 +95,12 @@ export interface ChunkMoverState extends ChunkMoverCounts {
   cur: number;
   /** clear: the highest rowid when the run started; the walk stops there. */
   upto: number | null;
+  /**
+   * clear: the lowest rowid of a row this run left because it was written
+   * inside the settle window; null or absent when it has met none. The next
+   * nightly clear has to start below it (engram#820).
+   */
+  firstYoung?: number | null;
   /** clear: most rows the run may clear. */
   maxClears: number;
   /** orphans: last object key done; null before the first page. */
@@ -380,6 +387,7 @@ export class ChunkMoverDO {
       repair: o.repair,
       cur: o.start,
       upto,
+      firstYoung: null,
       maxClears: o.maxClears,
       listAfter: null,
       deleteOrphans: o.deleteOrphans,
@@ -495,6 +503,9 @@ export class ChunkMoverDO {
               `(their ids are in samples); clearing stopped`;
           }
           s.cur = b.nextAfter;
+          if (b.firstYoung !== undefined && (s.firstYoung == null || b.firstYoung < s.firstYoung)) {
+            s.firstYoung = b.firstYoung;
+          }
           ({ done, problems } = b);
           counts = b;
         } else {
@@ -524,11 +535,20 @@ export class ChunkMoverDO {
           if (!halted) s.stoppedReason = "finished";
         }
         // A clear across every organization that reached its ceiling has
-        // dealt with every row below it: the nightly clear starts there.
-        const reached = !halted && done && s.mode === "clear" && s.org === null ? s.upto : null;
-        if (typeof reached === "number") {
-          const prev = await this.state.storage.get("dailyFrom");
-          await this.state.storage.put("dailyFrom", Math.max(typeof prev === "number" ? prev : 0, reached));
+        // dealt with every row below it, except the rows it left because
+        // they were written inside the settle window. The nightly clear
+        // starts just below the first of those, or at the ceiling when
+        // there was none. Starting at the ceiling regardless left every
+        // day's rows behind for good: a night's rows are all less than a
+        // day old when that night's clear walks them (engram#820).
+        const full = !halted && done && s.mode === "clear" && s.org === null && typeof s.upto === "number";
+        if (full) {
+          const stored = await this.state.storage.get("dailyFrom");
+          const prev = typeof stored === "number" ? stored : 0;
+          const young = typeof s.firstYoung === "number" ? s.firstYoung - 1 : null;
+          // It only moves back for a row known to be waiting below it.
+          const next = young !== null ? Math.min(young, Math.max(prev, s.upto as number)) : Math.max(prev, s.upto as number);
+          await this.state.storage.put("dailyFrom", next);
         }
         await this.save(s);
         if (!s.active) break;

@@ -1,5 +1,7 @@
 # Engram
 
+<img src="assets/engram-icon-256.png" alt="Engram pixel star logo" width="64" height="64">
+
 **One memory for all your AI apps.** Engram keeps your AI conversations word for word and makes them searchable from ChatGPT, Claude, Cursor, and any other app that speaks MCP.
 
 [![Website](https://img.shields.io/badge/website-getengram.app-blue)](https://getengram.app)

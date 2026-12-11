@@ -75,6 +75,13 @@ export function createMcpServer(env: Env, auth: AuthContext): McpServer {
     {
       name: "Engram",
       version: "0.1.0",
+      icons: [
+        {
+          src: "https://getengram.app/logo.png",
+          mimeType: "image/png",
+          sizes: ["512x512"],
+        },
+      ],
     },
     { instructions, maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS },
   );

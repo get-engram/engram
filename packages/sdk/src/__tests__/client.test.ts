@@ -147,6 +147,39 @@ describe("Engram SDK", () => {
     });
   });
 
+  describe("named vault secrets", () => {
+    beforeEach(() => {
+      engram = new Engram({
+        apiKey: "engram_sk_live_test",
+        vault: { encryptionKey: btoa("x".repeat(32)) },
+      });
+    });
+
+    it("round-trips the exact text through an encrypted vault write", async () => {
+      const name = "DEPLOY_TOKEN";
+      const value = "\uFEFF  café\r\n";
+      mockFetch.mockResolvedValueOnce(sseResponse({ stored: true, name }));
+      await engram.vault.set(name, value);
+
+      const { params } = JSON.parse(mockFetch.mock.calls[0][1].body);
+      expect(params.name).toBe("vault_set");
+      expect(params.arguments).toEqual({
+        name, secret_type: "secret", encrypted_value: expect.any(String), iv: expect.any(String),
+      });
+      expect(params.arguments.encrypted_value).not.toContain("café");
+      mockFetch.mockResolvedValueOnce(sseResponse(params.arguments));
+      expect(await engram.vault.get(name)).toBe(value);
+    });
+
+    it.each([{}, { stored: false }, { stored: true, name: "OTHER" }])(
+      "requires confirmation for the requested name",
+      async (receipt) => {
+        mockFetch.mockResolvedValueOnce(sseResponse(receipt));
+        await expect(engram.vault.set("DEPLOY_TOKEN", "sample")).rejects.toThrow("did not confirm");
+      },
+    );
+  });
+
   describe("search", () => {
     it("searches and returns mapped results", async () => {
       mockFetch.mockResolvedValueOnce(

@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { EngramError } from "@getengram/sdk";
 
 /**
@@ -75,6 +76,11 @@ vi.mock("@getengram/sdk", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@getengram/sdk")>()),
   Engram: class {
     vault = {
+      // Exercise local encryption and the MCP request body for harness writes.
+      set: async (name: string, value: string) => {
+        const { Engram } = await vi.importActual<typeof import("@getengram/sdk")>("@getengram/sdk");
+        await new Engram(this.config).vault.set(name, value);
+      },
       list: async () => {
         if (vault.listError) throw vault.listError;
         return vault.secrets.map((secret) => ({ ...secret }));
@@ -86,7 +92,7 @@ vi.mock("@getengram/sdk", async (importOriginal) => ({
         return read ?? null;
       },
     };
-    constructor(config: { apiKey: string; baseUrl?: string; vault?: { encryptionKey: string } }) {
+    constructor(private config: { apiKey: string; baseUrl?: string; vault?: { encryptionKey: string } }) {
       clients.push({ baseUrl: config.baseUrl, apiKey: config.apiKey, vaultKey: config.vault?.encryptionKey });
     }
     async search() {
@@ -204,17 +210,104 @@ describe("commands that use the vault key, with a key file that can't be read (e
   });
 
   /** `engram <words>`: the entry runs its command as it is imported. */
-  async function engram(...words: string[]): Promise<void> {
+  async function startCli(...words: string[]): Promise<void> {
     // Each waits for its own: a test may run two.
     captureTurnedOn.times = 0;
     process.argv = [argv[0], "engram", ...words];
     vi.resetModules();
     await import("../index.js");
+  }
+
+  async function engram(...words: string[]): Promise<void> {
+    await startCli(...words);
     await vi.waitFor(() => expect(captureTurnedOn.times).toBe(1), { timeout: 5_000 });
   }
 
   /** What was said on stderr before the first exit. */
   const saidBeforeExiting = () => errs.slice(0, exits[0]?.said ?? errs.length);
+
+  function pipeToCli(input: Buffer): void {
+    vi.spyOn(process, "stdin", "get").mockReturnValue(Readable.from([input]) as typeof process.stdin);
+  }
+
+  it.each(["--from-env", "--stdin", "implicit stdin"])("vault set with %s returns a JSON receipt and a retrievable secret", async (source) => {
+    const name = "SERVICE_TOKEN";
+    const marker = "fictitious-tést-token";
+    const secret = `\uFEFF  ${marker}\r\nsecond line\t\n`;
+    let args: string[] = [];
+    vi.stubEnv("ENGRAM_VAULT_KEY", ENV_VAULT_KEY);
+    if (source === "--from-env") {
+      args = [source, "TEST_VAULT_INPUT"];
+      vi.stubEnv("TEST_VAULT_INPUT", secret);
+    } else {
+      if (source === "--stdin") args = [source];
+      pipeToCli(Buffer.from(secret));
+    }
+
+    // Replay the stored encrypted blob on get, as the MCP vault does.
+    let blob: Record<string, string> | undefined;
+    const bodies: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      const body = String(init.body);
+      bodies.push(body);
+      const { id, params } = JSON.parse(body);
+      if (params.name === "vault_set") blob = params.arguments;
+      const result = params.name === "vault_get" ? blob : { name, stored: true };
+      return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(result) }] } });
+    });
+
+    await startCli("vault", "set", "--json", name, ...args);
+    await vi.waitFor(() => expect(out.length + exits.length).toBeGreaterThan(0));
+    expect(exits).toEqual([]);
+    expect(JSON.parse(out.join("\n"))).toEqual({ name, stored: true });
+    expect([...out, ...errs].join("\n")).not.toContain(marker);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).not.toContain(marker);
+    expect(bodies[0]).not.toContain(ENV_VAULT_KEY);
+    expect(blob?.name).toBe(name);
+    expect(captureTurnedOn.times).toBe(0);
+    const { Engram } = await vi.importActual<typeof import("@getengram/sdk")>("@getengram/sdk");
+    const client = new Engram({ apiKey: FILE_KEY, baseUrl: SERVER, vault: { encryptionKey: ENV_VAULT_KEY } });
+    expect(await client.vault.get(name)).toBe(source === "implicit stdin" ? secret.trim() : secret);
+  });
+
+  async function expectRefusal(...args: string[]): Promise<void> {
+    // These validation errors are handled by the top-level catch, which
+    // exits only once. Record that exit without throwing from the catch.
+    vi.mocked(process.exit).mockImplementation(((code: number) => {
+      exits.push({ code, said: errs.length });
+    }) as never);
+    await startCli("vault", "set", "SERVICE_TOKEN", ...args, "--json");
+    await vi.waitFor(() => expect(exits.length).toBeGreaterThan(0));
+    expect(exits[0]?.code).toBe(1);
+    expect(saidBeforeExiting().length).toBeGreaterThan(0);
+    expect(out).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(captureTurnedOn.times).toBe(0);
+  }
+
+  it.each([
+    ["--from-env", "TEST_VAULT_UNSET"],
+    ["--from-env", "TEST_VAULT_INPUT", "--stdin"],
+    ["--from-env", "TEST_VAULT_INPUT", "--value", "conflicting-fictitious-value"],
+    ["conflicting-fictitious-value", "--stdin"],
+  ])("vault set rejects missing or conflicting input (%j) before sending it", async (...args) => {
+    vi.stubEnv("TEST_VAULT_UNSET", undefined);
+    vi.stubEnv("TEST_VAULT_INPUT", "fictitious-env-value");
+    vi.stubEnv("ENGRAM_VAULT_KEY", ENV_VAULT_KEY);
+    await expectRefusal(...args);
+    expect(errs.join("\n")).not.toMatch(/conflicting-fictitious-value|fictitious-env-value/);
+  });
+
+  it.each([
+    ["malformed UTF-8", Buffer.from([0xc3, 0x28]), /UTF-8/],
+    ["oversized input", Buffer.alloc(49137, 0x61), /exceeds/i],
+  ] as const)("vault set --stdin rejects %s before sending", async (_what, bytes, diagnostic) => {
+    vi.stubEnv("ENGRAM_VAULT_KEY", ENV_VAULT_KEY);
+    pipeToCli(bytes);
+    await expectRefusal("--stdin");
+    expect(errs.join("\n")).toMatch(diagnostic);
+  });
 
   it.each([
     "store -c conv_1 hello",

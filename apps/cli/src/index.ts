@@ -71,7 +71,7 @@ function parseArgs(argv: string[]): {
 } {
   const command: string[] = [];
   const args: string[] = [];
-  const flags: Record<string, string> = {};
+  const flags: Record<string, string> = Object.create(null);
 
   let i = 0;
 
@@ -92,22 +92,23 @@ function parseArgs(argv: string[]): {
   }
 
   // Parse remaining as args and flags
+  const vaultSet = command[0] === "vault" && command[1] === "set";
   while (i < argv.length) {
     const token = argv[i];
-    if (token.startsWith("--")) {
-      const key = token.slice(2);
-      const next = argv[i + 1];
-      if (next && !next.startsWith("-")) {
-        flags[key] = next;
-        i += 2;
-      } else {
-        flags[key] = "";
-        i++;
+    if (vaultSet && token === "--") {
+      args.push(...argv.slice(i + 1));
+      break;
+    }
+    const longFlag = token.startsWith("--");
+    if (longFlag || (token.startsWith("-") && token.length === 2)) {
+      const key = token.slice(longFlag ? 2 : 1);
+      if (vaultSet && Object.hasOwn(flags, key)) {
+        console.error("A vault set option was specified more than once.");
+        process.exit(1);
       }
-    } else if (token.startsWith("-") && token.length === 2) {
-      const key = token.slice(1);
+      const booleanFlag = vaultSet && (key === "stdin" || key === "json");
       const next = argv[i + 1];
-      if (next && !next.startsWith("-")) {
+      if (!booleanFlag && next !== undefined && (vaultSet || next !== "") && !next.startsWith("-")) {
         flags[key] = next;
         i += 2;
       } else {
@@ -201,6 +202,9 @@ ${bold("COMMANDS")}
   ${bold("vault save-key")}           Save ENGRAM_VAULT_KEY to ~/.engram/vault-key ${dim("(for the daemon at login)")}
   ${bold("vault status")}             Show vault configuration status
   ${bold("vault set")} <name> [value] Store a named secret ${dim("(encrypted client-side)")}
+    --from-env <VAR>        Read the value from an environment variable
+    --stdin                 Read exact UTF-8 text from a pipe or redirected file
+    --json                  Print a receipt with the secret name
   ${bold("vault get")} <name>         Retrieve a named secret ${dim("(decrypted locally)")}
   ${bold("vault list")}               List secret names ${dim("(never shows values)")}
   ${bold("vault list --check")}       Also say which don't decrypt with your vault key
@@ -444,7 +448,10 @@ async function main(): Promise<void> {
     // that must never silently resurrect the capture daemon (engram#462).
     "exclude", "exclude add", "exclude remove", "exclude rm", "exclude list", "exclude ls",
   ]);
-  const ensureCaptureAfter = !CAPTURE_EXEMPT.has(cmd);
+  // A harness can supply a secret in this process's environment. Avoid
+  // passing it to a newly started daemon or mixing startup messages into JSON.
+  const harnessVaultSet = cmd === "vault set" && (flags["from-env"] !== undefined || flags.json !== undefined);
+  const ensureCaptureAfter = !CAPTURE_EXEMPT.has(cmd) && !harnessVaultSet;
 
   // The daemon is headless, so a full memory would otherwise only ever be
   // visible in ~/.engram/daemon.log. Surface it on the next interactive

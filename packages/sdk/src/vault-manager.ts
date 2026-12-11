@@ -75,7 +75,8 @@ async function decrypt(
     key,
     ciphertext.buffer as ArrayBuffer
   );
-  return new TextDecoder().decode(plainBytes);
+  // A leading U+FEFF can be part of the original secret.
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(plainBytes);
 }
 
 // Simple secret type detection for named secrets
@@ -120,6 +121,9 @@ export class VaultManager {
     const data = JSON.parse(raw);
     if (data.error) {
       throw new EngramError(data.error);
+    }
+    if (data.stored !== true || data.name !== name) {
+      throw new EngramError("The vault did not confirm that this secret was stored.");
     }
   }
 

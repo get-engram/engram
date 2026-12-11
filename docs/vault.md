@@ -94,37 +94,32 @@ Store, retrieve, and manage secrets by name — like GitHub Secrets or HashiCorp
 
 ### CLI usage (recommended)
 
-Following GitHub Secrets' pattern, values can be piped via stdin to avoid shell history exposure:
+For a harness with shell access, configure the CLI with a write-capable Engram API key via `ENGRAM_API_KEY` or CLI login. Supply the vault's encryption key via `ENGRAM_VAULT_KEY` or `~/.engram/vault-key`. For a new vault, use `engram vault keygen --save`. Then use an environment variable injected into the harness or a secret provided on standard input.
 
 ```bash
-# Store a secret (pipe from stdin — avoids shell history)
-echo "postgres://admin:s3cret@db.example.com/prod" | engram vault set DATABASE_URL
+# Pass the environment variable's name. The CLI reads its value locally.
+engram vault set DATABASE_URL --from-env APP_DATABASE_URL --json
+# {"stored":true,"name":"DATABASE_URL"}
 
-# Or pass directly (appears in shell history)
-engram vault set OPENAI_KEY "sk-abc123..."
+# Preserve multiline UTF-8 text, including any trailing newline
+engram vault set SIGNING_KEY --stdin --json < /run/secrets/signing-key
 
-# Or use --value flag
-engram vault set STRIPE_KEY --value "sk_live_..."
-
-# Retrieve a secret (decrypted locally)
-engram vault get DATABASE_URL
-# → postgres://admin:s3cret@db.example.com/prod
-
-# Pipe to another command
+# Retrieve a secret, decrypt it locally, and pipe it to a consumer
 engram vault get DATABASE_URL | pbcopy
 
 # List all secrets (names only — never values)
 engram vault list
 # NAME            TYPE                 UPDATED
 # DATABASE_URL    connection_string    2026-05-25
-# OPENAI_KEY      api_key              2026-05-25
-# STRIPE_KEY      api_key              2026-05-25
+# SIGNING_KEY     private_key          2026-05-25
 #
-# 3 secret(s)
+# 2 secret(s)
 
 # Delete a secret permanently
 engram vault delete DATABASE_URL
 ```
+
+Saving under an existing name replaces its value. Harnesses can check the exit status and use the JSON receipt to confirm a write without retrieving the secret.
 
 ### SDK usage
 
@@ -151,11 +146,10 @@ await engram.vault.delete('DATABASE_URL')
 
 ### Using with Claude Code as a secrets manager
 
-Add secrets to the vault:
+To save a credential supplied through the environment, pass the variable name to the local CLI.
 
 ```bash
-echo "sk-abc123..." | engram vault set OPENAI_KEY
-echo "postgres://..." | engram vault set DATABASE_URL
+engram vault set OPENAI_KEY --from-env OPENAI_API_KEY --json
 ```
 
 Then in your `CLAUDE.md`:
@@ -182,7 +176,7 @@ The daemon removes only the secrets it has read, so save a secret to the vault b
 
 ### MCP tools for agents
 
-Agents can also manage secrets via MCP tools:
+MCP clients authenticated with an Engram API key can manage encrypted blobs directly. Clients must encrypt values locally before calling `vault_set`. OAuth memory connectors omit vault tools. A shell-enabled harness using an OAuth memory connector can still run the CLI with its own Engram API key.
 
 | Tool | Description |
 |------|-------------|
@@ -471,11 +465,10 @@ In your `CLAUDE.md`:
 ```markdown
 ## Engram Memory
 
-You have access to Engram for persistent memory. When storing conversations
-that contain secrets (API keys, credentials, connection strings), the SDK
-encrypts them client-side before sending.
-
-Environment: ENGRAM_VAULT_KEY is set — secrets are automatically protected.
+Use the HTTP MCP connection for memory. For credentials, use the local CLI
+with the configured vault key. For example, if the harness supplies the value
+in APP_DATABASE_URL, run `engram vault set DATABASE_URL --from-env APP_DATABASE_URL --json`.
+Refer to the credential by its vault name in conversation memory.
 ```
 
 ### Custom agent with SDK

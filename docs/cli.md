@@ -190,22 +190,24 @@ A daemon already running reads the file again before it sends, so it uses the ke
 
 ### engram vault set
 
-Store a named secret. Value is encrypted client-side before transmission.
+Create a named secret or replace its existing value. The CLI needs an Engram API key with write access and the local vault encryption key. It encrypts the value before upload.
 
 ```bash
-# Pipe from stdin (recommended — avoids shell history)
-echo "postgres://admin:secret@db.example.com/prod" | engram vault set DATABASE_URL
+# Save a credential injected into the harness environment
+engram vault set DATABASE_URL --from-env APP_DATABASE_URL --json
 
-# Pass as argument
-engram vault set OPENAI_KEY "sk-abc123..."
-
-# Pass with flag
-engram vault set STRIPE_KEY --value "sk_live_..."
+# Save the exact UTF-8 contents of a mounted secret, including its final newline
+engram vault set SIGNING_KEY --stdin --json < /run/secrets/signing-key
 ```
 
 | Flag | Description |
 |------|-------------|
-| `--value <val>` | Secret value (alternative to positional arg or stdin) |
+| `--from-env <variable>` | Read the value of this environment variable locally. Pass the variable's name without a `$` prefix. |
+| `--stdin` | Read UTF-8 text from standard input, preserving whitespace. Implicit piped input uses the legacy behavior of trimming surrounding whitespace. |
+| `--value <val>` | Supply the value directly. This and the positional form expose the value in the command arguments. |
+| `--json` | On success, write a receipt such as `{"stored":true,"name":"DATABASE_URL"}` to stdout. |
+
+Choose one value source. The CLI accepts nonempty text up to 49,136 UTF-8 bytes. An unset or empty source variable, malformed UTF-8 on explicit stdin, or conflicting sources produce a nonzero exit status before upload.
 
 The capture daemon (`engram start`) removes your vault's secrets from what it sends, but only those it has read. When you save one, a daemon running on this machine reads the vault again before it sends anything more, so the secret is removed from then on. A daemon started by an older CLI reads the vault only every 10 minutes: `engram vault set` says so, and how to restart it. A secret saved anywhere else (another machine, the SDK) reaches a running daemon at its next 10-minute read.
 

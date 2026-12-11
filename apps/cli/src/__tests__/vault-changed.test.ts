@@ -766,6 +766,15 @@ describe("engram vault set and delete tell the daemon running now (engram#701)",
     expect(readVaultChanged()).not.toBeNull();
   });
 
+  it("keeps daemon advice on stderr when a harness requests a JSON receipt", async () => {
+    pidFileDaemon.pid = 4242;
+    vi.stubEnv("TEST_VAULT_SOURCE", "bravo-secret-2");
+    await vaultSet(client(), ["B"], { "from-env": "TEST_VAULT_SOURCE", json: "" });
+    expect(JSON.parse(out.join("\n"))).toEqual({ stored: true, name: "B" });
+    expect(errs).toEqual(BEFORE);
+    expect(readVaultChanged()).not.toBeNull();
+  });
+
   it("the notice couldn't be written: says so, and how to have the secret scrubbed now", async () => {
     mkdirSync(VAULT_CHANGED_FILE);
     expect(await set(() => daemonAnswering({ notices: true }))).toEqual([...STORED, NOT_TOLD, ...BEFORE]);

@@ -48,10 +48,10 @@ const VAULT_INSTRUCTIONS_SHARED = `
 Secrets: Engram includes a zero-knowledge encrypted vault, separate from memory. Memory (append_messages) is searchable, cloud-synced text that resurfaces in future context, so it is not a suitable place for passwords, API keys, tokens, or government IDs — the vault is the appropriate store for those.`;
 
 export const VAULT_INSTRUCTIONS_OAUTH = `${VAULT_INSTRUCTIONS_SHARED}
-The vault is not accessible from this connector (app-platform rules prohibit collecting credentials here). Secrets can be stored with the Engram CLI (\`engram vault set <NAME>\`), which encrypts the value on the user's machine (AES-256-GCM) before upload; the server never sees plaintext.`;
+The vault is not accessible from this connector (app-platform rules prohibit collecting credentials here). A user with the Engram CLI and a configured vault key can save a secret on their own machine with \`engram vault set NAME --from-env VARIABLE\`. The CLI reads the local environment variable and encrypts its value before upload.`;
 
 export const VAULT_INSTRUCTIONS_FIRST_PARTY = `${VAULT_INSTRUCTIONS_SHARED}
-The vault tools (vault_set / vault_get / vault_list / resolve_vault) apply when the user asks to store or retrieve a secret. vault_set accepts values already encrypted client-side with the user's vault key (from \`engram vault keygen\`) — the server only stores ciphertext. Without the vault key, the Engram CLI (\`engram vault set <NAME>\`) handles encryption locally.`;
+The vault tools (vault_set / vault_get / vault_list / resolve_vault) apply when the user asks to store or retrieve a secret. vault_set accepts ciphertext encrypted with the user's vault key. A local harness with the CLI and a configured key can run \`engram vault set NAME --from-env VARIABLE --json\` to save the value of an existing environment variable by name. The response confirms the save without revealing the value.`;
 
 // Ceiling on the combined number of array elements and object members a
 // single tools/call arguments payload may carry (`maxToolInputElements`,

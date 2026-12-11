@@ -326,17 +326,30 @@ function fingerprintLine(key: string): string {
   return dim(`Key fingerprint: ${vaultKeyFingerprint(key)}`);
 }
 
-/**
- * Store a named secret. Follows GitHub Secrets pattern:
- * - Reads value from stdin, --value flag, or positional arg (in that order)
- * - Value is encrypted client-side before transmission
- * - Shell history is avoided when using stdin
- *
- * Usage:
- *   echo "postgres://..." | engram vault set DATABASE_URL
- *   engram vault set DATABASE_URL --value "postgres://..."
- *   engram vault set DATABASE_URL "postgres://..."
- */
+// vault_set accepts 65536 base64 characters, including the 16-byte GCM tag.
+const MAX_SECRET_BYTES = (65_536 / 4) * 3 - 16;
+
+async function readSecretStdin(exact: boolean): Promise<string> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of process.stdin) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.length;
+    if (exact && size > MAX_SECRET_BYTES) {
+      throw new Error(`Secret exceeds ${MAX_SECRET_BYTES} UTF-8 bytes.`);
+    }
+    chunks.push(bytes);
+  }
+  const input = Buffer.concat(chunks);
+  // Keep the original behavior of "echo value | engram vault set NAME".
+  if (!exact) return input.toString("utf-8").trim();
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(input);
+  } catch {
+    throw new Error("--stdin requires valid UTF-8 text.");
+  }
+}
+
 export async function vaultSet(
   client: Engram,
   args: string[],
@@ -344,35 +357,36 @@ export async function vaultSet(
 ): Promise<void> {
   const name = args[0];
   if (!name) {
-    console.error("Usage: engram vault set <NAME> [value]");
-    console.error("       echo 'value' | engram vault set <NAME>");
-    process.exit(1);
+    throw new Error("Usage: engram vault set <NAME> [--from-env VAR | --stdin | --value VALUE | VALUE] [--json]");
+  }
+  if (Object.keys(flags).some((flag) => !["from-env", "stdin", "value", "json"].includes(flag))) {
+    throw new Error("Unknown vault set option. Supported options are --from-env, --stdin, --value and --json.");
+  }
+  const envName = flags["from-env"];
+  const exactStdin = flags.stdin !== undefined;
+  const sources = [envName, flags.stdin, flags.value, args[1]].filter((v) => v !== undefined);
+  if (sources.length > 1 || args.length > 2) {
+    throw new Error("Choose one secret source: --from-env, --stdin, --value or a positional value.");
   }
 
-  let value: string | undefined;
-
-  // 1. Check --value flag
-  if (flags.value !== undefined) {
-    value = flags.value;
-  }
-  // 2. Check positional arg
-  else if (args[1]) {
-    value = args[1];
-  }
-  // 3. Check stdin (piped input)
-  else if (!process.stdin.isTTY) {
-    const chunks: Buffer[] = [];
-    for await (const chunk of process.stdin) {
-      chunks.push(chunk);
+  let value = flags.value ?? args[1];
+  if (envName !== undefined) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(envName)) {
+      throw new Error("--from-env requires an environment variable name.");
     }
-    value = Buffer.concat(chunks).toString("utf-8").trim();
+    const envValue = Object.hasOwn(process.env, envName) ? process.env[envName] : undefined;
+    if (!envValue) {
+      throw new Error("The source environment variable is unset or empty.");
+    }
+    value = envValue;
+  } else if (exactStdin && process.stdin.isTTY) {
+    throw new Error("--stdin requires piped or redirected input.");
+  } else if (value === undefined && !process.stdin.isTTY) {
+    value = await readSecretStdin(exactStdin);
   }
-
-  if (!value) {
-    console.error("No value provided.");
-    console.error("Usage: engram vault set <NAME> <value>");
-    console.error("       echo 'value' | engram vault set <NAME>");
-    process.exit(1);
+  if (!value) throw new Error("No value provided. Supply a secret with --from-env or pipe it using --stdin.");
+  if (Buffer.byteLength(value, "utf8") > MAX_SECRET_BYTES) {
+    throw new Error(`Secret exceeds ${MAX_SECRET_BYTES} UTF-8 bytes.`);
   }
 
   // Tell a running daemon to read the vault before its next send
@@ -384,9 +398,14 @@ export async function vaultSet(
   } finally {
     told = noteVaultChanged();
   }
-  console.log(`${bold("Secret stored:")} ${name}`);
-  console.log(dim("Encrypted client-side. The server never sees the plaintext value."));
-  await printDaemonVaultHint(told);
+  const json = flags.json !== undefined;
+  if (json) {
+    console.log(JSON.stringify({ stored: true, name }));
+  } else {
+    console.log(`${bold("Secret stored:")} ${name}`);
+    console.log(dim("Encrypted client-side. The server never sees the plaintext value."));
+  }
+  await printDaemonVaultHint(told, json ? console.error : console.log);
 }
 
 /**
@@ -400,19 +419,19 @@ export async function vaultSet(
  * here is then ENGRAM_VAULT_KEY's, which that daemon never got: saved to
  * ~/.engram/vault-key, it is read before the next send.
  */
-async function printDaemonVaultHint(told: boolean): Promise<void> {
+async function printDaemonVaultHint(told: boolean, print: (message: string) => void): Promise<void> {
   const daemon = await runningDaemon();
   if (daemon === null) return;
   if (daemon !== "unknown" && daemon.vaultKey === false && (await vaultKeyFileState()) === "none") {
-    console.log(dim("The daemon running now has no vault key, so it can't remove this secret from what it captures."));
-    console.log(dim(`To save this key where it reads it: ${engramCommand("vault save-key")}`));
+    print(dim("The daemon running now has no vault key, so it can't remove this secret from what it captures."));
+    print(dim(`To save this key where it reads it: ${engramCommand("vault save-key")}`));
     return;
   }
   const notices = daemon !== "unknown" && daemon.vaultChangeNotice;
   if (notices && told) return;
-  if (notices) console.log(dim("Couldn't write ~/.engram/vault-changed to tell the daemon running now."));
-  console.log(dim("The daemon running now reads the vault every 10 minutes, and may send this secret unscrubbed until then."));
-  console.log(dim(`To have it scrubbed from now on, run '${engramCommand("stop")}', then '${engramCommand("start")}'.`));
+  if (notices) print(dim("Couldn't write ~/.engram/vault-changed to tell the daemon running now."));
+  print(dim("The daemon running now reads the vault every 10 minutes, and may send this secret unscrubbed until then."));
+  print(dim(`To have it scrubbed from now on, run '${engramCommand("stop")}', then '${engramCommand("start")}'.`));
 }
 
 /**

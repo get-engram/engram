@@ -230,7 +230,6 @@ describe("what the CLI says to run (engram#727)", () => {
       '  echo "content" | engram store -c conv_abc --file -': 1,
       '  engram store -c conv_abc --role assistant "Response text"': 1,
     },
-    "commands/vault.ts": { "       echo 'value' | engram vault set <NAME>": 2 },
     // What to run once the CLI is installed, which puts engram on PATH: the
     // runner refusal's "Then run:", and how to start it at login.
     "daemon/commands.ts": {

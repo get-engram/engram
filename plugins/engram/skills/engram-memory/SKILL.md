@@ -1,6 +1,6 @@
 ---
 name: engram-memory
-description: Use Engram as persistent memory across sessions — search it before starting work on a project, and save decisions and their reasoning before finishing. Use whenever the user refers to earlier work, past decisions, or something discussed in a previous session.
+description: Use Engram as persistent memory across sessions — search it before starting work on a project, and save decisions and their reasoning before finishing. Use whenever the user refers to earlier work, past decisions, or something discussed in a previous session, or asks to save a credential in Engram's vault.
 ---
 
 # Using Engram as memory
@@ -57,3 +57,12 @@ them again adds noise to future searches.
 because we wanted to stay on Cloudflare and accepted the 10 GB cap, planning to
 shard per-organization later" is the note that prevents the decision being
 relitigated. Always record the why.
+
+## Saving credentials to the vault
+
+When a user asks you to save a credential, use the local Engram CLI with a
+write-capable API key and the user's configured vault key. For a value injected
+as `APP_DATABASE_URL`, run `engram vault set DATABASE_URL --from-env APP_DATABASE_URL --json`.
+For a mounted UTF-8 secret, use `engram vault set SIGNING_KEY --stdin --json < /run/secrets/signing-key`.
+Saving under an existing vault name replaces its value. Confirm success from the
+receipt. Keep plaintext out of shell arguments, conversation memory and tool output.

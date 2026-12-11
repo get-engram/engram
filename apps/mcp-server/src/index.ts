@@ -141,6 +141,12 @@ app.get("/health", (c) => {
   return c.json({ status: "ok", service: "engram-mcp-server", version: "0.2.0" });
 });
 
+// Connector directories may discover the icon from the MCP hostname.
+// Keep it public and reuse the website's approved favicon.
+app.on(["GET", "HEAD"], "/favicon.ico", (c) =>
+  c.redirect("https://getengram.app/favicon.ico", 302),
+);
+
 // OAuth 2.1 discovery (RFC 9728 / RFC 8414) — public, enable MCP clients like
 // ChatGPT and Claude to auto-discover and connect via OAuth.
 app.get("/.well-known/oauth-protected-resource", (c) =>

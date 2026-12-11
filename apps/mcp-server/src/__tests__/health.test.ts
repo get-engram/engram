@@ -23,3 +23,15 @@ describe("Health endpoint", () => {
     expect(response.status).toBe(404);
   });
 });
+
+describe("Public favicon", () => {
+  it.each(["GET", "HEAD"])("redirects unauthenticated %s requests to the approved favicon", async (method) => {
+    const response = await app.fetch(new Request("https://mcp.getengram.app/favicon.ico", { method }));
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("https://getengram.app/favicon.ico");
+    expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(response.headers.get("Strict-Transport-Security")).toContain("max-age=");
+    expect(await response.text()).toBe("");
+  });
+});

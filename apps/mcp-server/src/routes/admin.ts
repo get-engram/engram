@@ -28,7 +28,7 @@ import type { Env } from "../types.js";
 import { sendDailyReport } from "../services/daily-report.js";
 import { unsubscribeUrl } from "../services/secrets.js";
 import { syncOrganizationFromStripe } from "../services/stripe-sync.js";
-import { priceToTier } from "../services/stripe.js";
+import { priceToTier, TEAM_MIN_SEATS } from "../services/stripe.js";
 import { findPriceByLookupKey, createRecurringPrice, createOneTimePrice, deactivatePrice, reconcileProduct } from "../services/stripe.js";
 import { readSubscriptions } from "../services/mrr.js";
 import { holdsSubscription, summarizeAnnualPlans } from "../services/annual-plans.js";
@@ -93,7 +93,7 @@ import {
   shardConversationCounts,
   withShardCounts,
 } from "../services/shards.js";
-import { PAID_TIERS, sqlTierList } from "@getengram/shared";
+import { PAID_TIERS, TIER_LIMITS, sqlTierList, type Tier } from "@getengram/shared";
 
 type AdminEnv = { Bindings: Env };
 
@@ -336,20 +336,47 @@ admin.get("/users", async (c) => {
 
 // ---------------------------------------------------------------------------
 // PATCH /admin/users/:id — Update a user's tier
+//
+// The seat limit is written with the tier (engram#846). Stripe sets it from
+// the subscription's quantity, but a plan given by hand has no subscription,
+// and the invite check and Team's pooled storage both read seat_limit. A
+// tier-only update left a Team or Enterprise org at one seat. So team and
+// enterprise need `seat_limit`, and every other tier is one seat.
 // ---------------------------------------------------------------------------
+const MAX_ADMIN_SEAT_LIMIT = 100_000;
+
 admin.patch("/users/:id", async (c) => {
   const id = c.req.param("id");
   const body = await c.req
-    .json<{ tier?: string; retention_policy_days?: number | null }>()
-    .catch(() => ({} as { tier?: string; retention_policy_days?: number | null }));
+    .json<{ tier?: string; seat_limit?: unknown; retention_policy_days?: number | null }>()
+    .catch(() => ({} as { tier?: string; seat_limit?: unknown; retention_policy_days?: number | null }));
   const tier = body.tier;
 
   if (tier && ["free", "pro", "student", "team", "enterprise"].includes(tier)) {
+    // The plans with more than one seat: team and enterprise.
+    const seated = TIER_LIMITS[tier as Tier].seats !== 1;
+    const min = tier === "team" ? TEAM_MIN_SEATS : 1;
+    let seatLimit = 1;
+    if (seated) {
+      if (body.seat_limit === undefined || body.seat_limit === null) {
+        return c.json(
+          { error: "seat_limit_required", message: `Give seat_limit (at least ${min}) when moving an org to ${tier}.`, min },
+          400,
+        );
+      }
+      const n = body.seat_limit;
+      if (typeof n !== "number" || !Number.isInteger(n) || n < min || n > MAX_ADMIN_SEAT_LIMIT) {
+        return c.json({ error: "invalid_seat_limit", min, max: MAX_ADMIN_SEAT_LIMIT }, 400);
+      }
+      seatLimit = n;
+    } else if (body.seat_limit !== undefined && body.seat_limit !== null && body.seat_limit !== 1) {
+      return c.json({ error: "invalid_seat_limit", message: `${tier} is a one-seat plan.`, min: 1, max: 1 }, 400);
+    }
     await c.env.DB.prepare(
-      "UPDATE organizations SET tier = ? WHERE id = ?"
-    ).bind(tier, id).run();
-    await audit(c.env.DB, id, "admin", "admin.user.tier_change", undefined, undefined, { tier });
-    return c.json({ updated: true, id, tier });
+      "UPDATE organizations SET tier = ?, seat_limit = ? WHERE id = ?"
+    ).bind(tier, seatLimit, id).run();
+    await audit(c.env.DB, id, "admin", "admin.user.tier_change", undefined, undefined, { tier, seat_limit: seatLimit });
+    return c.json({ updated: true, id, tier, seat_limit: seatLimit });
   }
 
   // Custom retention policy (engram#289) — enterprise contracts only.

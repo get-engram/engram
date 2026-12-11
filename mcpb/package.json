@@ -1,7 +1,7 @@
 {
   "name": "engram-mcpb",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Engram desktop extension bundle for Claude Desktop",
   "main": "server/index.js",
   "dependencies": {

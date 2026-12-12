@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { testReader } from "./helpers.js";
 import { Miniflare } from "miniflare";
 import {
   appendMessages,
@@ -123,7 +124,7 @@ describe("per-organization routing (engram#394), against real SQLite", () => {
     }
     expect(await conversationCount(main, "org_split")).toBe(1);
 
-    const read = await getConversation(env, "org_split", created.id, 50, 0);
+    const read = await getConversation(env, testReader("org_split"), created.id, 50, 0);
     expect(read?.messages.map((m) => m.content)).toEqual(said(6).map((m) => m.content));
 
     expect(await deleteConversation(env, "org_split", created.id)).toBe(true);
@@ -169,7 +170,7 @@ describe("per-organization routing (engram#394), against real SQLite", () => {
   it("refuses to read an organization placed in a database this worker does not bind, rather than report it empty", async () => {
     const env = makeEnv();
     await org("org_elsewhere", { binding: "SHARD_B" });
-    await expect(getConversation(env, "org_elsewhere", "conv_any", 10, 0)).rejects.toBeInstanceOf(
+    await expect(getConversation(env, testReader("org_elsewhere"), "conv_any", 10, 0)).rejects.toBeInstanceOf(
       OrgDatabaseMissingError,
     );
   });

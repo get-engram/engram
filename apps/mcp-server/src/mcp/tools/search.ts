@@ -53,7 +53,7 @@ export function registerSearch(
             z
               .object({
                 conversation_id: z.string().optional(),
-                conversation_title: z.string().optional(),
+                conversation_title: z.string().nullable().optional(),
                 chunk_text: z.string().optional(),
                 chunk_summary: z.string().optional(),
                 score: z.number().optional(),
@@ -67,6 +67,10 @@ export function registerSearch(
           )
           .describe("Relevant conversation snippets, best match first"),
         total: z.number(),
+        privacy_notice: z.string().optional(),
+        tip: z.string().optional(),
+        notice: z.string().optional(),
+        activation: z.string().optional(),
       },
       annotations: {
         title: "Search memory",

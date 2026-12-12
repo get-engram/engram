@@ -136,6 +136,7 @@ export function registerAppendMessages(
           })
           .optional()
           .describe("Lifetime memory storage for the org (capped tiers only) — memory never expires; it fills up"),
+        tip: z.string().optional(),
         notice: z.string().optional().describe("Heads-up shown when approaching the plan limit"),
         milestone: z.string().optional().describe("One-time notice when lifetime storage crosses a threshold"),
         storage_notice: z.string().optional().describe("Heads-up shown when memory storage is nearly full"),

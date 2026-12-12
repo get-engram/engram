@@ -1,4 +1,9 @@
 import { vi } from "vitest";
+import type { AuthContext } from "../types.js";
+
+export function testReader(organizationId: string): AuthContext {
+  return { organizationId, apiKeyId: "key_reader", tier: "free", scopes: ["read"] };
+}
 
 // Mock D1 result types
 interface D1Result {

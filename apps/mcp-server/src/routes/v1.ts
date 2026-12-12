@@ -34,7 +34,6 @@ import { fireWebhooks } from "../services/webhooks.js";
 import { audit } from "../services/audit.js";
 import { loadContent } from "../services/content-store.js";
 import { hasScope, type Scope } from "../mcp/scopes.js";
-import { canAccessConversation } from "../services/spaces.js";
 import { usageMeter } from "../mcp/usage-messaging.js";
 import {
   MAX_MESSAGES_PER_APPEND,
@@ -210,16 +209,12 @@ v1.get("/conversations/:id", async (c) => {
 
   const result = await getConversation(
     c.env,
-    auth.organizationId,
+    auth,
     conversationId,
     messageLimit,
     messageOffset,
   );
   if (!result) return c.json({ error: "conversation_not_found" }, 404);
-  if (!canAccessConversation(auth, result.conversation as { visibility?: string | null; seat_id?: string | null })) {
-    // Private to another seat — indistinguishable from absent (engram#264).
-    return c.json({ error: "conversation_not_found" }, 404);
-  }
 
   // Strip internal fields and honor the org's privacy setting, exactly
   // like the MCP tool.

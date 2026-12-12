@@ -209,6 +209,82 @@ describe("MCP tool contract — wire field names", () => {
     });
   });
 
+  describe("OAuth connector credential guard", () => {
+    const key = "engram_sk_live_" + "ab-_".repeat(8);
+    const provider = "sk-proj-" + "a".repeat(32);
+    const connector = () => ({ ...auth, apiKeyId: "oauth:client_contract" });
+
+    it("refuses the whole batch on every retry before metering or default memory creation", async () => {
+      const { server, tools } = createCaptureServer();
+      const isolated = createMockEnv(createMockD1());
+      const prepare = vi.spyOn(isolated.DB, "prepare");
+      registerAppendMessages(server, isolated as unknown as Env, connector());
+      const append = tools.get("append_messages")!.handler;
+      for (const secret of [
+        key, provider, "https://user:credential@example.com/",
+        "authorization: Bearer " + "opaque".repeat(5),
+        "eyJ" + "a".repeat(16) + ".bbbbbbbbbbbb.cccccccccccc",
+        "-----BEGIN PRIVATE KEY-----\nsample\n-----END PRIVATE KEY-----",
+      ]) {
+        const batch = { messages: [
+          { role: "user", content: "Keep this project note" },
+          { role: "assistant", content: "Credential follows\n" + secret },
+        ] };
+        const result = await append(batch);
+        const { data, isError } = parseToolResponse(result);
+        expect(isError).toBe(true);
+        expect(data.error).toBe("credential_detected");
+        expect(data.message).toMatch(/nothing was saved.*name.*Vault.*local CLI/i);
+        expect(JSON.stringify(result)).not.toContain(secret);
+        expect(await append(batch)).toEqual(result);
+      }
+      expect(prepare).not.toHaveBeenCalled();
+      expect(isolated.DB.batch).not.toHaveBeenCalled();
+      expect(isolated.DB.exec).not.toHaveBeenCalled();
+      expect(isolated.CONTENT.put).not.toHaveBeenCalled();
+    });
+
+    it("checks conversation fields and nested metadata before any database access", async () => {
+      const { server, tools } = createCaptureServer();
+      const isolated = createMockEnv(createMockD1());
+      const prepare = vi.spyOn(isolated.DB, "prepare");
+      registerCreateConversation(server, isolated as unknown as Env, connector());
+      for (const input of [
+        { title: key }, { agent_id: key }, { tags: ["project", key] },
+        { metadata: { nested: [{ note: "line one\n" + key }] } },
+        { metadata: { [key]: "value" } },
+      ]) {
+        const result = await tools.get("create_conversation")!.handler(input);
+        expect(result.isError).toBe(true);
+        expect(parseToolResponse(result).data.error).toBe("credential_detected");
+        expect(JSON.stringify(result)).not.toContain(key);
+      }
+      expect(prepare).not.toHaveBeenCalled();
+      expect(isolated.DB.batch).not.toHaveBeenCalled();
+      expect(isolated.DB.exec).not.toHaveBeenCalled();
+    });
+
+    it("allows ordinary connector notes and keeps API-key imports on their existing path", async () => {
+      for (const [caller, title, content] of [
+        [connector(), "Use API_TOKEN=staging.token for tests",
+          "Authorization: Bearer $API_TOKEN for test@example.com at postgres://localhost/demo " + "abcd".repeat(10)],
+        [auth, provider, provider],
+      ] as const) {
+        const { server, tools } = createCaptureServer();
+        const context = { ...caller, tier: "enterprise" as const };
+        registerCreateConversation(server, env, context);
+        registerAppendMessages(server, env, context);
+        const created = await tools.get("create_conversation")!.handler({ title });
+        expect(created.isError).toBeFalsy();
+        const saved = await tools.get("append_messages")!.handler({
+          conversation_id: parseToolResponse(created).data.conversation_id,
+          messages: [{ role: "user", content }],
+        });
+        expect(parseToolResponse(saved).data.appended).toBe(1);
+      }
+    });
+  });
+
   describe("search", () => {
     it("returns { results[], total } with snake_case result fields", async () => {
       const { server, tools } = createCaptureServer();

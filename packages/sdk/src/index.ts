@@ -1,6 +1,6 @@
 export { Engram } from "./client.js";
 export { VaultManager } from "./vault-manager.js";
-export { EngramError, AuthenticationError, NotFoundError, TimeoutError } from "./errors.js";
+export { EngramError, AuthenticationError, NotFoundError, TimeoutError, VaultBindingError } from "./errors.js";
 export { generateVaultKey } from "./vault.js";
 export type {
   EngramConfig,

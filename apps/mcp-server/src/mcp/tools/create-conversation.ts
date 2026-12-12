@@ -6,6 +6,7 @@ import { checkConversationLimit } from "../../services/tier.js";
 import { fireWebhooks } from "../../services/webhooks.js";
 import { audit } from "../../services/audit.js";
 import { isExternalOAuthClient } from "../auth-kind.js";
+import { credentialError, hasCredentialInNote } from "../connector-credentials.js";
 import { limitMessage } from "../usage-messaging.js";
 import { hasScope, scopeError } from "../scopes.js";
 import type { Env, AuthContext } from "../../types.js";
@@ -54,13 +55,14 @@ export function registerCreateConversation(
     },
     async (params) => {
       if (!hasScope(auth, "write")) return scopeError("write");
+      const isOAuth = isExternalOAuthClient(auth);
+      if (isOAuth && hasCredentialInNote(params)) return credentialError();
       // Check conversation limit
       const countResult = await getOrgConversationCount(env.DB, auth.organizationId);
       const currentCount = countResult?.count ?? 0;
       const tierCheck = checkConversationLimit(auth.tier, currentCount);
 
       if (!tierCheck.allowed) {
-        const isOAuth = isExternalOAuthClient(auth);
         return {
           content: [
             {

@@ -22,7 +22,8 @@ import { upgrade } from "./commands/upgrade.js";
 import { usage as showUsage } from "./commands/usage.js";
 import { status as showStatus } from "./commands/status.js";
 import { vaultKeygen, vaultSaveKey, vaultStatus, vaultSet, vaultGet, vaultList, vaultDelete } from "./commands/vault.js";
-import { readVaultKey, vaultKeyFileState, vaultKeyFix, VaultKeyUnreadable } from "./vault-key.js";
+import { parseVaultRun, runUsage, runExample, vaultRun } from "./commands/vault-run.js";
+import { isVaultKey, readVaultKey, vaultKeyFileState, vaultKeyFix, VaultKeyUnreadable } from "./vault-key.js";
 import { excludeAdd, excludeRemove, excludeList } from "./commands/exclude.js";
 import { bold, dim, red } from "./output.js";
 import { readStatus, syncErrorSummary, captureErrorSummary, configProblemSummary } from "./daemon/status.js";
@@ -91,6 +92,12 @@ function parseArgs(argv: string[]): {
     }
   }
 
+  // The runner owns its delimiter and everything after it, including
+  // empty arguments, repeated flags and subsequent delimiters.
+  if (command[0] === "vault" && command[1] === "run") {
+    return { command, args: argv.slice(i), flags };
+  }
+
   // Parse remaining as args and flags
   const vaultSet = command[0] === "vault" && command[1] === "set";
   while (i < argv.length) {
@@ -130,7 +137,7 @@ function parseArgs(argv: string[]): {
  * anything is sent, rather than send without it (engram#677). The other
  * commands don't read the key.
  */
-async function getClient(options: { vault?: boolean } = {}): Promise<Engram> {
+async function getClient(options: { vault?: boolean; requireVaultKey?: boolean } = {}): Promise<Engram> {
   // Strict (engram#673): a config.json that can't be read isn't "not
   // authenticated", and ENGRAM_API_KEY isn't sent to the default server in
   // place of the one it names.
@@ -159,6 +166,9 @@ async function getClient(options: { vault?: boolean } = {}): Promise<Engram> {
     }
   }
 
+  if (options.requireVaultKey && (!vaultKey || !isVaultKey(vaultKey))) {
+    throw new Error(`A valid Vault key is required. Run '${engramCommand("vault status")}' to check your setup.`);
+  }
   return new Engram({
     apiKey,
     baseUrl: resolveBaseUrl(config),
@@ -205,7 +215,9 @@ ${bold("COMMANDS")}
     --from-env <VAR>        Read the value from an environment variable
     --stdin                 Read exact UTF-8 text from a pipe or redirected file
     --json                  Print a receipt with the secret name
-  ${bold("vault get")} <name>         Retrieve a named secret ${dim("(decrypted locally)")}
+  ${bold("vault run")} NAME -- cmd   Give a trusted command a secret through its environment
+  ${dim("  " + runExample())}
+  ${bold("vault get")} <name>         Print the decrypted value ${dim("(visible in your terminal)")}
   ${bold("vault list")}               List secret names ${dim("(never shows values)")}
   ${bold("vault list --check")}       Also say which don't decrypt with your vault key
   ${bold("vault delete")} <name>      Delete a named secret permanently
@@ -427,6 +439,26 @@ async function main(): Promise<void> {
       const { problem, fix } = asRootRefusal(cmd);
       console.error(red(problem));
       console.error(dim(fix));
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  // A runner is a transparent wrapper. No banners, daemon startup or
+  // changes to the parent environment, even when the child fails.
+  if (cmd === "vault run") {
+    if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
+      console.log(runUsage());
+      console.log(runExample());
+      console.log("Use a trusted command. It can read and print the secrets. Child output is unfiltered.");
+      return;
+    }
+    try {
+      const request = parseVaultRun(args);
+      const client = await getClient({ vault: true, requireVaultKey: true });
+      process.exitCode = await vaultRun(client, request);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : "Vault run failed.");
       process.exitCode = 1;
     }
     return;

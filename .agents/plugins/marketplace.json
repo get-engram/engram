@@ -1,0 +1,12 @@
+{
+  "name": "get-engram",
+  "interface": { "displayName": "Engram AI Inc" },
+  "plugins": [
+    {
+      "name": "engram",
+      "source": { "source": "local", "path": "./plugins/engram-codex" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}

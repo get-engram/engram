@@ -1,0 +1,4 @@
+interface:
+  display_name: "Resume a project"
+  short_description: "Check Engram history against the current branch."
+  default_prompt: "Use $resume-project. Show me where this repo left off and what has changed."

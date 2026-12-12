@@ -1,0 +1,30 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "engram",
+  "version": "0.1.0",
+  "description": "Find prior decisions for this repository, save a handoff for your next Codex session, and work with Vault names.",
+  "author": { "name": "Engram AI Inc", "url": "https://getengram.app" },
+  "homepage": "https://getengram.app/docs/guides/codex",
+  "repository": "https://github.com/get-engram/engram",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Engram for Codex",
+        "developerName": "Engram AI Inc",
+        "shortDescription": "Pick up where you left off in a repo",
+        "longDescription": "Recall decisions and unfinished work, check them against the current branch, and save a concise handoff when you ask. Learn how to refer to credentials by name while keeping values out of chat.",
+        "category": "Developer Tools",
+        "websiteURL": "https://getengram.app",
+        "privacyPolicyURL": "https://getengram.app/privacy",
+        "termsOfServiceURL": "https://getengram.app/terms",
+        "logo": "./assets/logo.png",
+        "composerIcon": "./assets/logo.png",
+        "defaultPrompt": [
+          "Where did we leave off in this repository? Check Engram against the current branch.",
+          "Save an Engram handoff with the decision, what passed, and what remains.",
+          "Show me how to check Engram Vault locally without printing any values."
+        ]
+      }
+    }
+  }
+}

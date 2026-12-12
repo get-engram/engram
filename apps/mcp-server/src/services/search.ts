@@ -17,16 +17,53 @@ const MAX_SNIPPET_CHARS = 5000;
 const DEFAULT_MIN_SCORE = 0.3;
 const TRUNCATION_MARKER = "\n...[truncated]";
 
-/** True for Engram-seeded system conversations (the welcome note) — identified
- *  by metadata {"system":true}. These are not the user's memory and are
- *  excluded from search results. Exported for testing. */
-export function isSystemConversation(metadata: string | null | undefined): boolean {
-  if (!metadata) return false;
+type ConversationMetadata = Record<string, unknown>;
+
+function parseMetadata(raw: string | null | undefined): ConversationMetadata | undefined {
+  if (!raw) return;
   try {
-    return (JSON.parse(metadata) as { system?: boolean }).system === true;
+    const value: unknown = JSON.parse(raw);
+    if (value && typeof value === "object" && !Array.isArray(value)) return value as ConversationMetadata;
   } catch {
-    return false;
+    // Old or malformed metadata still permits the original title search.
   }
+}
+
+/** The seeded welcome note is excluded from search results. */
+export function isSystemConversation(metadata: string | ConversationMetadata | null | undefined): boolean {
+  const parsed = typeof metadata === "string" ? parseMetadata(metadata) : metadata;
+  return parsed?.system === true;
+}
+
+// A Worker can receive captures from either OS. Keep POSIX paths case-sensitive
+// and fold drive and UNC paths regardless of the separator used in the query.
+function absoluteDirectory(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.includes("\0")) return;
+  const windows = /^(?:[a-z]:[\\/]|\\\\|\/\/)/i.test(value);
+  if (!windows && !value.startsWith("/")) return;
+  const path = windows ? value.replaceAll("\\", "/").toLowerCase() : value;
+  let end = path.length;
+  while (end > 1 && path[end - 1] === "/") end--;
+  return path.slice(0, end);
+}
+
+function projectMatcher(project: string) {
+  const prefix = project.toLowerCase();
+  const directory = absoluteDirectory(project);
+  return (title: string | null, metadata: ConversationMetadata | undefined): boolean => {
+    // The daemon can title a session "/work/atlas (date)" (engram#855).
+    // Only use structured capture data for folder matches. A path mentioned
+    // in an ordinary conversation's title or metadata isn't a capture.
+    if (metadata?.capturedBy === "engram-daemon") {
+      const cwd = absoluteDirectory(metadata.cwd) ?? absoluteDirectory(metadata.projectDir);
+      if (cwd) {
+        // A full path selects one checkout. A prefix would include atlas-ui.
+        if (directory) return cwd === directory;
+        if (cwd.slice(cwd.lastIndexOf("/") + 1).toLowerCase() === prefix) return true;
+      }
+    }
+    return title?.toLowerCase().startsWith(prefix) ?? false;
+  };
 }
 
 // Ranking (engram#215, retuned against the relevance benchmark in engram#758:
@@ -198,8 +235,8 @@ export async function searchConversations(
     MAX_SNIPPET_CHARS
   );
 
-  // Over-fetch for post-processing headroom. Tag and project filters run
-  // after ranking and discard most candidates, so they get a wider pool.
+  // Tag and project filters can discard most of the retrieved candidates,
+  // so they get a wider pool.
   const fetchK = candidatePoolSize(limit, !!project || (tags?.length ?? 0) > 0);
 
   const filter: VectorizeVectorMetadataFilter = { organization_id: organizationId };
@@ -301,10 +338,11 @@ export async function searchConversations(
   }
 
   // Hydrate conversation title + tags
+  const matchesProject = project ? projectMatcher(project) : undefined;
   const uniqueConvIds = [...new Set([...chunkMap.values()].map((c) => c.conversation_id))];
   const convMeta = new Map<
     string,
-    { title: string; tags: string[]; updatedAt: string | null }
+    { title: string; tags: string[]; updatedAt: string | null; matchesProject: boolean }
   >();
   // Conversations the caller may NOT see (engram#264). Kept as an explicit
   // set for the log line and the test, even though a blocked conversation
@@ -340,7 +378,8 @@ export async function searchConversations(
       // activation moment. Exclude system conversations from ranked results; a
       // user with no real memories now gets a clean empty result (which triggers
       // searchEmptyTip) instead. (engram activation, 2026-09)
-      if (isSystemConversation(row.metadata)) {
+      const metadata = parseMetadata(row.metadata);
+      if (isSystemConversation(metadata)) {
         blockedConvIds.add(row.id);
         continue;
       }
@@ -348,6 +387,7 @@ export async function searchConversations(
         title: row.title,
         tags: row.tags ? JSON.parse(row.tags) : [],
         updatedAt: row.updated_at ?? null,
+        matchesProject: matchesProject?.(row.title, metadata) ?? true,
       });
     }
   }
@@ -387,7 +427,7 @@ export async function searchConversations(
     const chunk = chunkMap.get(chunkId);
     if (!visible(chunk)) continue;
     const meta = convMeta.get(chunk.conversation_id);
-    if (!meta) continue;
+    if (!meta?.matchesProject) continue;
     const boosted =
       (rawScore / RRF_MAX) *
       recencyMultiplier(meta.updatedAt) *
@@ -421,17 +461,6 @@ export async function searchConversations(
     results = results.filter((r) => {
       if (!r.tags) return false;
       return tags.every((t) => r.tags!.includes(t));
-    });
-  }
-
-  // Filter by project — matches conversation titles that start with the
-  // project name (case-insensitive). This eliminates cross-project noise
-  // when the caller knows which project they care about.
-  if (project) {
-    const prefix = project.toLowerCase();
-    results = results.filter((r) => {
-      if (!r.conversation_title) return false;
-      return r.conversation_title.toLowerCase().startsWith(prefix);
     });
   }
 

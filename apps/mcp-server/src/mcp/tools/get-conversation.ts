@@ -3,7 +3,6 @@ import { z } from "zod";
 import { getConversation } from "../../services/conversation.js";
 import { audit } from "../../services/audit.js";
 import { loadPrivacy, PRIVACY_BODIES_NOTICE } from "../../services/privacy.js";
-import { canAccessConversation } from "../../services/spaces.js";
 import { hasScope, scopeError } from "../scopes.js";
 import { attachmentsByMessage } from "../../services/attachments.js";
 import type { Env, AuthContext } from "../../types.js";
@@ -37,6 +36,7 @@ export function registerGetConversation(
         .describe("Message offset for pagination"),
       },
       outputSchema: {
+        privacy_notice: z.string().optional(),
         conversation: z
           .object({
             id: z.string().optional(),
@@ -76,16 +76,13 @@ export function registerGetConversation(
 
       const result = await getConversation(
         env,
-        auth.organizationId,
+        auth,
         params.conversation_id,
         params.message_limit,
         params.message_offset
       );
 
-      if (
-        !result ||
-        !canAccessConversation(auth, result.conversation as { visibility?: string | null; seat_id?: string | null })
-      ) {
+      if (!result) {
         // Private to another seat is indistinguishable from absent (engram#264).
         return {
           content: [

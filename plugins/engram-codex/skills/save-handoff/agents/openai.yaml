@@ -1,0 +1,4 @@
+interface:
+  display_name: "Save a handoff"
+  short_description: "Save one project decision and the next step."
+  default_prompt: "Use $save-handoff. Save a private Engram handoff for this branch."

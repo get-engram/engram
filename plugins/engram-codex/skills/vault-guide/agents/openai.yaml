@@ -1,0 +1,4 @@
+interface:
+  display_name: "Vault guide"
+  short_description: "Check a Vault entry without printing its value."
+  default_prompt: "Use $vault-guide. Show me how to check a Vault entry in my own terminal."

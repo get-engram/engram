@@ -510,14 +510,17 @@ export async function appendMessages(
 
 export async function getConversation(
   env: Env,
-  organizationId: string,
+  viewer: AuthContext,
   conversationId: string,
   messageLimit: number,
   messageOffset: number
 ): Promise<{ conversation: Conversation; messages: Message[] } | null> {
+  const { organizationId } = viewer;
   const orgDb = await dbFor(env, organizationId);
   const conv = await getConversationById(orgDb, conversationId, organizationId);
-  if (!conv) return null;
+  // Check the stored seat and visibility before projecting the public fields
+  // or loading message bodies. Both MCP and REST treat a denial as absent.
+  if (!conv || !canAccessConversation(viewer, conv)) return null;
 
   const raw = conv as Record<string, unknown>;
   const conversation: Conversation = {

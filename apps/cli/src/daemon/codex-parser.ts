@@ -189,7 +189,8 @@ export class CodexParser implements LineParser {
       return true;
     }
     if (data.type === "turn_context") {
-      if (p.cwd) state.cwd = p.cwd;
+      // A copied parent turn must not change the subagent's project or path exclusions.
+      if (p.cwd && !inherited(data, state)) state.cwd = p.cwd;
       return true;
     }
     return false;

@@ -675,6 +675,26 @@ describe("an opted-out or excluded session next to a live one (via the Syncer)",
     expect(queued(db, UUID_A)).toEqual(["a1", "a2"]);
     expect(queued(db, UUID_B)).toEqual([]);
   });
+
+  it("Codex: a copied parent turn cannot override a subagent's folder exclusion", () => {
+    const db = openDb();
+    const sub = codexPath(UUID_SUB);
+    const { read } = syncerWatcher(db, "codex");
+    append(
+      sub,
+      {
+        ordinal: 0,
+        ...xMeta({ id: UUID_SUB, session_id: UUID_A, cwd: "/excluded/sub", subagent_history_start_ordinal: 3 }),
+      },
+      { ordinal: 1, ...xMeta({ id: UUID_A, cwd: "/work/parent" }) },
+      { ordinal: 2, ...xTurn("/work/parent") },
+      { ordinal: 3, ...xUser("private task") },
+      { ordinal: 4, ...xTurn("/work/allowed") },
+      { ordinal: 5, ...xAsst("public answer") },
+    );
+    read(sub);
+    expect(queued(db, UUID_A)).toEqual(["public answer"]);
+  });
 });
 
 describe("readLines", () => {

@@ -49,6 +49,8 @@ export function registerListConversations(
             })
             .loose(),
         ),
+        activation: z.string().optional(),
+        privacy_notice: z.string().optional(),
         total: z.number(),
         limit: z.number().optional(),
         offset: z.number().optional(),

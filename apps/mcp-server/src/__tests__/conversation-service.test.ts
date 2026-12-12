@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll } from "vitest";
-import { createMockD1, createMockEnv } from "./helpers.js";
+import { createMockD1, createMockEnv, testReader } from "./helpers.js";
 import {
   createConversation,
   getConversation,
@@ -32,14 +32,14 @@ describe("Conversation service", () => {
 
   describe("getConversation", () => {
     it("returns null for non-existent conversation", async () => {
-      const result = await getConversation(env, "org_svc", "conv_fake", 100, 0);
+      const result = await getConversation(env, testReader("org_svc"), "conv_fake", 100, 0);
       expect(result).toBeNull();
     });
 
     it("returns conversation with messages", async () => {
       // Create via the service to populate the mock
       const convId = await createConversation(db, "org_svc", "Get Test");
-      const result = await getConversation(env, "org_svc", convId, 100, 0);
+      const result = await getConversation(env, testReader("org_svc"), convId, 100, 0);
       expect(result).not.toBeNull();
       expect(result!.conversation.id).toBe(convId);
     });

@@ -30,6 +30,17 @@ Engram is in ChatGPT's Plugin directory. Open the directory in ChatGPT, search f
 
 Sign in to the same Engram account in ChatGPT and in Claude and they share one memory: what you saved from one, the other can find.
 
+### Codex
+
+```sh
+codex plugin marketplace add get-engram/engram
+codex plugin add engram@get-engram
+```
+
+Sign in to Engram when prompted, or run `codex mcp login engram`. In a new session, ask “Where did we leave off in this repo? Compare our Engram handoff with the current branch.”
+
+The [Codex plugin](plugins/engram-codex) includes project recall, handoffs on request and a Vault guide. If you already use Engram over MCP, see the [connection guide](https://getengram.app/docs/guides/codex) before adding a second connection.
+
 ### Claude Code
 
 ```

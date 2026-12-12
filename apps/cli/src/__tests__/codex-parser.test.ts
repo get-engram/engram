@@ -126,6 +126,26 @@ describe("a subagent's copy of its parent's history (engram#583)", () => {
     ]);
   });
 
+  it.each(["processLine", "restoreLine"] as const)(
+    "%s keeps the subagent's cwd through copied parent turns until its own turn changes it",
+    (read) => {
+      const out: SessionMeta[] = [];
+      const parser = new CodexParser((_id, meta) => out.push(meta));
+      const parentTurn = numbered(2, { type: "turn_context", payload: { cwd: "/work/parent" } });
+      for (const record of [...heads(3), parentTurn]) {
+        parser[read](JSON.stringify(record), SUB_PATH, 0);
+      }
+      const line = (record: object) => parser.processLine(JSON.stringify(record), SUB_PATH, 0);
+      line(numbered(3, userMsg("delegated task")));
+      line(numbered(4, { type: "turn_context", payload: { cwd: "/work/moved" } }));
+      line(numbered(5, asstMsg("done")));
+      expect(out.map((m) => [m.sessionId, m.cwd, m.projectDir])).toEqual([
+        [ROOT, "/work/proj", "/work/proj"],
+        [ROOT, "/work/moved", "/work/moved"],
+      ]);
+    },
+  );
+
   it("goes by its own session_meta's boundary, not the one in its parent's, copied in after it", () => {
     // A subagent of a subagent: the session_meta copied in is its parent's,
     // with the boundary that counts in the parent's own file, before or
@@ -155,12 +175,14 @@ describe("a subagent's copy of its parent's history (engram#583)", () => {
       [
         { type: "session_meta", payload: { id: SUB, session_id: ROOT, cwd: "/work/proj" } },
         { type: "session_meta", payload: { id: ROOT, cwd: "/work/proj" } },
+        { type: "turn_context", payload: { cwd: "/work/moved" } },
         userMsg("parent's question"),
         userMsg("the subagent's task"),
       ],
       SUB_PATH,
     );
     expect(texts(out)).toEqual(["parent's question", "the subagent's task"]);
+    expect(out.map((o) => o.meta.cwd)).toEqual(["/work/moved", "/work/moved"]);
   });
 
   it("keeps a message with no number, or one that isn't a number, wherever it is", () => {

@@ -50,6 +50,7 @@ export function registerMemoryStatus(
           })
           .optional()
           .describe("Images and files kept byte for byte (paid plans)"),
+        activation: z.string().optional(),
         note: z.string(),
       },
       annotations: {

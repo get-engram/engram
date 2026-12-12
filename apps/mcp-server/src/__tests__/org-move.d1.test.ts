@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { Hono } from "hono";
+import { testReader } from "./helpers.js";
 import { Miniflare } from "miniflare";
 import { clearChunkTexts, ftsRowid, orgFtsToken } from "@getengram/db";
 import { admin } from "../routes/admin.js";
@@ -184,15 +185,15 @@ describe("moving an organization to a shard (engram#394), against real SQLite", 
 
     await startMove(env, "org_a", "SHARD_A");
     // The copy runs while the organization keeps working.
-    expect((await getConversation(env, "org_a", conv, 50, 0))?.messages).toHaveLength(5);
+    expect((await getConversation(env, testReader("org_a"), conv, 50, 0))?.messages).toHaveLength(5);
     expect(await copyAll("org_a")).toBe(0);
     expect(await copyAll("org_a")).toBe(0); // a second pass changes nothing
     await expect(finishMove(env, "org_a")).rejects.toThrow(/pause it/);
 
     await pauseMove(env, "org_a");
-    await expect(getConversation(env, "org_a", conv, 50, 0)).rejects.toBeInstanceOf(OrgMovingError);
+    await expect(getConversation(env, testReader("org_a"), conv, 50, 0)).rejects.toBeInstanceOf(OrgMovingError);
     // Everyone else carries on.
-    expect((await getConversation(env, "org_stays", "conv_org_stays", 50, 0))?.messages).toHaveLength(2);
+    expect((await getConversation(env, testReader("org_stays"), "conv_org_stays", 50, 0))?.messages).toHaveLength(2);
     const v = await verifyMove(await currentMove(env, "org_a"));
     expect(v.problems).toEqual([]);
     expect(v.tables.messages).toEqual({ source: 5, target: 5 });
@@ -200,7 +201,7 @@ describe("moving an organization to a shard (engram#394), against real SQLite", 
 
     const done = await finishMove(env, "org_a");
     expect(done.home).toBe("SHARD_A");
-    const read = await getConversation(env, "org_a", conv, 50, 0);
+    const read = await getConversation(env, testReader("org_a"), conv, 50, 0);
     expect(read?.messages.map((m) => m.content)).toEqual(
       [1, 2, 3, 4, 5].map((i) => `message ${i} about the lighthouse`),
     );
@@ -345,7 +346,7 @@ describe("moving an organization to a shard (engram#394), against real SQLite", 
     expect(r.dropped).toBeGreaterThan(0);
     for (const table of MOVED_TABLES) expect(await count(shard, table, "org_back")).toBe(0);
     expect(await keyword(shard, "harbour")).toEqual([]);
-    expect((await getConversation(env, "org_back", conv, 50, 0))?.messages).toHaveLength(2);
+    expect((await getConversation(env, testReader("org_back"), conv, 50, 0))?.messages).toHaveLength(2);
     // And it can be moved again from scratch.
     await startMove(env, "org_back", "SHARD_A");
     await copyAll("org_back");
@@ -401,8 +402,8 @@ describe("moving an organization to a shard (engram#394), against real SQLite", 
       (await main.prepare("SELECT COUNT(*) AS n FROM chunks_fts_v2").first<{ n: number }>())?.n,
     ).toBe(2);
     // The shard copy, and the organization that stayed, are untouched.
-    expect((await getConversation(env, "org_old", conv, 50, 0))?.messages).toHaveLength(4);
-    expect((await getConversation(env, "org_stays", "conv_org_stays", 50, 0))?.messages).toHaveLength(2);
+    expect((await getConversation(env, testReader("org_old"), conv, 50, 0))?.messages).toHaveLength(4);
+    expect((await getConversation(env, testReader("org_stays"), "conv_org_stays", 50, 0))?.messages).toHaveLength(2);
     await expect(dropOldCopy(env, "org_old", later)).rejects.toThrow(/no old copy/);
     await expect(dropOldCopy(env, "org_stays", later)).rejects.toThrow(/no old copy/);
   });

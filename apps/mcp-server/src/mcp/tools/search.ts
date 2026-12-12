@@ -45,7 +45,7 @@ export function registerSearch(
       project: z
         .string()
         .optional()
-        .describe("Filter by project name (matches conversation title prefix, case-insensitive). Use to avoid cross-project noise."),
+        .describe("Matches a title prefix or the exact folder name of an automatically captured session, ignoring case. An absolute path selects the exact captured directory, with case preserved on POSIX."),
       },
       outputSchema: {
         results: z

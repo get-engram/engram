@@ -305,6 +305,20 @@ describe("ranking, end to end (engram#758)", () => {
     expect(lastTopK).toBe(30);
   });
 
+  it("finds a renamed daemon capture by folder from a keyword-only hit (#855)", async () => {
+    matches = [];
+    await addConversation("conv_capture", "Renamed", 0, "[user]: zzprojectword");
+    await db
+      .prepare("UPDATE conversations SET metadata = ? WHERE id = ?")
+      .bind(JSON.stringify({ capturedBy: "engram-daemon", cwd: "/work/atlas" }), "conv_capture")
+      .run();
+    const rows = await searchConversations(
+      env as unknown as SearchEnv, ORG, "zzprojectword", 5, undefined, undefined, undefined, undefined, true, "atlas",
+    );
+    expect(rows.map((row) => row.conversation_id)).toEqual(["conv_capture"]);
+    expect(JSON.stringify(rows)).not.toContain("/work/atlas");
+  });
+
   it("looks up a hundred conversations without passing D1's bound-value limit", async () => {
     const semantic: { id: string; score: number }[] = [];
     for (let i = 0; i < 50; i++) {

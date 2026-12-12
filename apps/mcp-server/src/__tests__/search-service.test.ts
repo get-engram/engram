@@ -351,3 +351,83 @@ describe("search project filtering", () => {
     expect(results.length).toBe(0);
   });
 });
+
+describe("project recall for daemon captures (#855)", () => {
+  const org = "org_captures";
+  const db = createMockD1();
+  const env = createMockEnv(db);
+  const matches: { id: string; score: number }[] = [];
+  const capture = (cwd: string) => JSON.stringify({ capturedBy: "engram-daemon", host: "codex", cwd });
+
+  async function seed(
+    id: string,
+    title: string,
+    metadata: string,
+    opts: { org?: string; seat?: string; tags?: string[] } = {},
+  ) {
+    await db.prepare(
+      "INSERT INTO conversations (id, organization_id, title, tags, metadata, visibility, seat_id) VALUES (?,?,?,?,?,?,?)"
+    ).bind(id, opts.org ?? org, title, JSON.stringify(opts.tags ?? []), metadata,
+      opts.seat ? "private" : "shared", opts.seat ?? null).run();
+    await db.prepare(
+      "INSERT INTO conversation_chunks (id, conversation_id, organization_id, chunk_text, start_sequence, end_sequence, vectorize_id) VALUES (?,?,?,?,?,?,?)"
+    ).bind("chk_" + id, id, opts.org ?? org, "[user]: deploy " + id, 1, 2, "vec_" + id).run();
+    // Deliberately return even out-of-org and other-seat vector hits.
+    matches.push({ id: "vec_" + id, score: 0.95 });
+  }
+
+  beforeAll(async () => {
+    await seed("posix", "/work/atlas (date)", capture("/work/atlas/"), { tags: ["codex", "auto-capture"] });
+    await seed("sibling", "/work/atlas-ui (date)", capture("/work/atlas-ui"));
+    await seed("nested", "/work/atlas/docs (date)", capture("/work/atlas/docs"));
+    await seed("drive", "Renamed", capture("C:\\work\\ATLAS\\"), { tags: ["codex"] });
+    await seed("unc", "Renamed", capture("\\\\share\\work\\atlas"));
+    await seed("fallback", "Renamed", JSON.stringify({ capturedBy: "engram-daemon", projectDir: "/other/atlas" }));
+    await seed("ordinary", "Release", JSON.stringify({ cwd: "/work/atlas", projectDir: "/work/atlas" }));
+    await seed("legacy", "Atlas release", "{invalid");
+    await seed("invalid", "Unrelated", JSON.stringify({ capturedBy: "engram-daemon", cwd: ["/work/atlas"] }));
+    await seed("relative", "Unrelated", capture("work/atlas"));
+    await seed("system", "Atlas", JSON.stringify({ system: true, capturedBy: "engram-daemon", cwd: "/work/atlas" }));
+    await seed("private", "Renamed", capture("/work/atlas"), { seat: "seat_owner" });
+    await seed("foreign", "Renamed", capture("/work/atlas"), { org: "org_other" });
+    (env.VECTORIZE as unknown as Record<string, unknown>).query = vi.fn(async () => ({
+      count: matches.length,
+      matches,
+    }));
+  });
+
+  async function find(project: string, tags?: string[], seat?: string) {
+    const rows = await searchConversations(
+      env as unknown as Parameters<typeof searchConversations>[0],
+      org, "deploy", 20, undefined, tags, undefined, 0, true, project, seat,
+    );
+    return rows.map((row) => row.conversation_id).sort();
+  }
+
+  it("combines exact folder names with legacy title prefixes, ignoring case", async () => {
+    expect(await find("AtLaS")).toEqual(["drive", "fallback", "legacy", "posix", "unc"]);
+    expect(await find("Atl")).toEqual(["legacy"]);
+  });
+
+  it("an absolute POSIX path selects this checkout, excluding siblings and subdirectories", async () => {
+    expect(await find("/work/atlas")).toEqual(["posix"]);
+    expect(await find("/work/atlas/")).toEqual(["posix"]);
+    expect(await find("/WORK/atlas")).toEqual([]);
+  });
+
+  it("normalizes Windows drive and UNC paths with either separator", async () => {
+    expect(await find("c:/work/atlas")).toEqual(["drive"]);
+    expect(await find("C:\\WORK\\atlas\\")).toEqual(["drive"]);
+    expect(await find("//SHARE/work/Atlas/")).toEqual(["unc"]);
+  });
+
+  it("keeps organization, seat and system exclusions in effect", async () => {
+    expect(await find("/work/atlas", undefined, "seat_other")).toEqual(["posix"]);
+    expect(await find("/work/atlas", undefined, "seat_owner")).toEqual(["posix", "private"]);
+  });
+
+  it("requires every requested tag as well as the folder match", async () => {
+    expect(await find("atlas", ["codex", "auto-capture"])).toEqual(["posix"]);
+    expect(await find("docs", ["codex"])).toEqual([]);
+  });
+});

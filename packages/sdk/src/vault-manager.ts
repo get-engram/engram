@@ -9,7 +9,7 @@
  */
 
 import { McpTransport } from "./transport.js";
-import { EngramError } from "./errors.js";
+import { EngramError, NotFoundError, VaultBindingError } from "./errors.js";
 import type { VaultConfig } from "./vault.js";
 import type { NamedSecretMetadata } from "./types.js";
 
@@ -142,8 +142,56 @@ export class VaultManager {
       return null;
     }
 
+    if (data.name !== name) {
+      throw new EngramError("The Vault returned a different secret than requested.");
+    }
     const key = await importKey(this.vaultConfig.encryptionKey);
     return decrypt(key, data.encrypted_value, data.iv);
+  }
+
+  /**
+   * Resolve a mapping of environment variable → Vault name locally.
+   * This returns plaintext. Pass it only to a trusted consumer. It neither
+   * reads the caller's environment nor modifies it.
+   */
+  async environment(bindings: Readonly<Record<string, string>>): Promise<Record<string, string>> {
+    const entries = Object.entries(bindings);
+    if (!entries.length) throw new VaultBindingError("Specify at least one Vault name.");
+    const targets = new Set<string>();
+    // Validate the entire request before fetching anything. Environment
+    // variable names are case insensitive on Windows.
+    for (const [variable, name] of entries) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(variable)) {
+        throw new VaultBindingError("Use ENV_NAME=vault.name for names containing dots or hyphens.");
+      }
+      const upper = variable.toUpperCase();
+      if (/^(?:ENGRAM_(?:API|VAULT)_KEY|PATH|NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_.*|BASH_ENV|ENV|__PROTO__)$/.test(upper)) {
+        throw new VaultBindingError("Choose a credential variable instead of a reserved environment name.");
+      }
+      if (targets.has(upper)) throw new VaultBindingError("Specify each environment variable only once.");
+      targets.add(upper);
+      if (typeof name !== "string" || !/^[A-Za-z_][A-Za-z0-9_.-]{0,254}$/.test(name)) {
+        throw new VaultBindingError("Expected a Vault name of up to 255 letters, digits, underscores, dots or hyphens.");
+      }
+    }
+
+    const resolved = new Map<string, string>();
+    const result: Record<string, string> = Object.create(null);
+    for (const [variable, name] of entries) {
+      // Reuse a single read for aliases, including if a value rotates mid-run.
+      let value = resolved.get(name);
+      if (value === undefined) {
+        const secret = await this.get(name);
+        if (secret === null) throw new NotFoundError(`No Vault secret found for ${variable}.`);
+        if (!secret || secret.includes("\0")) {
+          throw new VaultBindingError(`${variable} needs a nonempty text value without NUL characters.`);
+        }
+        value = secret;
+        resolved.set(name, value);
+      }
+      result[variable] = value;
+    }
+    return result;
   }
 
   /**

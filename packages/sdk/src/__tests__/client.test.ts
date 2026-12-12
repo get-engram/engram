@@ -171,6 +171,42 @@ describe("Engram SDK", () => {
       expect(await engram.vault.get(name)).toBe(value);
     });
 
+    it("loads only selected values, reading each once even with aliases", async () => {
+      const name = "staging.token";
+      const value = "\uFEFFtest\nsecond line\n";
+      mockFetch.mockResolvedValueOnce(sseResponse({ stored: true, name }));
+      await engram.vault.set(name, value);
+      const sealed = JSON.parse(mockFetch.mock.calls[0][1].body).params.arguments;
+      mockFetch.mockResolvedValueOnce(sseResponse(sealed));
+      const env = await engram.vault.environment({ TOKEN: name, API_TOKEN: name });
+      expect(env).toEqual({ TOKEN: value, API_TOKEN: value });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(mockFetch.mock.calls[1][1].body).params).toEqual({
+        name: "vault_get", arguments: { name },
+      });
+      mockFetch.mockResolvedValueOnce(sseResponse({ ...sealed, name: "wrong.name" }));
+      await expect(engram.vault.environment({ TOKEN: name })).rejects.toThrow("different secret");
+    });
+
+    it("rejects invalid mappings before reading any secrets", async () => {
+      for (const bad of [
+        {}, { A: "valid", "bad-key": "secret" }, { A: "one", a: "two" }, { A: "!" },
+        { NODE_OPTIONS: "key" }, { Path: "key" }, { ENGRAM_API_KEY: "key" },
+        { engram_vault_key: "key" }, { TOKEN: "a".repeat(256) },
+      ]) {
+        await expect(engram.vault.environment(bad as Record<string, string>)).rejects.toMatchObject({ code: "vault_binding" });
+      }
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it.each(["", "before\0after"])("refuses values invalid for the runner", async (value) => {
+      mockFetch.mockResolvedValueOnce(sseResponse({ stored: true, name: "TOKEN" }));
+      await engram.vault.set("TOKEN", value);
+      const sealed = JSON.parse(mockFetch.mock.calls[0][1].body).params.arguments;
+      mockFetch.mockResolvedValueOnce(sseResponse(sealed));
+      await expect(engram.vault.environment({ TOKEN: "TOKEN" })).rejects.toMatchObject({ code: "vault_binding" });
+    });
+
     it.each([{}, { stored: false }, { stored: true, name: "OTHER" }])(
       "requires confirmation for the requested name",
       async (receipt) => {

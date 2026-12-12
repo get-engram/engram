@@ -121,7 +121,18 @@ Connections that use an API key also get the secrets vault tools (`resolve_vault
 - **REST API** — `https://mcp.getengram.app/api/v1`, authenticated with an API key from your dashboard (Pro and Team plans). See the [API reference](https://getengram.app/docs/api-reference).
 - **CLI** — `brew install get-engram/engram/engram` or `npm install -g @getengram/cli`. Store, search, and import from a terminal. See the [CLI reference](https://getengram.app/docs/cli).
 - **TypeScript SDK** — `npm install @getengram/sdk`. See the [SDK reference](https://getengram.app/docs/sdk).
-- **Secrets vault** — a separate store for passwords and API keys. Values are encrypted on your machine before upload, so the server never sees them. See [docs/vault.md](docs/vault.md).
+- **[Vault](https://getengram.app/vault)** — store encrypted credentials separately from conversation memory and pass them to a trusted command by name.
+
+### Run a command with Vault
+
+With CLI 0.8.0 or later, a coding agent can run your tests without asking you to paste a database URL into chat. Once you've [set up Vault](https://getengram.app/docs/vault), save the value from a variable you already have in your terminal.
+
+```bash
+engram vault set DATABASE_URL --from-env APP_DATABASE_URL --json
+engram vault run DATABASE_URL -- npm test
+```
+
+The CLI encrypts the value locally before upload and decrypts it into the test process's environment. The command and its subprocesses can read or print it, so review the code before running it. ChatGPT and other OAuth memory connectors have no Vault tools. See the [developer guide](docs/vault.md) for SDK examples and capture behavior.
 
 ## Architecture
 

@@ -507,7 +507,7 @@ export async function vaultList(
 
   if (secrets.length === 0) {
     console.log(dim("No secrets stored."));
-    console.log(dim(`Run '${engramCommand("vault set <NAME> <value>")}' to store one.`));
+    console.log(dim(`Run '${engramCommand("vault set <NAME> --from-env <VARIABLE>")}' to store one.`));
     return;
   }
 

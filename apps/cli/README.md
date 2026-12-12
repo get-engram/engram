@@ -14,20 +14,47 @@ npx @getengram/cli search "your query"
 
 ## Setup
 
-```bash
-# Authenticate
-engram auth login engram_sk_live_YOUR_API_KEY
+For an existing account, run `engram login`. To create a free account, run `engram signup`. Interactive sign-in and many CLI commands can start background capture of coding sessions. To try Vault alone, set `ENGRAM_NO_AUTOCAPTURE=1` **before** signing in and keep it set in that shell. It leaves a running daemon alone.
 
-# Or use environment variable
-export ENGRAM_API_KEY=engram_sk_live_YOUR_API_KEY
+```bash
+export ENGRAM_NO_AUTOCAPTURE=1
+engram login
 ```
+
+For automation, inject `ENGRAM_API_KEY` through your environment.
+
+## Try Vault
+
+Pass a saved secret to one trusted command by name. For a new Vault on CLI 0.8.0 or later, run these commands in a POSIX shell. If you've used Vault before, restore your original key and choose an unused name. Saving to an existing name replaces its value.
+
+```bash
+# Only for a new Vault. Back up ~/.engram/vault-key securely.
+engram vault keygen --save
+
+printf '%s' 'demo-only' | engram vault set ENGRAM_DEMO --stdin --json
+engram vault run ENGRAM_DEMO -- node -e 'if (!process.env.ENGRAM_DEMO) process.exit(1); console.log("Secret available")'
+```
+
+The first command saves a local encryption key. Engram can't recover a lost key. The write returns `{"stored":true,"name":"ENGRAM_DEMO"}` and the test prints `Secret available`. You can remove the sample with `engram vault delete ENGRAM_DEMO`.
+
+For a real application, save values from variables your environment already supplies. The CLI encrypts them before upload. Use `ENV_NAME=vault.name` to map a saved name to the variable your app expects.
+
+```bash
+engram vault set DATABASE_URL --from-env APP_DATABASE_URL --json
+engram vault set staging.token --from-env STAGING_TOKEN --json
+engram vault run DATABASE_URL API_TOKEN=staging.token -- npm test
+```
+
+The CLI reads only the requested Vault entries and leaves the parent shell unchanged. The command inherits the rest of your environment except `ENGRAM_API_KEY` and `ENGRAM_VAULT_KEY`. It and its subprocesses can still read or print credentials. Review the executable and scripts first. Engram passes their output through unchanged.
+
+Use `engram vault list --check` to check decryption without showing values. `engram vault get` prints plaintext, including with `--json`. ChatGPT and other OAuth memory connectors have no Vault tools. [Read the Vault guide](https://getengram.app/docs/vault).
 
 ## Commands
 
 ### Authentication
 
 ```bash
-engram auth login <key>    # Save API key
+engram login               # Sign in and save an API key
 engram auth logout         # Remove credentials
 engram auth status         # Show auth status
 ```
@@ -86,7 +113,7 @@ engram search "production issues" --tags prod,api
 
 ### Output Formats
 
-Every command supports `--json` for machine-readable output:
+Use `--json` for machine-readable results on commands that support it.
 
 ```bash
 engram conversations list --json
@@ -95,13 +122,15 @@ engram search "deploy" --json | jq '.results[0].score'
 
 ## Configuration
 
-Credentials are stored in `~/.engram/config.json`, with the folders excluded from capture. If the file is there but can't be read, capture waits and commands that would save it stop, rather than lose your key and exclusions; `engram status` says why.
+The CLI keeps your API key and capture exclusions in `~/.engram/config.json`. If the file exists but can't be read, capture and commands that would update it pause. Run `engram status` for details.
 
 ### Environment Variables
 
 | Variable | Description |
 |----------|-------------|
 | `ENGRAM_API_KEY` | API key (overrides saved config) |
+| `ENGRAM_VAULT_KEY` | Base64-encoded 32-byte Vault key. Overrides `~/.engram/vault-key`. |
+| `ENGRAM_NO_AUTOCAPTURE` | Set to `1` to prevent CLI commands from starting capture automatically in this environment. |
 | `ENGRAM_BASE_URL` | Custom endpoint (default: `https://mcp.getengram.app`) |
 
 ## Examples

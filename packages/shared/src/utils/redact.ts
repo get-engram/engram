@@ -72,9 +72,8 @@ const PROVIDER_KEYS = [
   /\bSG\.[A-Za-z0-9_-]{22}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{22}[A-Za-z0-9_-]*\b/g,
   // Twilio
   /\bSK[0-9a-fA-F]{32}\b/g,
-  // Generic Bearer tokens on a single line
-  /Bearer\s+[A-Za-z0-9._~+/=-]{20}[A-Za-z0-9._~+/=-]*/g,
 ];
+const BEARER_TOKEN = /Bearer\s+[A-Za-z0-9._~+/=-]{20}[A-Za-z0-9._~+/=-]*/g;
 
 // Connection strings (postgres, mysql, redis, mongodb, amqp)
 const CONNECTION_STRING =
@@ -105,6 +104,23 @@ const CREDIT_CARD = /\b(?:\d[ -]*?){13,19}\b/g;
 // JWTs (three base64url segments separated by dots)
 const JWT = /\beyJ[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{10}[A-Za-z0-9_-]*\b/g;
 
+// A refused write needs stronger evidence than a redaction. Names, assignments,
+// PII, commit hashes and database URLs without credentials are common in notes.
+// Copy the global patterns once without /g so test() never carries lastIndex
+// across fields, requests or retries.
+const CREDENTIAL_PATTERNS = [
+  ...PROVIDER_KEYS,
+  /\bengram_sk_live_[A-Za-z0-9_-]{32}/,
+  /\bAuthorization[ \t]*:[ \t]*Bearer[ \t]+[A-Za-z0-9._~+/=-]{20}/i,
+  JWT,
+  PRIVATE_KEY,
+  URL_BASIC_AUTH,
+].map((pattern) => new RegExp(pattern.source, pattern.flags.replace("g", "")));
+
+export function containsCredential(text: string): boolean {
+  return CREDENTIAL_PATTERNS.some((pattern) => pattern.test(text));
+}
+
 export interface RedactResult {
   text: string;
   redactionCount: number;
@@ -134,6 +150,7 @@ export function redact(input: string): RedactResult {
   for (const pat of PROVIDER_KEYS) {
     apply(pat);
   }
+  apply(BEARER_TOKEN);
 
   // 3. JWTs
   apply(JWT);

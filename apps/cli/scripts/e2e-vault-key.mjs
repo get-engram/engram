@@ -31,6 +31,8 @@
  *     values. A secret saved meanwhile is counted too. The key saved with
  *     `engram vault save-key` is read before the next send, with no
  *     restart, and what is said next is scrubbed.
+ *   - `vault run` starts a real child with only the requested vault values.
+ *     Missing secrets and failed decryption prevent it from starting.
  *
  * Usage, after `pnpm build`:  node scripts/e2e-vault-key.mjs
  *
@@ -83,6 +85,9 @@ const NEW_TOKEN = `[VAULT:${NEW_NAME}]`;
 const THIRD_NAME = "BACKUP_PIN";
 const THIRD_SECRET = `moss-ladder-${randomBytes(4).toString("hex")}-candle`;
 const THIRD_TOKEN = `[VAULT:${THIRD_NAME}]`;
+const RUN_PHRASE = `blue-${randomBytes(8).toString("hex")}`;
+const RUN_SECRET = `\uFEFF${RUN_PHRASE}\nsecond line\n`;
+const WRONG_KEY = randomBytes(32).toString("base64");
 const KEY_TOKEN = "[VAULT:vault-key]";
 const fp = (k) => createHash("sha256").update(k).digest("hex");
 
@@ -254,7 +259,11 @@ function redact(s) {
     .split(NEW_SECRET)
     .join("<the new secret>")
     .split(THIRD_SECRET)
-    .join("<the third secret>");
+    .join("<the third secret>")
+    .split(RUN_PHRASE)
+    .join("<the multiline secret>")
+    .split(WRONG_KEY)
+    .join("<wrong vault key>");
   const vk = knownVaultKey();
   // The key's first 8 characters too: keygen and status showed them before
   // engram#699, and step 1 checks that nothing does now.
@@ -312,10 +321,20 @@ function engram(...args) {
 }
 /** engram(), with `extra` in its environment as well. */
 function engramWith(extra, ...args) {
+  return runCli(extra, args);
+}
+function runCli(extra, args, input) {
   return new Promise((resolve) => {
-    const child = spawn(node, [CLI, ...args], { env: { ...env, ...extra }, cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(node, [CLI, ...args], {
+      env: { ...env, ...extra }, cwd: root, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    });
+    if (input !== undefined) child.stdin.end(input);
     let out = "";
-    child.stdout.on("data", (d) => (out += d));
+    let stdout = "";
+    child.stdout.on("data", (d) => {
+      out += d;
+      stdout += d;
+    });
     child.stderr.on("data", (d) => (out += d));
     const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
     child.on("close", (status) => {
@@ -326,7 +345,7 @@ function engramWith(extra, ...args) {
       const set = Object.keys(extra).map((name) => `${name}=<set> `).join("");
       console.log(`\n$ ${set}engram ${redact(args.join(" "))}  (exit ${status})`);
       for (const line of out.trimEnd().split("\n")) console.log(`  │ ${line}`);
-      resolve({ status, out, raw });
+      resolve({ status, out, raw, stdout });
     });
   });
 }
@@ -667,6 +686,59 @@ try {
   const counts = all.map((n) => `${n}×${arrived(n).length}`).join(" ");
   check(all.every((n) => arrived(n).length === 1), `everything said arrived, once: nothing lost (${counts})`);
   check(arrived("stored").length === 0, "and nothing from the refused store");
+
+  // ── 8. a command gets named values through its environment, without printing them ──
+  const runKeys = { ...withKey, ENGRAM_API_KEY: KEY };
+  const alias = "other.vault-name";
+  r = await runCli(runKeys, ["vault", "set", alias, "--stdin", "--json"], RUN_SECRET);
+  check(r.status === 0 && r.raw === JSON.stringify({ stored: true, name: alias }) + "\n", "vault set: only the receipt");
+  const probe = join(root, "probe.cjs");
+  // Compare digests so neither the child script nor its arguments contain a secret.
+  const forwarded = ["--help", "-x", "two words", "", "--", "$HOME"];
+  const input = "line one\nline two\n";
+  writeFileSync(probe, `
+    const { createHash } = require("node:crypto");
+    const digest = (s) => createHash("sha256").update(s ?? "").digest("hex");
+    if (digest(process.env.DOOR_CODE) !== "${fp(SECRET)}") process.exit(10);
+    if (digest(process.env.OTHER_ENV) !== "${fp(RUN_SECRET)}") process.exit(11);
+    for (const name of ["ENGRAM_API_KEY", "ENGRAM_VAULT_KEY", "${alias}", "${NEW_NAME}", "${THIRD_NAME}"]) {
+      if (name in process.env) process.exit(12);
+    }
+    if (JSON.stringify(process.argv.slice(2)) !== JSON.stringify(${JSON.stringify(forwarded)})) process.exit(13);
+    if (require("node:fs").readFileSync(0, "utf8") !== ${JSON.stringify(input)}) process.exit(14);
+    console.log("probe passed");
+  `);
+  const runStart = server.log.length;
+  const runArgs = ["vault", "run", SECRET_NAME, `OTHER_ENV=${alias}`, "--", node, probe, ...forwarded];
+  r = await runCli(runKeys, runArgs, input);
+  check(
+    r.status === 0 && r.stdout === "probe passed\n" && r.raw === r.stdout,
+    "vault run: child got the values, arguments and stdin, and no Engram keys",
+  );
+  const reads = server.log.slice(runStart).filter((x) => x.op.startsWith("vault_"));
+  check(
+    reads.length === 2 && [SECRET_NAME, alias].every((name) => reads.some((x) => x.op === "vault_get" && x.name === name)),
+    "vault run reads just the two requested secrets",
+  );
+  r = await engram("vault", "run", SECRET_NAME, "--", node, "-e", 'console.error("child failed"); process.exitCode = 23');
+  check(r.status === 23 && r.stdout === "" && r.raw === "child failed\n", "vault run preserves stderr and the nonzero exit code");
+
+  const marker = join(root, "unexpected-launch");
+  const mustNotRun = ["--", node, "-e", 'require("node:fs").writeFileSync(process.argv[1], "started")', marker];
+  for (const [why, keys, names] of [
+    ["a missing secret", runKeys, [SECRET_NAME, "ABSENT"]],
+    ["the wrong key", { ...runKeys, ENGRAM_VAULT_KEY: WRONG_KEY }, [SECRET_NAME]],
+  ]) {
+    const start = server.log.length;
+    r = await engramWith(keys, "vault", "run", ...names, ...mustNotRun);
+    const fetched = server.log.slice(start).some((x) => x.op === "vault_get" && x.name === names.at(-1));
+    check(fetched && r.status > 0 && !existsSync(marker), `vault run: ${why} prevents launch`);
+    check(
+      r.stdout === "" && ![SECRET, KEY, vaultKey, WRONG_KEY].some((s) => r.raw.includes(s)),
+      `vault run: ${why} leaves stdout empty and exposes no values`,
+    );
+  }
+  check(!reached(RUN_PHRASE) && !reached(WRONG_KEY), "the multiline secret and wrong key stayed local");
 } catch (err) {
   check(false, `threw: ${redact(err instanceof Error ? (err.stack ?? err.message) : String(err))}`);
 } finally {

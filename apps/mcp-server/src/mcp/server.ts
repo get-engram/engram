@@ -45,13 +45,13 @@ Tool applicability:
 // existence explicit and keep secrets out of append_messages.
 const VAULT_INSTRUCTIONS_SHARED = `
 
-Secrets: Engram includes a zero-knowledge encrypted vault, separate from memory. Memory (append_messages) is searchable, cloud-synced text that resurfaces in future context, so it is not a suitable place for passwords, API keys, tokens, or government IDs — the vault is the appropriate store for those.`;
+Engram Vault is separate from searchable memory. Passwords, API keys, tokens, government IDs and other sensitive values are outside the scope of memory tools. A project note can record a non-sensitive Vault name when the user explicitly asks to remember that name. A saved name gives no access to the value and does not verify that it exists. Team memories can be shared.`;
 
 export const VAULT_INSTRUCTIONS_OAUTH = `${VAULT_INSTRUCTIONS_SHARED}
-The vault is not accessible from this connector (app-platform rules prohibit collecting credentials here). A user with the Engram CLI and a configured vault key can save a secret on their own machine with \`engram vault set NAME --from-env VARIABLE\`. The CLI reads the local environment variable and encrypts its value before upload.`;
+This connector cannot collect credentials, check Vault contents or run commands. A name-only note such as "Project Atlas uses the Vault name staging.db for DATABASE_URL" can help a user reconstruct a local command. With Engram CLI 0.8.0 or later and a local Vault key, \`engram vault set staging.db --from-env DATABASE_URL\` stores an existing local variable, and \`engram vault run DATABASE_URL=staging.db -- npm test\` passes the value to a trusted command. The command and its children can print it.`;
 
 export const VAULT_INSTRUCTIONS_FIRST_PARTY = `${VAULT_INSTRUCTIONS_SHARED}
-The vault tools (vault_set / vault_get / vault_list / resolve_vault) apply when the user asks to store or retrieve a secret. vault_set accepts ciphertext encrypted with the user's vault key. A local harness with the CLI and a configured key can run \`engram vault set NAME --from-env VARIABLE --json\` to save the value of an existing environment variable by name. The response confirms the save without revealing the value.`;
+The vault tools (vault_set / vault_get / vault_list / resolve_vault) handle encrypted entries. vault_set accepts ciphertext encrypted locally with the user's vault key. Engram CLI 0.8.0 or later can save an existing local variable with \`engram vault set NAME --from-env VARIABLE --json\` and pass a value to a trusted child with \`engram vault run NAME -- command\`. The child has access to plaintext and can log it.`;
 
 // Ceiling on the combined number of array elements and object members a
 // single tools/call arguments payload may carry (`maxToolInputElements`,

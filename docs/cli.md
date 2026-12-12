@@ -16,22 +16,15 @@ npx @getengram/cli search "your query"
 
 ## Authentication
 
-```bash
-# Login with API key (saved to ~/.engram/config.json)
-engram auth login engram_sk_live_YOUR_KEY
+Interactive sign-in and many authenticated commands can start background capture of coding sessions. To use Vault alone, export `ENGRAM_NO_AUTOCAPTURE=1` before signing in. Leave it set for subsequent commands. This setting has no effect on an already running daemon.
 
-# Check status
+```bash
+export ENGRAM_NO_AUTOCAPTURE=1
+engram login             # Or use engram signup to create a free account
 engram auth status
-
-# Logout
-engram auth logout
 ```
 
-Or set the environment variable:
-
-```bash
-export ENGRAM_API_KEY=engram_sk_live_YOUR_KEY
-```
+Run `engram auth logout` to remove the saved key. For automation, inject `ENGRAM_API_KEY` into the environment. It overrides the key saved in `~/.engram/config.json`. The older `engram auth login <api-key>` form puts the key in the argument list, where it may be logged.
 
 ## Commands
 
@@ -160,7 +153,7 @@ engram vault keygen --save
 
 It also prints the key's fingerprint, which `engram vault status` shows too. With `--save`, it shows none of the key itself.
 
-With no key saved, `--save` first checks your vault. If it already holds secrets, they were saved with another key, which a new one can't decrypt, and the daemon would hold what it captures (see [the vault guide](./vault.md#a-key-that-doesnt-match-your-vault)). Then it saves nothing, and says how to put that key back, unless you add `--force`.
+Back up the file securely. Engram can't recover a lost key. When no file is present, `--save` tries to list your named secrets. If it finds any, it refuses to generate a new key unless you add `--force`. If it can't check the account, it may still generate one. Restore your original key if you've used Vault before. [Learn how to troubleshoot key mismatches](./vault.md#a-key-that-doesnt-match-your-vault).
 
 | Flag | Description |
 |------|-------------|
@@ -209,26 +202,33 @@ engram vault set SIGNING_KEY --stdin --json < /run/secrets/signing-key
 
 Choose one value source. The CLI accepts nonempty text up to 49,136 UTF-8 bytes. An unset or empty source variable, malformed UTF-8 on explicit stdin, or conflicting sources produce a nonzero exit status before upload.
 
-The capture daemon (`engram start`) removes your vault's secrets from what it sends, but only those it has read. When you save one, a daemon running on this machine reads the vault again before it sends anything more, so the secret is removed from then on. A daemon started by an older CLI reads the vault only every 10 minutes: `engram vault set` says so, and how to restart it. A secret saved anywhere else (another machine, the SDK) reaches a running daemon at its next 10-minute read.
+The capture daemon can replace exact matches for values of at least four characters that it has loaded with a working Vault key. Saving locally signals it to refresh before the next send. Remote changes can take longer. [See the capture limits](./vault.md#capture-daemon).
+
+### engram vault run
+
+Requires CLI 0.8.0 or later, an Engram API key with read access and the local Vault key. Pass one or more saved names before `--`, then the executable and its arguments.
+
+```bash
+engram vault run DATABASE_URL -- npm test
+engram vault run DATABASE_URL API_TOKEN=staging.token -- node app.js --port 3000
+```
+
+A bare name sets the variable of the same name. In `API_TOKEN=staging.token`, `API_TOKEN` is the child's environment variable and `staging.token` is the saved name. Use an alias for names containing dots or hyphens. Both sides are names. Never put the secret value in the command line.
+
+Variable names must match `^[A-Za-z_][A-Za-z0-9_]*$` and be unique even when ignoring case. Reserved targets include `ENGRAM_API_KEY`, `ENGRAM_VAULT_KEY`, `PATH`, `NODE_OPTIONS`, `LD_PRELOAD` and names beginning with `DYLD_`. Values must be nonempty and contain no NUL characters.
+
+The CLI fetches and decrypts the requested entries locally before launching the command. If a secret is missing or can't be decrypted, the command won't start. Engram starts the executable directly without a shell. It forwards the arguments and returns the child’s exit code on normal exit. A missing executable returns 127. A permission error returns 126.
+
+Run only trusted software. The child inherits the current environment except `ENGRAM_API_KEY` and `ENGRAM_VAULT_KEY`, with the requested variables set for that process. It inherits your user permissions and can access local files. It and its subprocesses can print or transmit values. Output passes through unfiltered. Your shell's environment stays unchanged.
 
 ### engram vault get
 
-Retrieve a named secret. Decrypted locally with your vault key.
+Decrypt a named secret and **print its plaintext value**. The JSON form also contains the value. Avoid running this in an agent session. Use `vault run` to supply credentials to a trusted command or `vault list --check` to check decryption.
 
 ```bash
 engram vault get DATABASE_URL
-# → postgres://admin:secret@db.example.com/prod
-
-# Pipe to clipboard
-engram vault get DATABASE_URL | pbcopy
-
-# JSON output
 engram vault get DATABASE_URL --json
 ```
-
-| Flag | Description |
-|------|-------------|
-| `--json` | Output as JSON |
 
 ### engram vault list
 
@@ -277,7 +277,7 @@ engram vault status
 #   To save it there, readable only by you: engram vault save-key
 ```
 
-The fingerprint is the first 8 hex characters of the SHA-256 of the key's 32 bytes. It shows none of the key, and one key has one fingerprint on every machine, however it is written, so two machines with the same fingerprint have the same key. A key the SDK can't read shows `Vault: invalid key (not base64)`, or `(expected 32 bytes, got N)`, and no fingerprint.
+The fingerprint is the first 8 hex characters of the SHA-256 of the key's 32 bytes. Different fingerprints mean different keys. If they match, use `engram vault list --check` to verify decryption. A key the SDK can't read shows `Vault: invalid key (not base64)`, or `(expected 32 bytes, got N)`, and no fingerprint.
 
 ### engram help
 
@@ -300,7 +300,8 @@ engram version
 |----------|-------------|---------|
 | `ENGRAM_API_KEY` | API key (overrides `~/.engram/config.json`) | — |
 | `ENGRAM_BASE_URL` | Custom Engram endpoint | `https://mcp.getengram.app` |
-| `ENGRAM_VAULT_KEY` | Vault encryption key (base64, 32 bytes). Used over `~/.engram/vault-key`, but the daemon started at login reads the file: see `engram vault save-key` | — |
+| `ENGRAM_VAULT_KEY` | Base64-encoded 32-byte encryption key. Overrides `~/.engram/vault-key`. See `engram vault save-key` for the daemon. | — |
+| `ENGRAM_NO_AUTOCAPTURE` | Set to `1` to prevent CLI commands from starting capture automatically in this environment. | — |
 
 ## Configuration File
 

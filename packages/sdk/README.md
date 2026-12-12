@@ -41,6 +41,24 @@ for (const result of results) {
 }
 ```
 
+## Use a Vault secret with one trusted command
+
+Map each environment variable to a saved name. The SDK fetches those encrypted entries and decrypts them locally. Provide your key explicitly and keep a secure backup.
+
+```typescript
+import { spawn } from 'node:child_process'
+import { Engram } from '@getengram/sdk'
+
+const engram = new Engram({
+  apiKey: process.env.ENGRAM_API_KEY!,
+  vault: { encryptionKey: process.env.ENGRAM_VAULT_KEY! },
+})
+const env = await engram.vault.environment({ API_TOKEN: 'staging.token' })
+spawn(process.execPath, ['test.mjs'], { env, stdio: 'inherit' })
+```
+
+The returned object contains plaintext. It includes only the requested variables and leaves `process.env` unchanged. Missing secrets, failed decryption, invalid variable names, empty values and NUL characters stop the example before launch. The process and its children can read and log these values. See the [Vault guide](https://getengram.app/docs/vault) for setup and access limits.
+
 ## API Reference
 
 ### `new Engram(config)`

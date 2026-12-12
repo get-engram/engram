@@ -29,3 +29,11 @@ export class TimeoutError extends EngramError {
     this.name = "TimeoutError";
   }
 }
+
+/** A local environment mapping error. The message never includes a secret value. */
+export class VaultBindingError extends EngramError {
+  constructor(message: string) {
+    super(message, "vault_binding");
+    this.name = "VaultBindingError";
+  }
+}

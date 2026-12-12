@@ -6,6 +6,7 @@ import {
   type VaultEntryInput,
 } from "../../services/conversation.js";
 import { isExternalOAuthClient } from "../auth-kind.js";
+import { credentialError, hasCredentialInNote } from "../connector-credentials.js";
 import { newUserAppendTip, firstSaveCelebration } from "../coaching.js";
 import {
   usageMeter,
@@ -149,7 +150,8 @@ export function registerAppendMessages(
     },
     async (params) => {
       if (!hasScope(auth, "write")) return scopeError("write");
-      const isOAuth = isExternalOAuthClient(auth);
+      if (connector && hasCredentialInNote(params)) return credentialError();
+      const isOAuth = connector;
       const count = params.messages.length;
       // Absent from the connector schema entirely — read through a cast so the
       // handler stays shared between both shapes.

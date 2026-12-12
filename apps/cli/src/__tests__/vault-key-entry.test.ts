@@ -409,7 +409,7 @@ describe("commands that use the vault key, with a key file that can't be read (e
     expect(exits).toEqual([]);
     expect(clients).toEqual([{ baseUrl: SERVER, apiKey: FILE_KEY, vaultKey: undefined }]);
     expect(requests).toEqual([]);
-    expect(out).toEqual(["No secrets stored.", "Run 'engram vault set <NAME> <value>' to store one."]);
+    expect(out).toEqual(["No secrets stored.", "Run 'engram vault set <NAME> --from-env <VARIABLE>' to store one."]);
   });
 
   it("a key that reads: the client gets it, trimmed", async () => {

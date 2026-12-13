@@ -29,12 +29,15 @@ export function createOAuthD1(): D1Database {
     );
     const eq: Record<string, unknown> = {};
     eqCols.forEach((col, i) => (eq[col] = args[i]));
+    // The one OR these queries use: any refresh token but a disconnected one.
+    const connected = /\(revoked_at IS NULL OR rotated_to IS NOT NULL\)/i.test(whereSql);
     return {
       eq,
+      connected,
       consumedNull: /consumed_at\s+IS\s+NULL/i.test(whereSql),
-      revokedNull: /revoked_at\s+IS\s+NULL/i.test(whereSql),
+      revokedNull: !connected && /revoked_at\s+IS\s+NULL/i.test(whereSql),
       graceNull: /grace_used_at\s+IS\s+NULL/i.test(whereSql),
-      rotatedNotNull: /rotated_to\s+IS\s+NOT\s+NULL/i.test(whereSql),
+      rotatedNotNull: !connected && /rotated_to\s+IS\s+NOT\s+NULL/i.test(whereSql),
       unexpired: /expires_at\s*>\s*datetime\('now'\)/i.test(whereSql),
     };
   }
@@ -43,6 +46,7 @@ export function createOAuthD1(): D1Database {
     for (const [col, val] of Object.entries(w.eq)) {
       if (row[col] !== val) return false;
     }
+    if (w.connected && row.revoked_at != null && row.rotated_to == null) return false;
     if (w.consumedNull && row.consumed_at != null) return false;
     if (w.revokedNull && row.revoked_at != null) return false;
     if (w.graceNull && row.grace_used_at != null) return false;
@@ -66,6 +70,24 @@ export function createOAuthD1(): D1Database {
         cols.forEach((c, i) => (row[c] = args[i] ?? null));
         table(insert[1]).push(row);
         return written(1);
+      }
+      const copy = sql.match(
+        /INSERT\s+INTO\s+(\w+)\s*\(([^)]+)\)\s*SELECT\s+(.+?)\s+FROM\s+(\w+)\s+WHERE\s/is,
+      );
+      if (copy) {
+        const [, into, colList, exprList, from] = copy;
+        const cols = colList.split(",").map((c) => c.trim());
+        const exprs = exprList.split(",").map((e) => e.trim());
+        // SELECT's `?` come first; WHERE consumes the rest.
+        const given = args.slice(0, exprs.filter((e) => e === "?").length);
+        const sources = table(from).filter((r) => matches(r, parseWhere(sql, args.slice(given.length))));
+        for (const source of sources) {
+          const left = [...given];
+          const row: Row = {};
+          cols.forEach((c, i) => (row[c] = exprs[i] === "?" ? left.shift() : (source[exprs[i]] ?? null)));
+          table(into).push(row);
+        }
+        return written(sources.length);
       }
       const update = sql.match(/UPDATE\s+(\w+)\s+SET\s+(.+?)\s+WHERE\s/is);
       if (update) {

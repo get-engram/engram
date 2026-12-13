@@ -19,8 +19,8 @@ import {
   exchangeAuthorizationCode,
   getRefreshToken,
   rotateRefreshToken,
-  redeemRefreshGrace,
-  revokeOAuthConnection,
+  renewReplacedToken,
+  endConnectionOf,
   getOrganizationByEmail,
   insertOrganizationWithOwner,
   upsertOrgIdentity,
@@ -28,6 +28,7 @@ import {
 } from "@getengram/db";
 import { verifySupabaseJwt } from "../utils/jwt.js";
 import { ipThrottle } from "../middleware/ip-throttle.js";
+import { audit } from "../services/audit.js";
 import { mustProveInbox, startClaim, claimMessage } from "../services/claim.js";
 import { websiteBearer } from "../services/secrets.js";
 import { seedWelcomeConversation } from "../routes/signup.js";
@@ -46,31 +47,6 @@ type HonoEnv = { Bindings: Env };
 const ACCESS_TTL_SECONDS = 60 * 60 * 12;
 const REFRESH_TTL_SECONDS = 60 * 60 * 24 * 60; // 60 days
 const CODE_TTL_SECONDS = 60 * 10; // 10 minutes
-
-/**
- * Window after a rotation in which re-presenting the OLD refresh token is
- * treated as a benign race rather than a replay attack.
- *
- * Without this, the single most common failure is self-inflicted: the client
- * sends a refresh, the server rotates and replies, and the response is lost
- * in transit. The client never learns the successor, retries with the token
- * it still holds, and strict reuse detection revokes the entire chain —
- * silently signing the user out of a connector that was working seconds ago.
- *
- * Measured before this fix: 80 chain revocations across 54 organizations
- * between 2026-07-13 and 2026-08-31, one user kicked 9 times.
- *
- * Kept short so a genuinely stolen token stays useless: rotation still
- * happens on every refresh, and reuse outside this window is still treated
- * as a compromised chain.
- */
-const REFRESH_REUSE_GRACE_SECONDS = 60;
-
-/** Parse a SQLite `datetime('now')` string (UTC, no zone marker) to epoch ms. */
-function sqliteDateTimeToMs(value: string | null | undefined): number {
-  if (!value) return NaN;
-  return Date.parse(value.replace(" ", "T") + "Z");
-}
 
 const BROWSER_ORIGINS = [
   "https://getengram.app",
@@ -589,65 +565,39 @@ async function handleRefreshTokenGrant(
     return c.json({ error: "invalid_client", error_description: clientAuth.reason }, 401);
   }
 
+  const refused = (reason: string) =>
+    c.json({ error: "invalid_grant", error_description: reason }, 400);
+
   const tokenHash = await hashApiKey(refreshToken);
   const row = await getRefreshToken(c.env.DB, tokenHash);
-  if (!row || row.client_id !== clientId) {
-    return c.json({ error: "invalid_grant", error_description: "Unknown refresh token" }, 400);
-  }
+  if (!row || row.client_id !== clientId) return refused("Unknown refresh token");
+  if (sqliteDateTime(new Date()) > row.expires_at) return refused("Refresh token expired");
+
   const tokens = await newTokens();
-  // Reuse detection. An already-rotated or revoked token is EITHER a replay
-  // attack OR a client that never received the successor (dropped response,
-  // retry, a second process sharing the same credential store). Those look
-  // identical here, so the rotation age is used to separate them.
-  if (row.rotated_to || row.revoked_at) {
-    const rotatedAgeMs = Date.now() - sqliteDateTimeToMs(row.revoked_at);
-    const withinGrace =
-      Boolean(row.rotated_to) &&
-      Number.isFinite(rotatedAgeMs) &&
-      rotatedAgeMs >= 0 &&
-      rotatedAgeMs < REFRESH_REUSE_GRACE_SECONDS * 1000;
-
-    // The grace is redeemable ONCE per rotated token. Two callers inside the
-    // window — a client retrying a dropped response and a thief replaying
-    // the same token — cannot both walk away with a pair: exactly one gets
-    // its pair stored, every other presentation is reuse (#446).
-    const graceRedeemed =
-      withinGrace && (await redeemRefreshGrace(c.env.DB, tokenHash, tokens.kept));
-
-    if (!graceRedeemed) {
-      console.warn(
-        `[oauth] refresh reuse ${withinGrace ? "(grace already used)" : "outside grace"} — ` +
-          `revoking org=${row.organization_id} client=${clientId} ` +
-          `rotated_age_ms=${Number.isFinite(rotatedAgeMs) ? rotatedAgeMs : "unknown"}`,
-      );
-      // Everything this client holds for the org dies: the refresh tokens
-      // AND the access tokens already minted. Access tokens are gated only
-      // by expires_at, so revoking refresh tokens alone left a thief's
-      // session alive for up to ACCESS_TTL after "detection" (#442). Scope
-      // is client+org, as on the dashboard's disconnect: access tokens are
-      // not linked to a chain, so nothing narrower can reach the stolen one.
-      await revokeOAuthConnection(c.env.DB, row.organization_id, row.client_id);
-      return c.json({ error: "invalid_grant", error_description: "Refresh token reuse detected" }, 400);
-    }
-
-    // Benign race. A fresh pair WITHOUT re-rotating this row: its existing
-    // `rotated_to` still points at the successor the other caller received,
-    // so both callers end up holding a usable token and neither is signed
-    // out. Deliberately not idempotent — only hashes are stored, so the
-    // original successor cannot be replayed.
-    console.info(
-      `[oauth] refresh reuse within ${REFRESH_REUSE_GRACE_SECONDS}s grace — treating as race, ` +
-        `org=${row.organization_id} client=${clientId} rotated_age_ms=${rotatedAgeMs}`,
-    );
+  if (!row.revoked_at && (await rotateRefreshToken(c.env.DB, tokenHash, tokens.kept))) {
     return tokenResponse(c, tokens, row.scope);
   }
-  if (sqliteDateTime(new Date()) > row.expires_at) {
-    return c.json({ error: "invalid_grant", error_description: "Refresh token expired" }, 400);
-  }
 
-  if (!(await rotateRefreshToken(c.env.DB, tokenHash, tokens.kept))) {
-    // Disconnected since it was read above.
-    return c.json({ error: "invalid_grant", error_description: "Refresh token revoked" }, 400);
+  // Replaced before, or its connection has ended. Mostly this is not a thief:
+  // the app never got our answer, or it runs several processes that share one
+  // token. Taking those for theft signed people out of an app that was
+  // working, and every reconnect could end the same way, because a token left
+  // over from the old connection ended the new one (#389, #871).
+  const outcome = await renewReplacedToken(c.env.DB, tokenHash, tokens.kept);
+  if (outcome === "renewed") {
+    console.info(`[oauth] renewed a replaced refresh token — org=${row.organization_id} client=${clientId}`);
+    return tokenResponse(c, tokens, row.scope);
   }
-  return tokenResponse(c, tokens, row.scope);
+  if (outcome === "ended") return refused("Refresh token revoked");
+
+  // Two parties hold tokens of this connection, and we can't tell which one is
+  // the app. The connection ends for both: refresh tokens and the access
+  // tokens already minted, which would otherwise keep a thief signed in for
+  // up to ACCESS_TTL after "detection" (#442).
+  console.warn(`[oauth] refresh token reused — ending the connection, org=${row.organization_id} client=${clientId}`);
+  await endConnectionOf(c.env.DB, tokenHash);
+  await audit(c.env.DB, row.organization_id, null, "oauth.connection.revoked", "oauth_client", clientId, {
+    reason: "refresh_token_reused",
+  });
+  return refused("Refresh token reuse detected");
 }

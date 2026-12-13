@@ -181,6 +181,48 @@ describe("sendDailyReport — when every attempt fails", () => {
   });
 });
 
+describe("sendDailyReport — how full each database is (engram#862)", () => {
+  /** reportDb as a database of `size` bytes; an Error fails the query that gives it. */
+  function sizedDb(size: number | Error) {
+    const db = reportDb();
+    const select1 = {
+      all: async () => {
+        if (size instanceof Error) throw size;
+        return { results: [{ 1: 1 }], meta: { size_after: size } };
+      },
+    };
+    return {
+      prepare: (sql: string) => (sql === "SELECT 1" ? select1 : db.prepare(sql)),
+    } as unknown as D1Database;
+  }
+
+  it("is in the report, the main database first", async () => {
+    const posts = webApp(200);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await sendDailyReport(
+      { ...env(sizedDb(4_000_000_000)), SHARD_A: sizedDb(1_000_000_000) } as unknown as Env,
+      { sleep: sleeper() },
+    );
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body.storage).toEqual([
+      expect.objectContaining({ database: "DB", size_bytes: 4_000_000_000, max_bytes: 10_000_000_000 }),
+      expect.objectContaining({ database: "SHARD_A", size_bytes: 1_000_000_000, max_bytes: 10_000_000_000 }),
+    ]);
+  });
+
+  it("is null when it cannot be read, and the report still goes out at the first attempt", async () => {
+    const posts = webApp(200);
+    const sleep = sleeper();
+    const errors: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((m: string) => void errors.push(m));
+    await sendDailyReport(env(sizedDb(new Error("D1_ERROR: overloaded (test)"))), { sleep });
+    expect(posts.map(isReport)).toEqual([true]);
+    expect(posts[0].body.storage).toBeNull();
+    expect(sleep).not.toHaveBeenCalled();
+    expect(errors).toContain("[daily-report] database sizes left out: no database's size could be read");
+  });
+});
+
 describe("sendDailyReport — the bearer it shows engram-web (engram#456)", () => {
   const INTERNAL = "internal-secret-for-reports";
 

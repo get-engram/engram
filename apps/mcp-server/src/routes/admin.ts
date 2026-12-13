@@ -93,6 +93,7 @@ import {
   shardConversationCounts,
   withShardCounts,
 } from "../services/shards.js";
+import { D1_MAX_BYTES, recentReadings, storageReport } from "../services/storage-watch.js";
 import { PAID_TIERS, TIER_LIMITS, sqlTierList, type Tier } from "@getengram/shared";
 
 type AdminEnv = { Bindings: Env };
@@ -2353,7 +2354,7 @@ admin.get("/db-stats", async (c) => {
     out.size_bytes = pageCount * pageSize;
     out.freelist_pages = freelist;
     out.freelist_bytes = freelist * pageSize;
-    out.cap_bytes = 10 * 1024 * 1024 * 1024;
+    out.cap_bytes = D1_MAX_BYTES;
   } catch (e) {
     out.pragma_error = e instanceof Error ? e.message : String(e);
   }
@@ -2367,6 +2368,15 @@ admin.get("/db-stats", async (c) => {
     out.dbstat_error = e instanceof Error ? e.message : String(e);
   }
   return c.json(out);
+});
+
+// GET /admin/database-sizes — every database's size against the 10 GB cap,
+// its change over a day and a week and what its last nightly clear did, as
+// in the daily report, with the hourly readings of the last 8 days
+// (engram#862). Unlike db-stats, whose per-table sizes read the whole
+// database, this reads only the small table of readings.
+admin.get("/database-sizes", async (c) => {
+  return c.json({ databases: await storageReport(c.env), readings: await recentReadings(c.env) });
 });
 
 admin.post("/reclaim-space", async (c) => {

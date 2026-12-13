@@ -817,9 +817,21 @@ describe("ChunkMoverDO (engram#384)", () => {
       fs.clearFired();
       await m.alarm();
       expect(clear).toHaveBeenCalledTimes(1);
-      expect(clear.mock.calls[0][1].db).toBeDefined();
+      expect(clear.mock.calls[0][1].on).toMatchObject({ binding: "SHARD_A", db: expect.anything() });
       expect(clear.mock.calls[0][1]).toMatchObject({ after: 0, upto: 40 });
       expect((await shardCall(m, "/status?db=SHARD_A")).body).toMatchObject({ db: "SHARD_A", dailyFrom: 40 });
+    });
+
+    it("starts a shard's first nightly clear at its first row, and the next one where that run ended", async () => {
+      // Nobody has to run a clear by hand first, as they do on the main
+      // database: until this, a new shard kept all its text in D1.
+      const m = new ChunkMoverDO(fs.state, shardEnv());
+      const first = await shardCall(m, "/daily?db=SHARD_A", { method: "POST" });
+      expect(first.body).toMatchObject({ started: true, mode: "clear", org: null, cur: 0, upto: 40 });
+      clear.mockResolvedValueOnce(page({ scanned: 40, cleared: 40, nextAfter: 40, done: true }));
+      fs.clearFired();
+      await m.alarm();
+      expect((await shardCall(m, "/daily?db=SHARD_A", { method: "POST" })).body).toMatchObject({ started: true, cur: 40 });
     });
 
     it("keeps its database for good: a request for another one is refused, even after a restart", async () => {

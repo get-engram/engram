@@ -66,9 +66,12 @@ import type { Env } from "../types.js";
  * organization from `dailyFrom`: just below the first row that the last
  * clear across every organization left as too new to clear, or that
  * clear's ceiling when it left none. It starts nothing
- * before such a clear has finished (rows below that point may have no
- * copy yet), while another run is active, or after a clear stopped because
- * some text might exist nowhere — a person looks at that first.
+ * before such a clear has finished on the main database (rows below that
+ * point may have no copy yet), while another run is active, or after a
+ * clear stopped because some text might exist nowhere — a person looks at
+ * that first. A shard needs no such run first (engram#864): moves began
+ * after every older row had been given its copy, so its first nightly
+ * clear starts at its first row.
  */
 const DAILY_MAX_CLEARS = 300_000;
 /** A clear that stopped like this is never followed by a nightly one. */
@@ -96,9 +99,10 @@ export interface ChunkMoverState extends ChunkMoverCounts {
   /** clear: the highest rowid when the run started; the walk stops there. */
   upto: number | null;
   /**
-   * clear: the lowest rowid of a row this run left because it was written
-   * inside the settle window; null or absent when it has met none. The next
-   * nightly clear has to start below it (engram#820).
+   * clear: the lowest rowid of a row this run left for a later one: written
+   * inside the settle window, or still being copied in by a move. Null or
+   * absent when it has met none. The next nightly clear has to start below
+   * it (engram#820).
    */
   firstYoung?: number | null;
   /** clear: most rows the run may clear. */
@@ -320,7 +324,7 @@ export class ChunkMoverDO {
       if (s?.mode === "clear" && s.stoppedReason && UNSAFE_STOP.test(s.stoppedReason)) {
         return Response.json({ started: false, reason: `the last clear stopped: ${s.stoppedReason}` });
       }
-      const from = await this.state.storage.get("dailyFrom");
+      const from = (await this.state.storage.get("dailyFrom")) ?? (this.binding === "DB" ? undefined : 0);
       if (typeof from !== "number") {
         return Response.json({ started: false, reason: "no clear across every organization has finished yet" });
       }
@@ -426,7 +430,7 @@ export class ChunkMoverDO {
       return;
     }
     // The main database's walk goes exactly as before engram#394.
-    const on = this.binding === "DB" ? {} : { db };
+    const on = this.binding === "DB" ? {} : { on: { binding: this.binding, db } };
 
     for (let i = 0; i < BATCHES_PER_ALARM; i++) {
       try {
@@ -535,12 +539,12 @@ export class ChunkMoverDO {
           if (!halted) s.stoppedReason = "finished";
         }
         // A clear across every organization that reached its ceiling has
-        // dealt with every row below it, except the rows it left because
-        // they were written inside the settle window. The nightly clear
-        // starts just below the first of those, or at the ceiling when
-        // there was none. Starting at the ceiling regardless left every
-        // day's rows behind for good: a night's rows are all less than a
-        // day old when that night's clear walks them (engram#820).
+        // dealt with every row below it, except the rows it left for a
+        // later run (firstYoung). The nightly clear starts just below the
+        // first of those, or at the ceiling when there was none. Starting
+        // at the ceiling regardless left every day's rows behind for good:
+        // a night's rows are all less than a day old when that night's
+        // clear walks them (engram#820).
         const full = !halted && done && s.mode === "clear" && s.org === null && typeof s.upto === "number";
         if (full) {
           const stored = await this.state.storage.get("dailyFrom");

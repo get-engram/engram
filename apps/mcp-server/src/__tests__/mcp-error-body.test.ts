@@ -99,6 +99,19 @@ describe("/mcp transport failures (engram#458)", () => {
     expect(body.error).toBe("service_unavailable");
   });
 
+  it("turns a full database into the pause clients hold their saves on", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    failure.current = new Error("D1_ERROR: Exceeded maximum DB size.");
+
+    const res = await initialize();
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Retry-After")).toBe("60");
+    const body = (await res.json()) as { error: string; message: string };
+    expect(body.error).toBe("writes_paused");
+    expect(body.message).toMatch(/Nothing already saved is affected/);
+    expect(body.message).not.toContain("DB size");
+  });
+
   it("wraps a non-Error throw instead of letting it escape the worker", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     failure.current = "transport exploded";

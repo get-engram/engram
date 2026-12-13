@@ -64,6 +64,7 @@ import {
   linkAttachments,
 } from "./attachments.js";
 import { dbFor } from "./shards.js";
+import { writesPaused } from "./writes-paused.js";
 import { importStartsAt, recordImportCursorStatement, takeImportCursor } from "./import-cursor.js";
 
 export async function createConversation(
@@ -180,23 +181,7 @@ export function assertWritesEnabled(env: Env): void {
       "Engram is paused for a few minutes of scheduled maintenance. " +
       "Nothing already saved is affected, and nothing is lost — retry shortly, " +
       "or let your client retry automatically.";
-    // An HTTPException, like the 404 in appendMessages, so both layers answer
-    // with this body instead of masking it: a bare Error reached app.onError
-    // as a generic 500 on the REST path, and the tool guard (engram#513) would
-    // hide it as an internal failure on the MCP path, which now passes the
-    // JSON body through (engram#592). The CLI daemon reads `writes_paused` as
-    // a maintenance pause (engram#596): the rows stay queued, and it holds
-    // every send for a jittered wait that doubles each time it meets the
-    // pause again (5 s up to 5 min), starting over once a send goes through.
-    // Retry-After never reaches it, since the MCP path carries only the body;
-    // the header is for clients calling the REST API.
-    throw new HTTPException(503, {
-      message,
-      res: new Response(JSON.stringify({ error: "writes_paused", message }), {
-        status: 503,
-        headers: { "Content-Type": "application/json", "Retry-After": "60" },
-      }),
-    });
+    throw writesPaused(message);
   }
 }
 

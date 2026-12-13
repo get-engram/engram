@@ -4,6 +4,9 @@ import { getPrivacySettings } from "@getengram/db";
  * Effective privacy posture for an organization, resolved to booleans.
  * Both default to `true` (open) when the row/columns are missing, so the
  * feature never regresses existing behavior. See engram-web#19.
+ *
+ * A read that fails is not a missing row: the account may have switched
+ * sharing off, so the error goes to the caller, who is told to try again.
  */
 export interface EffectivePrivacy {
   /** Assistants may see verbatim message/chunk content, not just metadata. */
@@ -16,7 +19,7 @@ export async function loadPrivacy(
   db: D1Database,
   organizationId: string,
 ): Promise<EffectivePrivacy> {
-  const row = await getPrivacySettings(db, organizationId).catch(() => null);
+  const row = await getPrivacySettings(db, organizationId);
   return {
     // Treat only an explicit 0 as "off"; missing/undefined => open.
     canReadBodies: row?.assistant_can_read_bodies !== 0,

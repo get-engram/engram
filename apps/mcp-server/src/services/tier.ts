@@ -7,6 +7,7 @@ import {
   type Message,
 } from "@getengram/shared";
 import { stripBinaryPayloads } from "./binary-payloads.js";
+import { isDatabaseFull } from "./resilient-d1.js";
 import {
   getCurrentPeriod,
   getOrCreateUsage,
@@ -146,8 +147,25 @@ export async function trackMessagesStored(
  * runs (engram#451). The query embedding and the vector + FTS query are
  * the cost being bounded, so the gate sits in front of them; tiers without
  * a budget just count.
+ *
+ * Counting is a write, and a full database takes none. People must still be
+ * able to find what they saved, so such a search runs uncounted.
  */
 export async function checkAndTrackSearch(
+  db: D1Database,
+  organizationId: string,
+  tier: Tier,
+): Promise<TierCheckResult> {
+  try {
+    return await countSearch(db, organizationId, tier);
+  } catch (err) {
+    if (!isDatabaseFull(err)) throw err;
+    console.error(`[search] not counted, the database is full: ${organizationId}`);
+    return { allowed: true, tier };
+  }
+}
+
+async function countSearch(
   db: D1Database,
   organizationId: string,
   tier: Tier,

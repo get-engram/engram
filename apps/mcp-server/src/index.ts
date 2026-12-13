@@ -21,7 +21,8 @@ import { account } from "./routes/account.js";
 import { privacy } from "./routes/privacy.js";
 import { student, studentPublic } from "./routes/student.js";
 import { dataExport } from "./routes/export.js";
-import { withD1Retry, isTransientD1Error } from "./services/resilient-d1.js";
+import { withD1Retry, isDatabaseFull, isTransientD1Error } from "./services/resilient-d1.js";
+import { databaseFull } from "./services/writes-paused.js";
 import { oauthConnections } from "./routes/oauth-connections.js";
 import { memories } from "./routes/memories.js";
 import { invites } from "./routes/invites.js";
@@ -128,6 +129,10 @@ app.onError((err, c) => {
       { error: "service_unavailable", message: "The service is briefly overloaded. Retry shortly." },
       503,
     );
+  }
+  if (isDatabaseFull(err)) {
+    console.error(`[error] ${c.req.method} ${c.req.path}: database full — ${msg}`);
+    return databaseFull().getResponse();
   }
   console.error(`[error] ${c.req.method} ${c.req.path}: ${msg}`);
   return c.json(

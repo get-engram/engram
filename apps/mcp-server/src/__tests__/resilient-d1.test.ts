@@ -3,6 +3,7 @@ import {
   withD1Retry,
   isQueueRejection,
   isTransientD1Error,
+  isDatabaseFull,
   isMutation,
   type RetryOptions,
 } from "../services/resilient-d1.js";
@@ -55,6 +56,21 @@ describe("error classification", () => {
     expect(isTransientD1Error(new Error(OVERLOAD))).toBe(true);
     expect(isTransientD1Error(new Error(BUSY))).toBe(true);
     expect(isTransientD1Error(new Error("no such column: o.tier"))).toBe(false);
+  });
+
+  it("knows a full database from one that is busy", () => {
+    const full = [
+      "D1_ERROR: Exceeded maximum DB size.",
+      "D1_ERROR: Your account has exceeded D1's maximum account storage limit, please contact Cloudflare to raise your limit",
+      "D1_ERROR: database or disk is full: SQLITE_FULL",
+    ];
+    for (const m of full) {
+      expect(isDatabaseFull(new Error(m)), m).toBe(true);
+      expect(isTransientD1Error(new Error(m)), m).toBe(false);
+    }
+    for (const m of [OVERLOAD, BUSY, "no such column: o.tier", "D1 DB storage operation exceeded timeout which caused object to be reset."]) {
+      expect(isDatabaseFull(new Error(m)), m).toBe(false);
+    }
   });
 });
 

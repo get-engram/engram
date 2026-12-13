@@ -92,6 +92,16 @@ export function isTransientD1Error(err: unknown): boolean {
 }
 
 /**
+ * The database has no room left: D1 holds at most 10 GB, and refuses writes
+ * from there on. Not transient, trying again a moment later cannot help.
+ */
+const FULL = /Exceeded maximum DB size|maximum account storage limit|database or disk is full|SQLITE_FULL/i;
+
+export function isDatabaseFull(err: unknown): boolean {
+  return FULL.test(message(err));
+}
+
+/**
  * Does this SQL modify anything?
  *
  * Conservative by construction: returns true unless the statement is clearly

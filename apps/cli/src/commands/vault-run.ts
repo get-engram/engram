@@ -4,13 +4,15 @@ import { constants } from "node:os";
 import { AuthenticationError, VaultBindingError, NotFoundError, type Engram } from "@getengram/sdk";
 import { decryptFailed } from "../daemon/scrubber.js";
 
-export const runUsage = () => engramCommand("vault run <NAME|ENV_NAME=vault.name> [...] -- <command> [args...]") + "\n" + engramCommand("vault run --check <NAME|ENV_NAME=vault.name> [...]");
+export const runUsage = () => engramCommand("vault run <NAME|ENV_NAME=vault.name> [...] -- <command> [args...]") + "\n" + engramCommand("vault run --check [--json] <NAME|ENV_NAME=vault.name> [...]");
 export const runExample = () => engramCommand("vault run DATABASE_URL TOKEN=staging.token -- npm test");
 
 export function parseVaultRun(args: string[]) {
   const check = args[0] === "--check";
   const boundary = args.indexOf("--");
   const specs = check ? args.slice(1) : args.slice(0, boundary);
+  const json = check && specs.includes("--json");
+  if (json) specs.splice(specs.indexOf("--json"), 1);
   if (!specs.length || (check ? boundary !== -1 : boundary < 1 || !args[boundary + 1])) throw new Error(`Usage: ${runUsage()}`);
   const bindings: Record<string, string> = Object.create(null);
   for (const spec of specs) {
@@ -19,7 +21,7 @@ export function parseVaultRun(args: string[]) {
     if (Object.hasOwn(bindings, target)) throw new Error("Specify each environment variable only once.");
     bindings[target] = source;
   }
-  if (check) return { bindings, command: null, argv: [] };
+  if (check) return { bindings, command: null, argv: [], json };
   return { bindings, command: args[boundary + 1], argv: args.slice(boundary + 2) };
 }
 
@@ -49,7 +51,8 @@ export async function vaultRun(client: Engram, request: ReturnType<typeof parseV
   }
 
   if (command === null) {
-    console.log(`Vault bindings verified: ${Object.keys(bindings).length}`);
+    const count = Object.keys(bindings).length;
+    console.log(request.json ? JSON.stringify({ verified: true, count }) : `Vault bindings verified: ${count}`);
     return 0;
   }
 

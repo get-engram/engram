@@ -692,9 +692,14 @@ try {
   const alias = "other.vault-name";
   r = await runCli(runKeys, ["vault", "set", alias, "--stdin", "--json"], RUN_SECRET);
   check(r.status === 0 && r.raw === JSON.stringify({ stored: true, name: alias }) + "\n", "vault set: only the receipt");
+  const bindings = [SECRET_NAME, `OTHER_ENV=${alias}`];
+  r = await engramWith(runKeys, "vault", "run", "--check", ...bindings);
+  check(r.status === 0 && r.raw === "Vault bindings verified: 2\n", "vault check prints only the count");
+  r = await engramWith(runKeys, "vault", "run", "--check", ...bindings, "--json");
+  check(r.status === 0 && r.raw === '{"verified":true,"count":2}\n', "vault check returns only a JSON receipt");
   const probe = join(root, "probe.cjs");
   // Compare digests so neither the child script nor its arguments contain a secret.
-  const forwarded = ["--help", "-x", "two words", "", "--", "$HOME"];
+  const forwarded = ["--check", "--json", "--help", "-x", "two words", "", "--", "$HOME"];
   const input = "line one\nline two\n";
   writeFileSync(probe, `
     const { createHash } = require("node:crypto");
@@ -729,9 +734,12 @@ try {
     ["a missing secret", runKeys, [SECRET_NAME, "ABSENT"]],
     ["the wrong key", { ...runKeys, ENGRAM_VAULT_KEY: WRONG_KEY }, [SECRET_NAME]],
   ]) {
-    const start = server.log.length;
+    r = await engramWith(keys, "vault", "run", "--check", "--json", ...names);
+    check(r.status > 0 && r.stdout === "" && ![SECRET, KEY, vaultKey, WRONG_KEY].some((s) => r.raw.includes(s)),
+      `vault check: ${why} fails without a receipt or secret values`);
+    const launchStart = server.log.length;
     r = await engramWith(keys, "vault", "run", ...names, ...mustNotRun);
-    const fetched = server.log.slice(start).some((x) => x.op === "vault_get" && x.name === names.at(-1));
+    const fetched = server.log.slice(launchStart).some((x) => x.op === "vault_get" && x.name === names.at(-1));
     check(fetched && r.status > 0 && !existsSync(marker), `vault run: ${why} prevents launch`);
     check(
       r.stdout === "" && ![SECRET, KEY, vaultKey, WRONG_KEY].some((s) => r.raw.includes(s)),

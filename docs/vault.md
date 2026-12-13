@@ -57,8 +57,11 @@ engram vault set staging.token --stdin --json < /run/secrets/staging-token
 ### Pass credentials to a program
 
 ```bash
+engram vault run --check --json DATABASE_URL API_TOKEN=staging.token
 engram vault run DATABASE_URL API_TOKEN=staging.token -- npm test
 ```
+
+With `--check --json`, success writes `{"verified":true,"count":2}` for these two bindings. On failure, stdout stays empty and the CLI exits nonzero. Use the exit status to decide whether to continue.
 
 To verify setup first, run `engram vault run --check DATABASE_URL API_TOKEN=staging.token`. It looks up and decrypts the requested secrets, prints only the binding count on success and exits nonzero on failure. It never starts a command or tests whether the external service accepts the credentials.
 

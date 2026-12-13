@@ -4,7 +4,7 @@ import { childEnvironment, parseVaultRun, vaultRun } from "../commands/vault-run
 
 describe("vault run", () => {
   it("forwards child arguments exactly and maps dotted Vault names", () => {
-    const tail = ["--check", "--", "-x", "", "$HOME", ";", "--help", "--help"];
+    const tail = ["--check", "--json", "--", "-x", "", "$HOME", ";", "--help", "--help"];
     expect(parseVaultRun(["USER_KEY", "TOKEN=stage.read-key", "--", "cmd", ...tail])).toEqual({
       bindings: { USER_KEY: "USER_KEY", TOKEN: "stage.read-key" }, command: "cmd", argv: tail,
     });
@@ -12,6 +12,8 @@ describe("vault run", () => {
 
   it("rejects ambiguous syntax without repeating potentially sensitive input", () => {
     for (const args of [
+      ["--check", "--json"], ["--check", "--json", "TOKEN", "--json"],
+      ["--json", "TOKEN", "--", "cmd"],
       ["--check"], ["--check", "TOKEN", "--", "cmd"], [], ["--", "cmd"], ["A", "--"], ["A", "cmd"], ["A", "A=other", "--", "cmd"],
       ["--unknown", "--", "cmd"], ["A=bad=sample", "--", "cmd"], ["A=", "--", "cmd"],
     ]) {

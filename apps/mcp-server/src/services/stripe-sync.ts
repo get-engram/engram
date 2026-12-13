@@ -1,5 +1,5 @@
 import type { Env } from "../types.js";
-import { priceToTier } from "./stripe.js";
+import { priceToTier, STRIPE_TIMEOUT_MS } from "./stripe.js";
 import { clearPaymentPause, pauseForPayment } from "./payment-pause.js";
 import { sendPausedNotice } from "./billing-notice.js";
 import { resolveCachedCustomer, type ResolvedCustomer } from "./stripe-customer.js";
@@ -110,10 +110,21 @@ export async function syncOrganizationFromStripe(
   // limit=100 (Stripe max): status=all is ordered created-desc, so a live sub
   // must never be paginated out behind old churned subs — that would read as a
   // false cancellation, and the cron would apply it fleet-wide.
-  const subsRes = await fetch(
-    `https://api.stripe.com/v1/subscriptions?customer=${encodeURIComponent(resolved.customerId)}&status=all&limit=100`,
-    { headers: { Authorization: `Bearer ${env.STRIPE_SECRET_KEY}` } },
-  );
+  let subsRes: Response;
+  try {
+    subsRes = await fetch(
+      `https://api.stripe.com/v1/subscriptions?customer=${encodeURIComponent(resolved.customerId)}&status=all&limit=100`,
+      {
+        headers: { Authorization: `Bearer ${env.STRIPE_SECRET_KEY}` },
+        signal: AbortSignal.timeout(STRIPE_TIMEOUT_MS),
+      },
+    );
+  } catch (err) {
+    console.error(
+      `[stripe-sync] org ${org.id}: subscription list failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return { synced: false, reason: "stripe_api_error", tier: org.tier };
+  }
   if (!subsRes.ok) {
     return { synced: false, reason: "stripe_api_error", tier: org.tier };
   }
@@ -237,6 +248,7 @@ async function announcePause(env: Env, orgId: string, pausedTier: string, invoic
   try {
     const res = await fetch(`https://api.stripe.com/v1/invoices/${encodeURIComponent(invoiceId)}`, {
       headers: { Authorization: `Bearer ${env.STRIPE_SECRET_KEY}` },
+      signal: AbortSignal.timeout(STRIPE_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`invoice lookup answered ${res.status}`);
     const invoice = (await res.json()) as Record<string, unknown>;

@@ -4,6 +4,14 @@
 // pulls in Node-only Buffer / crypto code).
 
 const STRIPE_API = "https://api.stripe.com/v1";
+export const STRIPE_TIMEOUT_MS = 10_000;
+
+export function isStripeTimeoutError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === "TimeoutError" || err.name === "AbortError")
+  );
+}
 
 function encodeForm(obj: Record<string, string | number | undefined>): string {
   const params = new URLSearchParams();
@@ -25,6 +33,7 @@ async function stripeFetch<T = unknown>(
       Authorization: `Bearer ${secretKey}`,
       "Content-Type": "application/x-www-form-urlencoded",
     },
+    signal: AbortSignal.timeout(STRIPE_TIMEOUT_MS),
   };
   if (body) init.body = encodeForm(body);
 
@@ -340,6 +349,7 @@ export async function getCustomer(
 ): Promise<StripeCustomer | null> {
   const res = await fetch(`${STRIPE_API}/customers/${encodeURIComponent(customerId)}`, {
     headers: { Authorization: `Bearer ${secretKey}` },
+    signal: AbortSignal.timeout(STRIPE_TIMEOUT_MS),
   });
   if (res.status === 404) return null;
   const json = (await res.json()) as StripeCustomer & {

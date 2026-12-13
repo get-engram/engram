@@ -88,7 +88,7 @@ zone_name = "getengram.app"
 # Crons. Each one is a branch of scheduled() in src/index.ts, and each
 # branch must return: anything unmatched runs the 03:00 jobs.
 #   */2   campaign email started from /admin, one batch a tick (engram#773)
-#   */10  Stripe -> D1 plan reconcile
+#   */10  D1 latency and size checks, Stripe -> D1 plan reconcile
 #   03:00 GDPR purge of soft-deleted orgs, grace expiry, retention, nudges
 #   13:00 daily ops report (built here, emailed by engram-web /api/reports/daily)
 [triggers]

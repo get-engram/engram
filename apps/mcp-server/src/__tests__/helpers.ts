@@ -5,6 +5,22 @@ export function testReader(organizationId: string): AuthContext {
   return { organizationId, apiKeyId: "key_reader", tier: "free", scopes: ["read"] };
 }
 
+/**
+ * A request that is never answered. It ends only as a fetch does, when the
+ * time limit it was given passes, so code that gives it none waits for ever.
+ */
+export function noAnswer(signal?: AbortSignal | null): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    signal?.addEventListener("abort", () => reject(signal.reason));
+  });
+}
+
+/** Makes every time limit (AbortSignal.timeout) pass after 10 ms. */
+export function shortLimits(): void {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  vi.spyOn(AbortSignal, "timeout").mockImplementation(() => timeout(10));
+}
+
 // Mock D1 result types
 interface D1Result {
   results: unknown[];

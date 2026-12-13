@@ -93,6 +93,7 @@ import {
   shardConversationCounts,
   withShardCounts,
 } from "../services/shards.js";
+import { D1_MAX_BYTES, databaseSize, recentReadings, storageReport } from "../services/storage-watch.js";
 import { PAID_TIERS, TIER_LIMITS, sqlTierList, type Tier } from "@getengram/shared";
 
 type AdminEnv = { Bindings: Env };
@@ -2331,16 +2332,21 @@ admin.post("/reindex-tags", async (c) => {
   });
 });
 
-// GET /admin/db-stats — real page-level D1 size + free space, plus per-table
-// byte sizes when dbstat is available. freelist_bytes is the actual headroom
-// for new writes (freed pages new inserts reuse); size_bytes vs the 10 GB cap
-// is how close we are to re-wedging. Read-only; safe to call anytime.
+// GET /admin/db-stats — the size D1 gives for a database: size_bytes vs the
+// 10 GB cap is how close we are to re-wedging. Free space and per-table byte
+// sizes are added where SQLite allows them. D1 refuses both, and the answer
+// says so in pragma_error and dbstat_error. Read-only; safe to call anytime.
 admin.get("/db-stats", async (c) => {
   // One database at a time: ?db=SHARD_<NAME> for a shard, the main one by
   // default (engram#394).
   const db = databaseNamed(c.env, c.req.query("db"));
   if (!db) return c.json({ error: "unknown or unbound database" }, 400);
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = { cap_bytes: D1_MAX_BYTES };
+  try {
+    out.size_bytes = await databaseSize(db);
+  } catch (e) {
+    out.size_error = e instanceof Error ? e.message : String(e);
+  }
   try {
     const pc = await db.prepare("PRAGMA page_count").first<{ page_count: number }>();
     const ps = await db.prepare("PRAGMA page_size").first<{ page_size: number }>();
@@ -2350,10 +2356,8 @@ admin.get("/db-stats", async (c) => {
     const freelist = fl?.freelist_count ?? 0;
     out.page_size = pageSize;
     out.page_count = pageCount;
-    out.size_bytes = pageCount * pageSize;
     out.freelist_pages = freelist;
     out.freelist_bytes = freelist * pageSize;
-    out.cap_bytes = 10 * 1024 * 1024 * 1024;
   } catch (e) {
     out.pragma_error = e instanceof Error ? e.message : String(e);
   }
@@ -2367,6 +2371,14 @@ admin.get("/db-stats", async (c) => {
     out.dbstat_error = e instanceof Error ? e.message : String(e);
   }
   return c.json(out);
+});
+
+// GET /admin/database-sizes — every database's size against the 10 GB cap,
+// its change over a day and a week and what its last nightly clear did, as
+// in the daily report, with the hourly readings of the last 8 days
+// (engram#862). It reads only the small table of readings.
+admin.get("/database-sizes", async (c) => {
+  return c.json({ databases: await storageReport(c.env), readings: await recentReadings(c.env) });
 });
 
 admin.post("/reclaim-space", async (c) => {

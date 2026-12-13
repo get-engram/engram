@@ -834,6 +834,38 @@ describe("ChunkMoverDO (engram#384)", () => {
       expect((await shardCall(m, "/daily?db=SHARD_A", { method: "POST" })).body).toMatchObject({ started: true, cur: 40 });
     });
 
+    it("leaves a shard's clear stopped when an operator stopped it", async () => {
+      const m = new ChunkMoverDO(fs.state, shardEnv());
+      const post = (path: string, body?: unknown) =>
+        shardCall(m, `${path}?db=SHARD_A`, { method: "POST", ...(body ? { body: JSON.stringify(body) } : {}) });
+      const runToTheEnd = async () => {
+        clear.mockResolvedValueOnce(page({ scanned: 40, cleared: 40, nextAfter: 40, done: true }));
+        fs.clearFired();
+        await m.alarm();
+      };
+      // Whatever it was clearing: a nightly run would start over every account.
+      for (const org of [undefined, "org_a"]) {
+        await post("/start", { mode: "clear", maxClears: 100, org });
+        await post("/stop");
+        expect((await post("/daily")).body).toEqual({
+          started: false,
+          reason: "no clear across every organization has finished yet, and the last one was stopped by admin",
+        });
+        expect(fs.saved()).toMatchObject({ active: false, stoppedReason: "stopped by admin" });
+      }
+      // Stopping a copy says nothing about clearing.
+      await post("/start", { mode: "copy" });
+      await post("/stop");
+      expect((await post("/daily")).body).toMatchObject({ started: true, cur: 0 });
+      await post("/stop");
+      // Once one has been run to its end by hand, the nights go on from there.
+      await post("/start", { mode: "clear", maxClears: 100 });
+      await runToTheEnd();
+      expect((await post("/daily")).body).toMatchObject({ started: true, cur: 40 });
+      await post("/stop");
+      expect((await post("/daily")).body).toMatchObject({ started: true, cur: 40 });
+    });
+
     it("keeps its database for good: a request for another one is refused, even after a restart", async () => {
       const e = shardEnv();
       const m = new ChunkMoverDO(fs.state, e);

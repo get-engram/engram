@@ -76,6 +76,8 @@ import type { Env } from "../types.js";
 const DAILY_MAX_CLEARS = 300_000;
 /** A clear that stopped like this is never followed by a nightly one. */
 const UNSAFE_STOP = /^(lost|restore failed)/;
+/** What a run that an operator ended with /stop says. */
+const STOPPED_BY_ADMIN = "stopped by admin";
 
 const BATCHES_PER_ALARM = 4;
 const REARM_MS = 750;
@@ -324,9 +326,13 @@ export class ChunkMoverDO {
       if (s?.mode === "clear" && s.stoppedReason && UNSAFE_STOP.test(s.stoppedReason)) {
         return Response.json({ started: false, reason: `the last clear stopped: ${s.stoppedReason}` });
       }
-      const from = (await this.state.storage.get("dailyFrom")) ?? (this.binding === "DB" ? undefined : 0);
+      // A shard that was never cleared starts at its first row, unless an
+      // operator stopped its clear: then starting again is up to them.
+      const stopped = s?.mode === "clear" && s.stoppedReason === STOPPED_BY_ADMIN;
+      const from = (await this.state.storage.get("dailyFrom")) ?? (this.binding === "DB" || stopped ? undefined : 0);
       if (typeof from !== "number") {
-        return Response.json({ started: false, reason: "no clear across every organization has finished yet" });
+        const reason = "no clear across every organization has finished yet";
+        return Response.json({ started: false, reason: stopped ? `${reason}, and the last one was ${s.stoppedReason}` : reason });
       }
       return this.begin({
         mode: "clear",
@@ -344,7 +350,7 @@ export class ChunkMoverDO {
       if (!s) return Response.json({ stopped: false, reason: "never started" });
       if (s.active) {
         s.active = false;
-        s.stoppedReason = "stopped by admin";
+        s.stoppedReason = STOPPED_BY_ADMIN;
         s.finishedAt = new Date().toISOString();
         await this.save(s);
       }

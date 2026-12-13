@@ -20,7 +20,7 @@ import {
 import { rebuildLostChunk } from "./chunk-rebuild.js";
 import { mapConcurrent } from "../utils/map-concurrent.js";
 import type { Env } from "../types.js";
-import { allDatabases } from "./shards.js";
+import { allDatabases, residenceIn } from "./shards.js";
 
 /**
  * One page of the engram#384 chunk job: copy chunk text to R2, verify the
@@ -44,6 +44,13 @@ import { allDatabases } from "./shards.js";
  * mode that walks rows checks its object is there and reports it as `lost`
  * if not. Counts, chunk ids and object keys only — no text leaves this
  * module.
+ *
+ * Rows whose organization's data is in another database (engram#864) are
+ * stepped over in every mode that walks rows: an old copy a move left
+ * behind, or one still being made. The organization deletes from its own
+ * database and from R2, so such a row can point at text that was deleted:
+ * checked, it would read as lost; copied or repaired, it would bring the
+ * text back.
  */
 
 /** The modes that copy or compare, walking conversation_chunks by rowid. */
@@ -125,6 +132,8 @@ export interface ChunkMoverCounts {
   unrecognized: number;
   /** orphans: the chunk's row belongs to another conversation. Reported, never touched. */
   misfiled: number;
+  /** copy, verify, clear: row of an organization whose data is in another database. Not looked at. */
+  elsewhere: number;
 }
 
 export interface ChunkMoverBatch extends ChunkMoverCounts {
@@ -135,9 +144,9 @@ export interface ChunkMoverBatch extends ChunkMoverCounts {
   /** Chunk ids with a problem (missing, mismatched, failed, lost). */
   problems: string[];
   /**
-   * clear: the lowest rowid on the page of a row left for a later run
-   * because it was written inside the settle window. Absent when the page
-   * had none.
+   * clear: the lowest rowid on the page of a row left for a later run:
+   * written inside the settle window, or of an organization a move is still
+   * copying into this database. Absent when the page had none.
    */
   firstYoung?: number;
 }
@@ -164,10 +173,17 @@ export function emptyCounts(): ChunkMoverCounts {
     orphans: 0,
     unrecognized: 0,
     misfiled: 0,
+    elsewhere: 0,
   };
 }
 
 const keyOf = (r: { conversation_id: string; id: string }) => chunkObjectKey(r.conversation_id, r.id);
+
+/** A database to walk: its binding name and its handle. */
+export interface WalkedDatabase {
+  binding: string;
+  db: D1Database;
+}
 
 /**
  * engram#394: copy, verify and clear read and write conversation_chunks and
@@ -175,8 +191,33 @@ const keyOf = (r: { conversation_id: string; id: string }) => chunkObjectKey(r.c
  * in place of the main one. Not for the orphan sweep, which asks every
  * database (allDatabases) whether a row still points at an object.
  */
-function onDatabase(env: Env, db: D1Database | undefined): Env {
-  return db && db !== env.DB ? { ...env, DB: db } : env;
+function onDatabase(env: Env, on: WalkedDatabase | undefined): Env {
+  return on && on.db !== env.DB ? { ...env, DB: on.db } : env;
+}
+
+/**
+ * Leaves out of a page the rows whose organization's data is in another
+ * database, counting them. The page has been read by now, so an
+ * organization whose move finished while it was being read counts as moved.
+ */
+async function rowsHere<T extends ChunkCopyRow>(
+  env: Env,
+  binding: string,
+  rows: T[],
+  out: ChunkMoverBatch,
+): Promise<{ here: T[]; arriving: T[] }> {
+  const residence = await residenceIn(env, binding);
+  const here: T[] = [];
+  const arriving: T[] = [];
+  for (const r of rows) {
+    const at = residence(r.organization_id);
+    if (at === "here") here.push(r);
+    else {
+      out.elsewhere++;
+      if (at === "arriving") arriving.push(r);
+    }
+  }
+  return { here, arriving };
 }
 
 export async function runChunkMoverBatch(
@@ -188,10 +229,11 @@ export async function runChunkMoverBatch(
     repair?: boolean;
     limit?: number;
     /** The database to walk (engram#394); the main one when absent. */
-    db?: D1Database;
+    on?: WalkedDatabase;
   },
 ): Promise<ChunkMoverBatch> {
-  env = onDatabase(env, opts.db);
+  const whole = env;
+  env = onDatabase(env, opts.on);
   const limit = opts.limit ?? MOVER_PAGE;
   const page = await getChunkCopyPage(env.DB, opts.after, limit, opts.org ?? null);
   const rows = page.results ?? [];
@@ -203,8 +245,9 @@ export async function runChunkMoverBatch(
     problems: [],
   };
 
-  await checkClearedRows(env, rows.filter(isTextInR2Only), out, opts.mode === "verify" && opts.repair === true);
-  const inline = rows.filter((r) => !isTextInR2Only(r));
+  const { here } = await rowsHere(whole, opts.on?.binding ?? "DB", rows, out);
+  await checkClearedRows(env, here.filter(isTextInR2Only), out, opts.mode === "verify" && opts.repair === true);
+  const inline = here.filter((r) => !isTextInR2Only(r));
 
   let toWrite: ChunkCopyRow[];
   if (opts.mode === "copy") {
@@ -372,10 +415,11 @@ export async function runChunkClearBatch(
     limit?: number;
     settleSeconds?: number;
     /** The database to walk (engram#394); the main one when absent. */
-    db?: D1Database;
+    on?: WalkedDatabase;
   },
 ): Promise<ChunkMoverBatch> {
-  env = onDatabase(env, opts.db);
+  const whole = env;
+  env = onDatabase(env, opts.on);
   const limit = Math.min(opts.limit ?? CLEAR_PAGE, CLEAR_PAGE);
   const settleSeconds = opts.settleSeconds ?? CLEAR_SETTLE_SECONDS;
   const page = await getChunkClearPage(env.DB, {
@@ -394,10 +438,13 @@ export async function runChunkClearBatch(
     problems: [],
   };
 
-  await checkClearedRows(env, rows.filter(isTextInR2Only), out);
+  const { here, arriving } = await rowsHere(whole, opts.on?.binding ?? "DB", rows, out);
+  // Rows a move is still bringing in will need a clear once it has finished.
+  if (arriving.length > 0) out.firstYoung = arriving[0].rid;
+  await checkClearedRows(env, here.filter(isTextInR2Only), out);
 
   const candidates: ChunkCopyRow[] = [];
-  for (const r of rows) {
+  for (const r of here) {
     if (isTextInR2Only(r)) continue;
     if (r.chunk_encoding !== null) {
       // Text in the column but an encoding set: nothing writes this, so it

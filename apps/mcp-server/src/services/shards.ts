@@ -217,6 +217,34 @@ export async function rowsAcrossOrgs<T>(
   return out;
 }
 
+/**
+ * Whose rows a database holds. "here": the organization reads and writes
+ * them. "arriving": a move is still copying them in. "left": a finished
+ * move left them behind, and they wait to be dropped.
+ */
+export type Residence = "here" | "arriving" | "left";
+
+/**
+ * Tells, for rows found in `binding`, whether their organization's data is
+ * in that database. A walk over one database's rows has to ask: an
+ * organization that deletes a conversation removes it from its own database
+ * and its text from R2, and neither an old copy nor a half-made one hears
+ * of it (a move in progress catches up later).
+ */
+export async function residenceIn(env: Env, binding: string): Promise<(organizationId: string) => Residence> {
+  if (shardBindings(env).length === 0) return () => "here";
+  const rows = await env.DB
+    .prepare("SELECT organization_id, binding, moving_to FROM org_databases")
+    .all<{ organization_id: string; binding: string; moving_to: string | null }>();
+  const catalog = new Map((rows.results ?? []).map((r) => [r.organization_id, r]));
+  return (organizationId) => {
+    const row = catalog.get(organizationId);
+    // No row means the main database (orgDatabases).
+    if ((row?.binding ?? "DB") === binding) return "here";
+    return row?.moving_to === binding ? "arriving" : "left";
+  };
+}
+
 /** The database a binding name refers to, for the operator's one-database tools. */
 export function databaseNamed(env: Env, binding: string | undefined): D1Database | null {
   if (!binding || binding === "DB") return env.DB;

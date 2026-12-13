@@ -7,7 +7,7 @@
  */
 import { describe, it, expect } from "vitest";
 import app from "../index.js";
-import { consumeAuthorizationCode, claimRefreshGrace } from "@getengram/db";
+import { exchangeAuthorizationCode, redeemRefreshGrace, type NewTokenPair } from "@getengram/db";
 import { normalizeClientName } from "../oauth/router.js";
 import { createOAuthD1, createOAuthEnv, signSupabaseJwt, pkcePair } from "./oauth-helpers.js";
 
@@ -99,6 +99,13 @@ async function mcpStatus(env: Env, token: string): Promise<number> {
   return res.status;
 }
 
+const newPair = (n: number): NewTokenPair => ({
+  accessHash: `at_${n}`,
+  accessExpiresAt: "2999-01-01 00:00:00",
+  refreshHash: `rt_${n}`,
+  refreshExpiresAt: "2999-01-01 00:00:00",
+});
+
 /** Push every rotation in the table an hour into the past. */
 async function ageRotations(db: D1Database): Promise<void> {
   const anHourAgo = new Date(Date.now() - 3_600_000).toISOString().slice(0, 19).replace("T", " ");
@@ -112,7 +119,7 @@ async function ageRotations(db: D1Database): Promise<void> {
 // #453 — authorization-code redemption is atomic
 // ---------------------------------------------------------------------------
 describe("authorization code: conditional consume (#453)", () => {
-  it("consumeAuthorizationCode changes one row the first time and none after", async () => {
+  it("exchangeAuthorizationCode stores a pair the first time and none after", async () => {
     const db = createOAuthD1();
     await db
       .prepare(
@@ -120,9 +127,11 @@ describe("authorization code: conditional consume (#453)", () => {
       )
       .bind("h1", "c1", "org", REDIRECT, "chal", "S256", "engram:read", "2999-01-01 00:00:00")
       .run();
-    expect((await consumeAuthorizationCode(db, "h1")).meta.changes).toBe(1);
-    expect((await consumeAuthorizationCode(db, "h1")).meta.changes).toBe(0);
-    expect((await consumeAuthorizationCode(db, "never-issued")).meta.changes).toBe(0);
+    expect(await exchangeAuthorizationCode(db, "h1", newPair(1))).toBe(true);
+    expect(await exchangeAuthorizationCode(db, "h1", newPair(2))).toBe(false);
+    expect(await exchangeAuthorizationCode(db, "never-issued", newPair(3))).toBe(false);
+    expect(tablesOf(db).oauth_access_tokens.map((r) => r.token_hash)).toEqual(["at_1"]);
+    expect(tablesOf(db).oauth_refresh_tokens.map((r) => r.token_hash)).toEqual(["rt_1"]);
   });
 
   it("a stale read cannot double-spend a code: the UPDATE is the lock", async () => {
@@ -138,7 +147,7 @@ describe("authorization code: conditional consume (#453)", () => {
     const realPrepare = db.prepare.bind(db);
     (db as unknown as { prepare: (sql: string) => unknown }).prepare = (sql: string) =>
       realPrepare(
-        /SELECT[\s\S]*FROM oauth_authorization_codes/i.test(sql)
+        /^\s*SELECT[\s\S]*FROM oauth_authorization_codes/i.test(sql)
           ? sql.replace(/AND consumed_at IS NULL/i, "")
           : sql,
       );
@@ -244,14 +253,15 @@ describe("refresh reuse grace is single-redemption (#446)", () => {
     expect(chains.every((r) => r.revoked_at != null)).toBe(true);
   });
 
-  it("claimRefreshGrace never succeeds on a token that was revoked without rotation", async () => {
+  it("redeemRefreshGrace never succeeds on a token that was revoked without rotation", async () => {
     const db = createOAuthD1();
     await db
       .prepare("INSERT INTO oauth_refresh_tokens (token_hash, client_id, organization_id, scope, expires_at) VALUES (?, ?, ?, ?, ?)")
       .bind("rt_revoked", "c", "org", "engram:read", "2999-01-01 00:00:00")
       .run();
     await db.prepare("UPDATE oauth_refresh_tokens SET revoked_at = datetime('now') WHERE token_hash = ?").bind("rt_revoked").run();
-    expect((await claimRefreshGrace(db, "rt_revoked")).meta.changes).toBe(0);
+    expect(await redeemRefreshGrace(db, "rt_revoked", newPair(1))).toBe(false);
+    expect(tablesOf(db).oauth_access_tokens ?? []).toHaveLength(0);
   });
 
   it("a token revoked by the dashboard (not rotated) gets no grace", async () => {

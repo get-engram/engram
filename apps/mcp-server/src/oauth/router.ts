@@ -16,16 +16,15 @@ import {
   getOAuthClient,
   insertAuthorizationCode,
   getAuthorizationCode,
-  consumeAuthorizationCode,
-  insertAccessToken,
-  insertRefreshToken,
+  exchangeAuthorizationCode,
   getRefreshToken,
   rotateRefreshToken,
-  claimRefreshGrace,
+  redeemRefreshGrace,
   revokeOAuthConnection,
   getOrganizationByEmail,
   insertOrganizationWithOwner,
   upsertOrgIdentity,
+  type NewTokenPair,
 } from "@getengram/db";
 import { verifySupabaseJwt } from "../utils/jwt.js";
 import { ipThrottle } from "../middleware/ip-throttle.js";
@@ -37,7 +36,14 @@ import type { Env } from "../types.js";
 
 type HonoEnv = { Bindings: Env };
 
-const ACCESS_TTL_SECONDS = 60 * 60; // 1 hour
+/**
+ * 12 hours (engram#399). It was one, and every time an app failed to renew in
+ * time the person had to connect it again, or lost what it tried to save. A
+ * short life is for servers that don't look a token up when it is used. This
+ * one does, on every request, so disconnecting an app stops it at once
+ * however long its token had left.
+ */
+const ACCESS_TTL_SECONDS = 60 * 60 * 12;
 const REFRESH_TTL_SECONDS = 60 * 60 * 24 * 60; // 60 days
 const CODE_TTL_SECONDS = 60 * 10; // 10 minutes
 
@@ -476,35 +482,32 @@ oauth.post("/token", async (c) => {
   );
 });
 
-async function issueTokens(
-  c: { env: Env; json: (body: unknown, status?: number) => Response },
-  clientId: string,
-  organizationId: string,
+/** A new access and refresh token: what the app is sent, and what we keep of them. */
+async function newTokens(): Promise<{ access: string; refresh: string; kept: NewTokenPair }> {
+  const access = generateAccessToken();
+  const refresh = generateRefreshToken();
+  return {
+    access,
+    refresh,
+    kept: {
+      accessHash: await hashApiKey(access),
+      accessExpiresAt: expiryFromNow(ACCESS_TTL_SECONDS),
+      refreshHash: await hashApiKey(refresh),
+      refreshExpiresAt: expiryFromNow(REFRESH_TTL_SECONDS),
+    },
+  };
+}
+
+function tokenResponse(
+  c: { json: (body: unknown, status?: number) => Response },
+  tokens: { access: string; refresh: string },
   scope: string,
 ) {
-  const accessToken = generateAccessToken();
-  const refreshToken = generateRefreshToken();
-  await insertAccessToken(
-    c.env.DB,
-    await hashApiKey(accessToken),
-    clientId,
-    organizationId,
-    scope,
-    expiryFromNow(ACCESS_TTL_SECONDS),
-  );
-  await insertRefreshToken(
-    c.env.DB,
-    await hashApiKey(refreshToken),
-    clientId,
-    organizationId,
-    scope,
-    expiryFromNow(REFRESH_TTL_SECONDS),
-  );
   return c.json({
-    access_token: accessToken,
+    access_token: tokens.access,
     token_type: "Bearer",
     expires_in: ACCESS_TTL_SECONDS,
-    refresh_token: refreshToken,
+    refresh_token: tokens.refresh,
     scope,
   });
 }
@@ -558,15 +561,14 @@ async function handleAuthorizationCodeGrant(
     return c.json({ error: "invalid_grant", error_description: "PKCE verification failed" }, 400);
   }
 
-  // Single-use, atomically: the conditional UPDATE is the lock. Two
-  // concurrent exchanges of one code both pass the SELECT and PKCE checks
-  // above; only the one whose UPDATE flips consumed_at may mint tokens. The
-  // other sees zero changes and is refused exactly like a replay (#453).
-  const consumed = await consumeAuthorizationCode(c.env.DB, codeHash);
-  if (consumed.meta.changes !== 1) {
+  // Single-use, atomically. Two concurrent exchanges of one code both pass
+  // the SELECT and PKCE checks above; one gets its tokens stored, and the
+  // other is refused exactly like a replay (#453).
+  const tokens = await newTokens();
+  if (!(await exchangeAuthorizationCode(c.env.DB, codeHash, tokens.kept))) {
     return c.json({ error: "invalid_grant", error_description: "Code invalid, expired, or used" }, 400);
   }
-  return issueTokens(c, clientId, row.organization_id, row.scope);
+  return tokenResponse(c, tokens, row.scope);
 }
 
 async function handleRefreshTokenGrant(
@@ -592,6 +594,7 @@ async function handleRefreshTokenGrant(
   if (!row || row.client_id !== clientId) {
     return c.json({ error: "invalid_grant", error_description: "Unknown refresh token" }, 400);
   }
+  const tokens = await newTokens();
   // Reuse detection. An already-rotated or revoked token is EITHER a replay
   // attack OR a client that never received the successor (dropped response,
   // retry, a second process sharing the same credential store). Those look
@@ -604,15 +607,14 @@ async function handleRefreshTokenGrant(
       rotatedAgeMs >= 0 &&
       rotatedAgeMs < REFRESH_REUSE_GRACE_SECONDS * 1000;
 
-    // The grace is redeemable ONCE per rotated token. Claiming it is a
-    // conditional UPDATE, so two callers inside the window — a client
-    // retrying a dropped response and a thief replaying the same token —
-    // cannot both walk away with a pair: exactly one claim changes the row,
-    // every other presentation is reuse (#446).
-    const graceClaimed =
-      withinGrace && (await claimRefreshGrace(c.env.DB, tokenHash)).meta.changes === 1;
+    // The grace is redeemable ONCE per rotated token. Two callers inside the
+    // window — a client retrying a dropped response and a thief replaying
+    // the same token — cannot both walk away with a pair: exactly one gets
+    // its pair stored, every other presentation is reuse (#446).
+    const graceRedeemed =
+      withinGrace && (await redeemRefreshGrace(c.env.DB, tokenHash, tokens.kept));
 
-    if (!graceClaimed) {
+    if (!graceRedeemed) {
       console.warn(
         `[oauth] refresh reuse ${withinGrace ? "(grace already used)" : "outside grace"} — ` +
           `revoking org=${row.organization_id} client=${clientId} ` +
@@ -628,71 +630,24 @@ async function handleRefreshTokenGrant(
       return c.json({ error: "invalid_grant", error_description: "Refresh token reuse detected" }, 400);
     }
 
-    // Benign race. Issue a fresh pair WITHOUT re-rotating this row: its
-    // existing `rotated_to` still points at the successor the other caller
-    // received, so both callers end up holding a usable token and neither is
-    // signed out. Deliberately not idempotent — only hashes are stored, so
-    // the original successor cannot be replayed.
+    // Benign race. A fresh pair WITHOUT re-rotating this row: its existing
+    // `rotated_to` still points at the successor the other caller received,
+    // so both callers end up holding a usable token and neither is signed
+    // out. Deliberately not idempotent — only hashes are stored, so the
+    // original successor cannot be replayed.
     console.info(
       `[oauth] refresh reuse within ${REFRESH_REUSE_GRACE_SECONDS}s grace — treating as race, ` +
         `org=${row.organization_id} client=${clientId} rotated_age_ms=${rotatedAgeMs}`,
     );
-    const raceRefresh = generateRefreshToken();
-    const raceAccess = generateAccessToken();
-    await insertAccessToken(
-      c.env.DB,
-      await hashApiKey(raceAccess),
-      clientId,
-      row.organization_id,
-      row.scope,
-      expiryFromNow(ACCESS_TTL_SECONDS),
-    );
-    await insertRefreshToken(
-      c.env.DB,
-      await hashApiKey(raceRefresh),
-      clientId,
-      row.organization_id,
-      row.scope,
-      expiryFromNow(REFRESH_TTL_SECONDS),
-    );
-    return c.json({
-      access_token: raceAccess,
-      token_type: "Bearer",
-      expires_in: ACCESS_TTL_SECONDS,
-      refresh_token: raceRefresh,
-      scope: row.scope,
-    });
+    return tokenResponse(c, tokens, row.scope);
   }
   if (sqliteDateTime(new Date()) > row.expires_at) {
     return c.json({ error: "invalid_grant", error_description: "Refresh token expired" }, 400);
   }
 
-  const newRefresh = generateRefreshToken();
-  const newRefreshHash = await hashApiKey(newRefresh);
-  await rotateRefreshToken(c.env.DB, tokenHash, newRefreshHash);
-
-  const accessToken = generateAccessToken();
-  await insertAccessToken(
-    c.env.DB,
-    await hashApiKey(accessToken),
-    clientId,
-    row.organization_id,
-    row.scope,
-    expiryFromNow(ACCESS_TTL_SECONDS),
-  );
-  await insertRefreshToken(
-    c.env.DB,
-    newRefreshHash,
-    clientId,
-    row.organization_id,
-    row.scope,
-    expiryFromNow(REFRESH_TTL_SECONDS),
-  );
-  return c.json({
-    access_token: accessToken,
-    token_type: "Bearer",
-    expires_in: ACCESS_TTL_SECONDS,
-    refresh_token: newRefresh,
-    scope: row.scope,
-  });
+  if (!(await rotateRefreshToken(c.env.DB, tokenHash, tokens.kept))) {
+    // Disconnected since it was read above.
+    return c.json({ error: "invalid_grant", error_description: "Refresh token revoked" }, 400);
+  }
+  return tokenResponse(c, tokens, row.scope);
 }

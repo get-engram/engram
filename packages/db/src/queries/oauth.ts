@@ -100,40 +100,86 @@ export function getAuthorizationCode(db: D1Database, codeHash: string) {
 }
 
 /**
- * Consume an authorization code. Conditional on `consumed_at IS NULL` so the
- * UPDATE itself is the single-use lock: two concurrent exchanges of one code
- * both pass the SELECT, but only one flips the row. Callers must check
- * `meta.changes === 1` before issuing tokens (engram#453).
+ * A new access token and refresh token, about to be stored. Only their
+ * hashes are kept.
  */
-export function consumeAuthorizationCode(db: D1Database, codeHash: string) {
-  return db
-    .prepare(
-      "UPDATE oauth_authorization_codes SET consumed_at = datetime('now') WHERE code_hash = ? AND consumed_at IS NULL",
-    )
-    .bind(codeHash)
-    .run();
+export interface NewTokenPair {
+  accessHash: string;
+  accessExpiresAt: string;
+  refreshHash: string;
+  refreshExpiresAt: string;
+}
+
+/**
+ * Store a new pair and use up what it was given for (an authorization code or
+ * an older refresh token), all or nothing. Returns whether the pair was
+ * stored: not when `usable` no longer held for that row.
+ *
+ * These used to be three writes, one after the other. When a later one failed,
+ * the app was left with nothing that worked: its old token was used up and
+ * the new one was never stored. Its next try looked like a stolen token being
+ * replayed, so the whole connection was revoked and the person had to connect
+ * again by hand.
+ *
+ * The pair takes its client, organization and scope from the row it replaces.
+ * A batch is one transaction, so `usable` reads the same in all three
+ * statements, and of two requests that come together only one can win where
+ * `usable` allows one.
+ */
+async function storePair(
+  db: D1Database,
+  from: { table: string; column: string; hash: string; usable: string },
+  pair: NewTokenPair,
+  use: (where: string) => D1PreparedStatement,
+): Promise<boolean> {
+  const where = `WHERE ${from.column} = ? AND ${from.usable}`;
+  const insert = (table: string, hash: string, expiresAt: string) =>
+    db
+      .prepare(
+        `INSERT INTO ${table} (token_hash, client_id, organization_id, scope, expires_at)
+         SELECT ?, client_id, organization_id, scope, ? FROM ${from.table} ${where}`,
+      )
+      .bind(hash, expiresAt, from.hash);
+  try {
+    const results = await db.batch([
+      insert("oauth_access_tokens", pair.accessHash, pair.accessExpiresAt),
+      insert("oauth_refresh_tokens", pair.refreshHash, pair.refreshExpiresAt),
+      use(where),
+    ]);
+    return results[2].meta.changes === 1;
+  } catch (err) {
+    // The batch may have been applied and only the answer lost. The new
+    // token's own row tells: no one else has ever seen its hash.
+    if (await getRefreshToken(db, pair.refreshHash)) return true;
+    throw err;
+  }
+}
+
+/**
+ * Exchange an authorization code for its first pair. The code works once: of
+ * two concurrent exchanges that both read it as unused, one gets a pair
+ * (engram#453).
+ */
+export function exchangeAuthorizationCode(db: D1Database, codeHash: string, pair: NewTokenPair) {
+  return storePair(
+    db,
+    {
+      table: "oauth_authorization_codes",
+      column: "code_hash",
+      hash: codeHash,
+      usable: "consumed_at IS NULL",
+    },
+    pair,
+    (where) =>
+      db
+        .prepare(`UPDATE oauth_authorization_codes SET consumed_at = datetime('now') ${where}`)
+        .bind(codeHash),
+  );
 }
 
 // ---------------------------------------------------------------------------
 // Access tokens
 // ---------------------------------------------------------------------------
-
-export function insertAccessToken(
-  db: D1Database,
-  tokenHash: string,
-  clientId: string,
-  organizationId: string,
-  scope: string,
-  expiresAt: string,
-) {
-  return db
-    .prepare(
-      `INSERT INTO oauth_access_tokens (token_hash, client_id, organization_id, scope, expires_at)
-       VALUES (?, ?, ?, ?, ?)`,
-    )
-    .bind(tokenHash, clientId, organizationId, scope, expiresAt)
-    .run();
-}
 
 /**
  * Single-query auth lookup mirroring getApiKeyWithOrg: joins access token →
@@ -180,23 +226,6 @@ export function clearOAuthTokensByOrg(db: D1Database, organizationId: string) {
 // Refresh tokens (rotated on use)
 // ---------------------------------------------------------------------------
 
-export function insertRefreshToken(
-  db: D1Database,
-  tokenHash: string,
-  clientId: string,
-  organizationId: string,
-  scope: string,
-  expiresAt: string,
-) {
-  return db
-    .prepare(
-      `INSERT INTO oauth_refresh_tokens (token_hash, client_id, organization_id, scope, expires_at)
-       VALUES (?, ?, ?, ?, ?)`,
-    )
-    .bind(tokenHash, clientId, organizationId, scope, expiresAt)
-    .run();
-}
-
 export function getRefreshToken(db: D1Database, tokenHash: string) {
   return db
     .prepare("SELECT * FROM oauth_refresh_tokens WHERE token_hash = ?")
@@ -213,37 +242,56 @@ export function getRefreshToken(db: D1Database, tokenHash: string) {
     }>();
 }
 
-/** Mark a refresh token as rotated to a successor (used during refresh). */
-export function rotateRefreshToken(
-  db: D1Database,
-  tokenHash: string,
-  successorHash: string,
-) {
-  return db
-    .prepare(
-      "UPDATE oauth_refresh_tokens SET rotated_to = ?, revoked_at = datetime('now') WHERE token_hash = ?",
-    )
-    .bind(successorHash, tokenHash)
-    .run();
+/**
+ * Replace a refresh token with a new pair. Two refreshes that arrive together
+ * with the same token each get one, as a client with several processes sends
+ * them. Not when the token was revoked without being replaced: an app
+ * disconnected while it was refreshing stays disconnected.
+ */
+export function rotateRefreshToken(db: D1Database, tokenHash: string, pair: NewTokenPair) {
+  return storePair(
+    db,
+    {
+      table: "oauth_refresh_tokens",
+      column: "token_hash",
+      hash: tokenHash,
+      usable: "(revoked_at IS NULL OR rotated_to IS NOT NULL)",
+    },
+    pair,
+    (where) =>
+      db
+        .prepare(
+          `UPDATE oauth_refresh_tokens SET rotated_to = ?, revoked_at = datetime('now') ${where}`,
+        )
+        .bind(pair.refreshHash, tokenHash),
+  );
 }
 
 /**
- * Claim the one-time reuse grace on an already-rotated refresh token.
- * Conditional UPDATE: exactly one presentation of a rotated token can turn
- * `meta.changes === 1`; every later one is reuse (engram#446).
+ * Spend the one-time reuse grace of an already-rotated refresh token on a new
+ * pair. Exactly one presentation of a rotated token can; every later one is
+ * reuse (engram#446).
  */
-export function claimRefreshGrace(db: D1Database, tokenHash: string) {
-  return db
-    .prepare(
-      "UPDATE oauth_refresh_tokens SET grace_used_at = datetime('now') WHERE token_hash = ? AND rotated_to IS NOT NULL AND grace_used_at IS NULL",
-    )
-    .bind(tokenHash)
-    .run();
+export function redeemRefreshGrace(db: D1Database, tokenHash: string, pair: NewTokenPair) {
+  return storePair(
+    db,
+    {
+      table: "oauth_refresh_tokens",
+      column: "token_hash",
+      hash: tokenHash,
+      usable: "rotated_to IS NOT NULL AND grace_used_at IS NULL",
+    },
+    pair,
+    (where) =>
+      db
+        .prepare(`UPDATE oauth_refresh_tokens SET grace_used_at = datetime('now') ${where}`)
+        .bind(tokenHash),
+  );
 }
 
 // Refresh-token reuse detection used to call a refresh-only revoke here
 // (revokeRefreshTokenChain). It left the access tokens the thief had already
-// minted alive for up to an hour, so "detected" did not mean "stopped"
+// minted alive until they expired, so "detected" did not mean "stopped"
 // (engram#442). The token endpoint now uses revokeOAuthConnection below,
 // which also deletes the access tokens.
 
@@ -254,7 +302,7 @@ export function claimRefreshGrace(db: D1Database, tokenHash: string) {
 /**
  * List the OAuth apps an org has an active connection to. A connection is a
  * live (non-revoked, unexpired) refresh token — the durable grant that
- * outlives the 1-hour access tokens. One row per client.
+ * outlives the access tokens. One row per client.
  */
 export function getConnectedAppsByOrg(db: D1Database, organizationId: string) {
   return db

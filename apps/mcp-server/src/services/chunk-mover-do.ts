@@ -75,7 +75,8 @@ import type { Env } from "../types.js";
  *
  * GET /status gives what the last POST /daily did as `nightly`, whatever
  * has run since, and the daily report carries it (engram#862): a clear that
- * does not start, night after night, shows nowhere else.
+ * does not start, night after night, shows nowhere else. A POST /daily that
+ * finds the clear of an earlier one still going leaves that one's record.
  */
 const DAILY_MAX_CLEARS = 300_000;
 /** A clear that stopped like this is never followed by a nightly one. */
@@ -357,7 +358,10 @@ export class ChunkMoverDO {
           stoppedReason: null,
         });
       const refuse = async (reason: string) => {
-        await record({ started: false, reason, runId: null });
+        // Asked twice in one night, the second ask finds the clear that the
+        // first one started. That is still the last clear: its record stays.
+        const last = await this.state.storage.get<StoredNightly>("nightly");
+        if (!s?.active || last?.runId !== s.runId) await record({ started: false, reason, runId: null });
         return Response.json({ started: false, reason });
       };
       if (s?.active) return refuse("a run is active");

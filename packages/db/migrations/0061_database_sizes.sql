@@ -20,13 +20,23 @@ CREATE TABLE database_sizes (
   PRIMARY KEY (binding, hour)
 );
 
--- The highest level, in percent of the limit, already emailed about each
--- database. The row is written before the email goes out and is the claim
--- on it, so two runs of the job at once send one. It is put back as it was
--- when the email could not be sent, and removed once the database is well
--- below the first level, so a later rise is emailed again.
+-- The emails about each database. percent is the highest level, in percent
+-- of the limit, that has been emailed, or that a run is emailing.
+--
+-- The row is written before the email goes out and is the claim on it, so
+-- two runs of the job at once send one. claim is an id of that run's own,
+-- so a run never undoes the claim of another. sent_at stays NULL until the
+-- website has answered that it sent the email. A claim still without it
+-- after an hour no longer holds, and the email is sent again: its run
+-- ended early, or the answer never came.
+--
+-- A row whose email was refused is put back as it was. Once the database
+-- is well below a level, the row goes back to the level under it, or is
+-- removed under the lowest, so a later rise is emailed again.
 CREATE TABLE database_size_alerts (
   binding TEXT PRIMARY KEY,
   percent INTEGER NOT NULL,
-  sent_at TEXT NOT NULL
+  claim TEXT NOT NULL,
+  claimed_at TEXT NOT NULL,
+  sent_at TEXT
 );

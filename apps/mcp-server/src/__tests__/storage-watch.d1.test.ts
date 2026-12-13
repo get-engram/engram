@@ -9,6 +9,7 @@ import {
   storageReport,
   watchDatabaseSizes,
 } from "../services/storage-watch.js";
+import { noAnswer, shortLimits } from "./helpers.js";
 import { applyAllMigrations, applyShardMigrations } from "./miniflare.js";
 import type { Env } from "../types.js";
 
@@ -137,7 +138,7 @@ describe("storage watch (engram#862), against real SQLite", () => {
   /** What the website was sent, refused or not. */
   let posts: Post[];
   /** The website's answer; "throw" never connects. */
-  let answer: (alert: Alert) => number | "throw" | Promise<number>;
+  let answer: (alert: Alert, signal?: AbortSignal | null) => number | "throw" | Promise<number>;
   /** "DB 90", "SHARD_A 95" and so on, in the order sent. */
   const sent = () => posts.map((p) => `${p.body.storage_alert.database} ${p.body.storage_alert.percent}`);
 
@@ -157,7 +158,7 @@ describe("storage watch (engram#862), against real SQLite", () => {
       vi.fn(async (url: string, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as Post["body"];
         posts.push({ url: String(url), auth: new Headers(init?.headers).get("authorization"), body });
-        const status = await answer(body.storage_alert);
+        const status = await answer(body.storage_alert, init?.signal);
         if (status === "throw") throw new Error("connect timeout");
         return new Response(status === 200 ? '{"sent":true}' : "refused", { status });
       }),
@@ -183,7 +184,7 @@ describe("storage watch (engram#862), against real SQLite", () => {
     (
       await main
         .prepare("SELECT binding, percent, sent_at FROM database_size_alerts ORDER BY binding")
-        .all<{ binding: string; percent: number; sent_at: string }>()
+        .all<{ binding: string; percent: number; sent_at: string | null }>()
     ).results;
 
   /** A stored reading from `ago` ms before NOW. */
@@ -488,7 +489,7 @@ describe("storage watch (engram#862), against real SQLite", () => {
       expect(sent()).toEqual(["DB 90"]);
 
       sizes.DB = 9.5 * GB;
-      for (const tick of [2, 3, 4]) await watchDatabaseSizes(env(), NOW + tick * 10 * 60_000);
+      for (const later of [20 * 60_000, 30 * 60_000, 3 * DAY]) await watchDatabaseSizes(env(), NOW + later);
       expect(sent()).toEqual(["DB 90", "DB 95"]);
       expect(await alerts()).toEqual([{ binding: "DB", percent: 95, sent_at: "2026-03-10 14:20:20" }]);
     });
@@ -503,10 +504,8 @@ describe("storage watch (engram#862), against real SQLite", () => {
     it("is one email, at 95%, for a database that passes both between two readings", async () => {
       sizes.DB = 9.7 * GB;
       await watchDatabaseSizes(env(), NOW);
-      sizes.DB = 9.2 * GB;
+      sizes.DB = 9.4 * GB;
       await watchDatabaseSizes(env(), NOW + 10 * 60_000);
-      sizes.DB = 9.7 * GB;
-      await watchDatabaseSizes(env(), NOW + 20 * 60_000);
       expect(sent()).toEqual(["DB 95"]);
     });
 
@@ -528,10 +527,30 @@ describe("storage watch (engram#862), against real SQLite", () => {
       expect(sent()).toEqual(["DB 90", "DB 90"]);
     });
 
+    it("at 95% comes again after the database was below 93%, and not before", async () => {
+      sizes.DB = 9.6 * GB;
+      await watchDatabaseSizes(env(), NOW);
+      sizes.DB = 9.3 * GB;
+      await watchDatabaseSizes(env(), NOW + 10 * 60_000);
+      sizes.DB = 9.6 * GB;
+      await watchDatabaseSizes(env(), NOW + 20 * 60_000);
+      expect(sent()).toEqual(["DB 95"]);
+
+      // Some room was made. That is no news at 90%, so nothing is sent.
+      sizes.DB = 9.3 * GB - 1;
+      for (const tick of [3, 4]) await watchDatabaseSizes(env(), NOW + tick * 10 * 60_000);
+      expect(sent()).toEqual(["DB 95"]);
+      expect(await alerts()).toEqual([{ binding: "DB", percent: 90, sent_at: "2026-03-10 14:00:20" }]);
+
+      sizes.DB = 9.5 * GB;
+      for (const tick of [5, 6]) await watchDatabaseSizes(env(), NOW + tick * 10 * 60_000);
+      expect(sent()).toEqual(["DB 95", "DB 95"]);
+    });
+
     it.each<[string, number | "throw"]>([
       ["is down", 503],
       ["does not know this alert yet", 400],
-      ["never answers", "throw"],
+      ["cannot be reached", "throw"],
     ])("is tried again on the next run when the website %s", async (_why, status) => {
       sizes.DB = 9.1 * GB;
       answer = () => status;
@@ -544,6 +563,55 @@ describe("storage watch (engram#862), against real SQLite", () => {
       await watchDatabaseSizes(env(), NOW + 30 * 60_000);
       expect(sent()).toEqual(["DB 90", "DB 90", "DB 90"]);
       expect(await alerts()).toEqual([{ binding: "DB", percent: 90, sent_at: "2026-03-10 14:20:20" }]);
+    });
+
+    it("is tried again only after an hour when the website gave no answer in time, since it may have sent it", async () => {
+      shortLimits();
+      sizes.DB = 9.1 * GB;
+      answer = (_alert, signal) => noAnswer(signal);
+      for (const tick of [0, 1, 5]) await watchDatabaseSizes(env(), NOW + tick * 10 * 60_000);
+      expect(sent()).toEqual(["DB 90"]);
+      expect(errors).toEqual([
+        "[storage] alert about DB failed: delivery failed: The operation was aborted due to timeout",
+      ]);
+
+      answer = () => 200;
+      for (const tick of [6, 7]) await watchDatabaseSizes(env(), NOW + tick * 10 * 60_000);
+      expect(sent()).toEqual(["DB 90", "DB 90"]);
+      expect(await alerts()).toEqual([{ binding: "DB", percent: 90, sent_at: "2026-03-10 15:00:20" }]);
+    });
+
+    it("at 95% does not wait for one at 90% that got no answer", async () => {
+      shortLimits();
+      sizes.DB = 9.4 * GB;
+      answer = (alert, signal) => (alert.percent === 90 ? noAnswer(signal) : 200);
+      await watchDatabaseSizes(env(), NOW);
+      sizes.DB = 9.5 * GB;
+      for (const tick of [1, 2]) await watchDatabaseSizes(env(), NOW + tick * 10 * 60_000);
+      expect(sent()).toEqual(["DB 90", "DB 95"]);
+      expect(await alerts()).toEqual([{ binding: "DB", percent: 95, sent_at: "2026-03-10 14:10:20" }]);
+    });
+
+    it("is sent an hour later when the run that was sending it ended early, at 90% and at 95%", async () => {
+      let start = NOW;
+      for (const [size, level] of [[9.1, "DB 90"], [9.6, "DB 95"]] as const) {
+        posts = [];
+        sizes.DB = size * GB;
+        await new Promise<void>((sending) => {
+          answer = () => {
+            sending();
+            return noAnswer();
+          };
+          void watchDatabaseSizes(env(), start);
+        });
+
+        answer = () => 200;
+        await watchDatabaseSizes(env(), start + 50 * 60_000);
+        expect(sent()).toEqual([level]);
+        for (const tick of [6, 7]) await watchDatabaseSizes(env(), start + tick * 10 * 60_000);
+        expect(sent()).toEqual([level, level]);
+        start += DAY;
+      }
     });
 
     it("at 95% that fails leaves the 90% one as it was, not to be sent again", async () => {
@@ -633,6 +701,22 @@ describe("storage watch (engram#862), against real SQLite", () => {
       expect(await alerts()).toEqual([{ binding: "DB", percent: 95, sent_at: "2026-03-10 14:10:20" }]);
     });
 
+    it("at 90% that is sent late does not stand in for the 95% one a later run could not send", async () => {
+      shortLimits();
+      sizes.DB = 9.1 * GB;
+      answer = async (alert, signal) => {
+        if (alert.percent === 95) return noAnswer(signal);
+        sizes.DB = 9.6 * GB;
+        await watchDatabaseSizes(env(), NOW + 10 * 60_000);
+        return 200;
+      };
+      await watchDatabaseSizes(env(), NOW);
+      expect(await alerts()).toEqual([{ binding: "DB", percent: 95, sent_at: null }]);
+      answer = () => 200;
+      await watchDatabaseSizes(env(), NOW + HOUR + 10 * 60_000);
+      expect(sent()).toEqual(["DB 90", "DB 95", "DB 95"]);
+    });
+
     it("is tried again when the claim was written but its answer was lost", async () => {
       sizes.DB = 9.1 * GB;
       aroundClaim = async (claim) => {
@@ -647,29 +731,81 @@ describe("storage watch (engram#862), against real SQLite", () => {
       expect(sent()).toEqual(["DB 90"]);
     });
 
-    it("is not sent again because a run that did not get to send it failed", async () => {
-      sizes.DB = 9.1 * GB;
+    it.each([
+      ["90%", []],
+      ["95%", ["DB 90"]],
+    ])("at %s is not sent again because a run that did not get to send it failed", async (level, earlier) => {
+      if (earlier.length > 0) {
+        sizes.DB = 9.1 * GB;
+        await watchDatabaseSizes(env(), NOW - HOUR);
+      }
+      sizes.DB = level === "90%" ? 9.1 * GB : 9.6 * GB;
       aroundClaim = async (claim) => {
-        // Another run claims and sends it first; then this one's answer is lost.
+        // Another run, begun in the same second, claims and sends it first;
+        // then this one's answer is lost.
         aroundClaim = null;
-        await watchDatabaseSizes(env(), NOW + 1_000);
+        await watchDatabaseSizes(env(), NOW);
         await claim();
         throw new Error("D1_ERROR: Network connection lost (test)");
       };
       await watchDatabaseSizes(env(), NOW);
-      expect(await alerts()).toEqual([{ binding: "DB", percent: 90, sent_at: "2026-03-10 14:00:21" }]);
+      expect(await alerts()).toEqual([
+        { binding: "DB", percent: Number.parseInt(level), sent_at: "2026-03-10 14:00:20" },
+      ]);
       await watchDatabaseSizes(env(), NOW + 10 * 60_000);
-      expect(sent()).toEqual(["DB 90"]);
+      expect(sent()).toEqual([...earlier, `DB ${Number.parseInt(level)}`]);
     });
 
-    it("says both what failed and that it stays unsent, when the claim cannot be undone", async () => {
+    it("is sent an hour later when its claim could not be undone, and the log says so", async () => {
       sizes.DB = 9.1 * GB;
       refused = /DELETE FROM database_size_alerts/;
       answer = () => 503;
       await watchDatabaseSizes(env(), NOW);
       expect(errors).toEqual([
-        "[storage] the 90% alert about DB stays claimed, unsent: D1_ERROR: refused (test)",
+        "[storage] the 90% alert about DB may stay claimed for an hour: D1_ERROR: refused (test)",
         "[storage] alert about DB failed: delivery failed: 503 refused",
+      ]);
+
+      refused = null;
+      answer = () => 200;
+      await watchDatabaseSizes(env(), NOW + 50 * 60_000);
+      expect(sent()).toEqual(["DB 90"]);
+      await watchDatabaseSizes(env(), NOW + HOUR);
+      expect(sent()).toEqual(["DB 90", "DB 90"]);
+    });
+
+    it("may be sent twice when it could not be recorded that it was sent, an hour apart", async () => {
+      sizes.DB = 9.1 * GB;
+      refused = /SET sent_at/;
+      await watchDatabaseSizes(env(), NOW);
+      expect(errors).toEqual([
+        "[storage] the 90% email about DB is not on record, so it may be sent again: D1_ERROR: refused (test)",
+      ]);
+
+      refused = null;
+      for (const tick of [5, 6, 7]) await watchDatabaseSizes(env(), NOW + tick * 10 * 60_000);
+      expect(sent()).toEqual(["DB 90", "DB 90"]);
+    });
+
+    it("goes out once an hour while the main database is full and takes no claim", async () => {
+      // A full database refuses every insert and update. Reads and deletes go on.
+      refused = /^\s*(INSERT|UPDATE)\b/;
+      sizes = { DB: 9.9 * GB, SHARD_A: 9.1 * GB };
+      for (const tick of [0, 1, 5]) await watchDatabaseSizes(env(), NOW + tick * 10 * 60_000);
+      expect(sent()).toEqual(["DB 95", "SHARD_A 90"]);
+      for (const tick of [6, 7]) await watchDatabaseSizes(env(), NOW + tick * 10 * 60_000);
+      expect(sent()).toEqual(["DB 95", "SHARD_A 90", "DB 95", "SHARD_A 90"]);
+      expect(await alerts()).toEqual([]);
+    });
+
+    it("does not go out without a claim while the main database has room", async () => {
+      refused = /INTO database_size_alerts/;
+      sizes = { DB: 9.9 * GB - 1, SHARD_A: 10 * GB };
+      await watchDatabaseSizes(env(), NOW);
+      expect(posts).toEqual([]);
+      expect(errors).toEqual([
+        "[storage] alert about DB failed: D1_ERROR: refused (test)",
+        "[storage] alert about SHARD_A failed: D1_ERROR: refused (test)",
       ]);
     });
   });
@@ -694,17 +830,17 @@ describe("storage watch (engram#862), against real SQLite", () => {
       expect(errors).toEqual([]);
     });
 
-    const get = async (path: string, { bearer = ADMIN, db }: { bearer?: string; db?: unknown } = {}) => {
+    const get = async (path: string, bearer = ADMIN) => {
       const res = await app.fetch(
         new Request(`https://mcp.example.test${path}`, { headers: { Authorization: `Bearer ${bearer}` } }),
-        env(db ? { DB: db } : {}),
+        env(),
         ctx,
       );
       return { status: res.status, body: (await res.json()) as Record<string, unknown> };
     };
 
     it("GET /admin/database-sizes: what the report says, and the hourly readings of the last 8 days", async () => {
-      expect((await get("/admin/database-sizes", { bearer: "wrong" })).status).toBe(401);
+      expect((await get("/admin/database-sizes", "wrong")).status).toBe(401);
 
       const now = Date.now();
       const hour = (ago: number) => new Date(now - ago).toISOString().slice(0, 13).replace("T", " ") + ":00:00";
@@ -748,15 +884,21 @@ describe("storage watch (engram#862), against real SQLite", () => {
       });
     });
 
-    it("GET /admin/db-stats measures against the same limit", async () => {
-      // Miniflare refuses the PRAGMAs this route reads; D1 answers them.
-      const stmt = {
-        first: async () => ({ page_count: 100, page_size: 4_096, freelist_count: 5 }),
-        all: async () => ({ results: [] }),
-      };
-      const { body } = await get("/admin/db-stats", { db: { prepare: () => stmt } });
-      expect(body).toMatchObject({ size_bytes: 409_600, freelist_bytes: 20_480, cap_bytes: D1_MAX_BYTES });
+    it("GET /admin/db-stats gives the same size and the same limit", async () => {
+      // Like D1, Miniflare refuses the PRAGMAs, so neither may depend on them.
+      expect((await get("/admin/db-stats?db=SHARD_A")).body).toEqual({
+        size_bytes: 1 * GB,
+        cap_bytes: D1_MAX_BYTES,
+        pragma_error: expect.stringContaining("SQLITE_AUTH"),
+        dbstat_error: expect.stringContaining("dbstat"),
+      });
       expect(D1_MAX_BYTES).toBe(10_000_000_000);
+
+      sizes.DB = new Error("D1_ERROR: broken (test)");
+      expect((await get("/admin/db-stats")).body).toMatchObject({
+        size_error: "D1_ERROR: broken (test)",
+        cap_bytes: D1_MAX_BYTES,
+      });
     });
   });
 });

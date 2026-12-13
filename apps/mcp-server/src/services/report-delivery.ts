@@ -15,9 +15,12 @@ export function describe(err: unknown): string {
 export class DeliveryError extends Error {
   /** False for a refusal (401, 400): it is the same answer every time. */
   readonly retryable: boolean;
-  constructor(message: string, retryable: boolean) {
+  /** True when no answer came in time: the email may have gone out all the same. */
+  readonly timedOut: boolean;
+  constructor(message: string, retryable: boolean, timedOut = false) {
     super(message);
     this.retryable = retryable;
+    this.timedOut = timedOut;
   }
 }
 
@@ -43,7 +46,8 @@ export async function deliver(env: Env, body: unknown): Promise<void> {
       signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
     });
   } catch (err) {
-    throw new DeliveryError(`delivery failed: ${describe(err)}`, true);
+    const timedOut = err instanceof Error && err.name === "TimeoutError";
+    throw new DeliveryError(`delivery failed: ${describe(err)}`, true, timedOut);
   }
   if (res.ok) return;
   const text = (await res.text().catch(() => "")).slice(0, 200);

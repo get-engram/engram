@@ -1,6 +1,6 @@
 import type { Env } from "../types.js";
 import type { NightlyClear } from "./chunk-mover-do.js";
-import { deliver, describe } from "./report-delivery.js";
+import { deliver, DeliveryError, describe } from "./report-delivery.js";
 import { chunkMoverName, databaseBindings, databaseNamed } from "./shards.js";
 
 /**
@@ -30,8 +30,18 @@ const DAY_MS = 24 * HOUR_MS;
 
 /** The levels that send an email, in percent of the limit, highest first. */
 const ALERT_LEVELS = [95, 90] as const;
-/** Below this percent, a later rise is emailed again. */
-const REARM_PERCENT = 88;
+/** Once a database is this many points below a level, a later rise past it is emailed again. */
+const REARM_POINTS = 2;
+/**
+ * How long a run's claim on an email holds while nothing says that it was
+ * sent. The run takes less than a minute, so by then it has ended early, or
+ * the website gave no answer in time.
+ */
+const CLAIM_MS = HOUR_MS;
+/** From this percent on, the main database is taken to be full when it refuses a claim. */
+const FULL_PERCENT = 99;
+/** How often the job runs (wrangler.toml). */
+const RUN_EVERY_MS = 10 * 60_000;
 const KEEP_READINGS_DAYS = 60;
 const RECENT_READINGS_DAYS = 8;
 /** The nightly job asks once a day; one that asked longer ago than this missed a night. */
@@ -80,9 +90,28 @@ export interface SizeReading extends DatabaseSize {
   hour: string;
 }
 
+/** One row of database_size_alerts (migration 0061). */
+interface AlertRow {
+  percent: number;
+  claim: string;
+  claimed_at: string;
+  sent_at: string | null;
+}
+
 /** A time as SQLite's datetime() writes it. */
 function sqlTime(ms: number): string {
   return new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+}
+
+/** The size of one database in bytes, as D1 gives it with every result. */
+export async function databaseSize(db: D1Database): Promise<number> {
+  const { meta } = await db.prepare("SELECT 1").all();
+  if (!meta?.size_after) throw new Error("the answer carried no size");
+  return meta.size_after;
+}
+
+function percentFull(size: DatabaseSize): number {
+  return (size.size_bytes * 100) / D1_MAX_BYTES;
 }
 
 /**
@@ -93,9 +122,7 @@ export async function readDatabaseSizes(env: Env): Promise<DatabaseSize[]> {
   const sizes = await Promise.all(
     databaseBindings(env).map(async (database) => {
       try {
-        const { meta } = await databaseNamed(env, database)!.prepare("SELECT 1").all();
-        if (!meta?.size_after) throw new Error("the answer carried no size");
-        return [{ database, size_bytes: meta.size_after }];
+        return [{ database, size_bytes: await databaseSize(databaseNamed(env, database)!) }];
       } catch (err) {
         console.error(`[storage] could not read the size of ${database}: ${describe(err)}`);
         return [];
@@ -213,7 +240,7 @@ export async function storageReport(env: Env, now = Date.now()): Promise<Storage
 /**
  * One run of the ten-minute job: store a reading, then email about any
  * database that has passed a level. A failure is logged and stops nothing
- * else; the next run tries again.
+ * else; a later run tries again.
  */
 export async function watchDatabaseSizes(env: Env, now = Date.now()): Promise<void> {
   const sizes = await readDatabaseSizes(env);
@@ -222,9 +249,10 @@ export async function watchDatabaseSizes(env: Env, now = Date.now()): Promise<vo
   } catch (err) {
     console.error(`[storage] could not store the readings: ${describe(err)}`);
   }
+  const mainFull = sizes.some((size) => size.database === "DB" && percentFull(size) >= FULL_PERCENT);
   for (const size of sizes) {
     try {
-      await alertWhenNearlyFull(env, size, now);
+      await alertWhenNearlyFull(env, size, mainFull, now);
     } catch (err) {
       console.error(`[storage] alert about ${size.database} failed: ${describe(err)}`);
     }
@@ -232,21 +260,34 @@ export async function watchDatabaseSizes(env: Env, now = Date.now()): Promise<vo
 }
 
 /**
- * Emails once for each level a database passes, until it is back below
- * REARM_PERCENT. One that passes both at once gets only the higher one.
+ * Emails once for each level a database passes, and only about the higher
+ * one when it passes both at once. A level counts as emailed until the
+ * database is REARM_POINTS below it.
  */
-async function alertWhenNearlyFull(env: Env, size: DatabaseSize, now: number): Promise<void> {
+async function alertWhenNearlyFull(env: Env, size: DatabaseSize, mainFull: boolean, now: number): Promise<void> {
   const { database, size_bytes } = size;
-  const percent = (size_bytes * 100) / D1_MAX_BYTES;
-  const sent = await env.DB.prepare("SELECT percent, sent_at FROM database_size_alerts WHERE binding = ?")
+  const percent = percentFull(size);
+  const before = await env.DB.prepare(
+    "SELECT percent, claim, claimed_at, sent_at FROM database_size_alerts WHERE binding = ?",
+  )
     .bind(database)
-    .first<{ percent: number; sent_at: string }>();
-  if (percent < REARM_PERCENT) {
-    if (sent) await env.DB.prepare("DELETE FROM database_size_alerts WHERE binding = ?").bind(database).run();
+    .first<AlertRow>();
+
+  // The highest level that still counts as emailed at this size; 0 for none.
+  const counts = ALERT_LEVELS.find((l) => percent >= l - REARM_POINTS) ?? 0;
+  if (before && before.percent > counts) {
+    const rearm = counts
+      ? env.DB.prepare("UPDATE database_size_alerts SET percent = ? WHERE binding = ?").bind(counts, database)
+      : env.DB.prepare("DELETE FROM database_size_alerts WHERE binding = ?").bind(database);
+    await rearm.run();
     return;
   }
+
   const level = ALERT_LEVELS.find((l) => percent >= l);
-  if (!level || (sent && sent.percent >= level)) return;
+  if (!level) return;
+  // Emailed already, or claimed within the hour.
+  const holds = before && (before.sent_at !== null || before.claimed_at > sqlTime(now - CLAIM_MS));
+  if (holds && before.percent >= level) return;
 
   const alert: StorageAlert = {
     database,
@@ -255,36 +296,65 @@ async function alertWhenNearlyFull(env: Env, size: DatabaseSize, now: number): P
     percent: level,
     day_change_bytes: await changeOver(env, size, A_DAY, now),
   };
-  const claimedAt = sqlTime(now);
+  await sendAlert(env, alert, before, mainFull, now);
+}
+
+/**
+ * Claims an alert, emails it and records that it was sent. `before` is the
+ * database's row as it was when the alert was found due.
+ */
+async function sendAlert(
+  env: Env,
+  alert: StorageAlert,
+  before: AlertRow | null,
+  mainFull: boolean,
+  now: number,
+): Promise<void> {
+  const { database, percent } = alert;
+  const claim = crypto.randomUUID();
   try {
-    // Claimed before it is sent, in one statement that writes only while
-    // the row is still as read above, so two runs at once send one email.
-    const claim = await env.DB.prepare(
-      `INSERT INTO database_size_alerts (binding, percent, sent_at) VALUES (?1, ?2, ?3)
-       ON CONFLICT (binding) DO UPDATE SET percent = ?2, sent_at = ?3
-       WHERE database_size_alerts.percent = ?4`,
-    )
-      .bind(database, level, claimedAt, sent?.percent ?? null)
-      .run();
-    if (claim.meta.changes === 0) return;
+    try {
+      // Claimed before it is sent, in one statement that writes only while
+      // the row is still as it was, so two runs at once send one email.
+      const claimed = await env.DB.prepare(
+        `INSERT INTO database_size_alerts (binding, percent, claim, claimed_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (binding) DO UPDATE SET percent = ?2, claim = ?3, claimed_at = ?4, sent_at = NULL
+         WHERE database_size_alerts.claim = ?5`,
+      )
+        .bind(database, percent, claim, sqlTime(now), before?.claim ?? null)
+        .run();
+      if (claimed.meta.changes === 0) return;
+    } catch (err) {
+      // A full main database refuses the claim too, just when someone has
+      // to know. The clock stands in for it: the first run of each hour
+      // sends without one.
+      if (!mainFull || now % HOUR_MS >= RUN_EVERY_MS) throw err;
+    }
     await deliver(env, { generated_at: new Date(now).toISOString(), storage_alert: alert });
   } catch (err) {
+    // After a timeout the email may have gone out all the same, so the
+    // claim stays, and the next try is in an hour.
+    if (err instanceof DeliveryError && err.timedOut) throw err;
     // Not sent, or the claim's own answer was lost: put the row back as it
     // was, so the next run tries again. Only this run's claim is undone,
     // never one that another run has made.
-    const undo = sent
+    const undo = before
       ? env.DB.prepare(
-          "UPDATE database_size_alerts SET percent = ?, sent_at = ? WHERE binding = ? AND percent = ? AND sent_at = ?",
-        ).bind(sent.percent, sent.sent_at, database, level, claimedAt)
-      : env.DB.prepare("DELETE FROM database_size_alerts WHERE binding = ? AND percent = ? AND sent_at = ?").bind(
-          database,
-          level,
-          claimedAt,
-        );
+          `UPDATE database_size_alerts SET percent = ?, claim = ?, claimed_at = ?, sent_at = ?
+           WHERE binding = ? AND claim = ?`,
+        ).bind(before.percent, before.claim, before.claimed_at, before.sent_at, database, claim)
+      : env.DB.prepare("DELETE FROM database_size_alerts WHERE binding = ? AND claim = ?").bind(database, claim);
     await undo.run().catch((e: unknown) => {
-      console.error(`[storage] the ${level}% alert about ${database} stays claimed, unsent: ${describe(e)}`);
+      console.error(`[storage] the ${percent}% alert about ${database} may stay claimed for an hour: ${describe(e)}`);
     });
     throw err;
   }
-  console.log(`[storage] ${database} is at ${percent.toFixed(1)}% of D1's limit; emailed at ${level}%`);
+
+  console.log(`[storage] ${database} is at ${percentFull(alert).toFixed(1)}% of D1's limit; emailed at ${percent}%`);
+  await env.DB.prepare("UPDATE database_size_alerts SET sent_at = ? WHERE binding = ? AND claim = ?")
+    .bind(sqlTime(now), database, claim)
+    .run()
+    .catch((err: unknown) => {
+      console.error(`[storage] the ${percent}% email about ${database} is not on record, so it may be sent again: ${describe(err)}`);
+    });
 }

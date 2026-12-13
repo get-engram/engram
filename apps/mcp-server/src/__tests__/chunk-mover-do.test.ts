@@ -905,6 +905,9 @@ describe("ChunkMoverDO (engram#384)", () => {
         clear.mockResolvedValueOnce(page({ scanned: 5, cleared: 3, lost: 1, problems: ["chk_gone"], nextAfter: 9_100 }));
         await fire();
         expect(await nightly()).toMatchObject({ started: true, running: false, cleared: 3, stoppedReason: expect.stringMatching(/^lost: /) });
+        // The night after, nothing starts because of it.
+        await daily();
+        expect(await nightly()).toMatchObject({ started: false, reason: expect.stringMatching(/^the last clear stopped: lost: /), cleared: 0 });
 
         await startedNightly(9_900);
         await call("/stop", { method: "POST" });
@@ -925,6 +928,31 @@ describe("ChunkMoverDO (engram#384)", () => {
           finishedAt: expect.stringMatching(ISO),
           stoppedReason: "replaced by another run",
         });
+      });
+
+      it("the clear still going when it is asked for again, and when that was", async () => {
+        vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-03-10T03:00:00.000Z") });
+        try {
+          await startedNightly();
+          clear.mockResolvedValueOnce(page({ scanned: 50, cleared: 50, nextAfter: 9_100 }));
+          clear.mockRejectedValueOnce(new Error("down (test)"));
+          await fire();
+          const going = await nightly();
+          expect(going).toMatchObject({ askedAt: "2026-03-10T03:00:00.000Z", started: true, running: true, cleared: 50 });
+
+          // Twice in one night, and still going the night after.
+          for (const at of ["2026-03-10T03:00:01.000Z", "2026-03-11T03:00:00.000Z"]) {
+            vi.setSystemTime(Date.parse(at));
+            expect((await daily()).body).toEqual({ started: false, reason: "a run is active" });
+            expect(await nightly()).toEqual(going);
+          }
+
+          clear.mockResolvedValueOnce(page({ scanned: 3, cleared: 3, nextAfter: 9_800, done: true }));
+          await fire();
+          expect(await nightly()).toMatchObject({ started: true, running: false, cleared: 53, stoppedReason: "finished" });
+        } finally {
+          vi.useRealTimers();
+        }
       });
 
       it("only the last night", async () => {

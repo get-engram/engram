@@ -225,11 +225,15 @@ async function runWorker(): Promise<{ log: () => string }> {
       }
     },
   }));
-  // The worker's catch exits with START_FAILED_EXIT: let be.
-  vi.spyOn(process, "exit").mockImplementation((() => {}) as never);
+  // Wait for the worker's catch within the test timeout. Opening the DB
+  // on Windows can take longer than the default polling deadline.
+  const exited = new Promise<void>((resolve) => {
+    vi.spyOn(process, "exit").mockImplementation((() => resolve()) as never);
+  });
   const written = captureLog();
   await import("../daemon/worker-main.js");
-  await vi.waitFor(() => expect(written.join("")).toContain("fatal: "));
+  await exited;
+  expect(written.join("")).toContain("fatal: ");
   expect(process.exit).toHaveBeenCalledWith(START_FAILED_EXIT);
   // It opened daemon.db once, which afterEach closes.
   expect(made.dbs).toHaveLength(1);

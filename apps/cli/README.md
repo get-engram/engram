@@ -42,8 +42,11 @@ For a real application, save values from variables your environment already supp
 ```bash
 engram vault set DATABASE_URL --from-env APP_DATABASE_URL --json
 engram vault set staging.token --from-env STAGING_TOKEN --json
+engram vault run --check --json DATABASE_URL API_TOKEN=staging.token
 engram vault run DATABASE_URL API_TOKEN=staging.token -- npm test
 ```
+
+With `--check --json`, success writes `{"verified":true,"count":2}` for these two bindings. On failure, stdout stays empty and the CLI exits nonzero. Use the exit status to decide whether to continue.
 
 The CLI reads only the requested Vault entries and leaves the parent shell unchanged. The command inherits the rest of your environment except `ENGRAM_API_KEY` and `ENGRAM_VAULT_KEY`. It and its subprocesses can still read or print credentials. Review the executable and scripts first. Engram passes their output through unchanged.
 

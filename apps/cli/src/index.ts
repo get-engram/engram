@@ -217,6 +217,7 @@ ${bold("COMMANDS")}
     --json                  Print a receipt with the secret name
   ${bold("vault run")} NAME -- cmd   Give a trusted command a secret through its environment
   ${dim("  " + runExample())}
+  ${bold("vault run --check")} NAME  Verify bindings without printing values or running a command
   ${bold("vault get")} <name>         Print the decrypted value ${dim("(visible in your terminal)")}
   ${bold("vault list")}               List secret names ${dim("(never shows values)")}
   ${bold("vault list --check")}       Also say which don't decrypt with your vault key

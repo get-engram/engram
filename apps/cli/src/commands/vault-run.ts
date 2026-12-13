@@ -4,19 +4,22 @@ import { constants } from "node:os";
 import { AuthenticationError, VaultBindingError, NotFoundError, type Engram } from "@getengram/sdk";
 import { decryptFailed } from "../daemon/scrubber.js";
 
-export const runUsage = () => engramCommand("vault run <NAME|ENV_NAME=vault.name> [...] -- <command> [args...]");
+export const runUsage = () => engramCommand("vault run <NAME|ENV_NAME=vault.name> [...] -- <command> [args...]") + "\n" + engramCommand("vault run --check <NAME|ENV_NAME=vault.name> [...]");
 export const runExample = () => engramCommand("vault run DATABASE_URL TOKEN=staging.token -- npm test");
 
 export function parseVaultRun(args: string[]) {
+  const check = args[0] === "--check";
   const boundary = args.indexOf("--");
-  if (boundary < 1 || !args[boundary + 1]) throw new Error(`Usage: ${runUsage()}`);
+  const specs = check ? args.slice(1) : args.slice(0, boundary);
+  if (!specs.length || (check ? boundary !== -1 : boundary < 1 || !args[boundary + 1])) throw new Error(`Usage: ${runUsage()}`);
   const bindings: Record<string, string> = Object.create(null);
-  for (const spec of args.slice(0, boundary)) {
+  for (const spec of specs) {
     const [target, source = target, ...extra] = spec.split("=");
     if (!target || !source || extra.length || target.startsWith("-")) throw new Error(`Usage: ${runUsage()}`);
     if (Object.hasOwn(bindings, target)) throw new Error("Specify each environment variable only once.");
     bindings[target] = source;
   }
+  if (check) return { bindings, command: null, argv: [] };
   return { bindings, command: args[boundary + 1], argv: args.slice(boundary + 2) };
 }
 
@@ -43,6 +46,11 @@ export async function vaultRun(client: Engram, request: ReturnType<typeof parseV
     if (decryptFailed(error)) throw new Error(`Vault decryption failed. Check the key with '${engramCommand("vault list --check")}'.`);
     // Do not echo arbitrary response bodies or command arguments into a transcript.
     throw new Error(`Could not load Vault secrets. Check your connection and '${engramCommand("vault status")}'.`);
+  }
+
+  if (command === null) {
+    console.log(`Vault bindings verified: ${Object.keys(bindings).length}`);
+    return 0;
   }
 
   // This is a trusted command. A shell could reinterpret arguments and

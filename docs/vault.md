@@ -60,6 +60,8 @@ engram vault set staging.token --stdin --json < /run/secrets/staging-token
 engram vault run DATABASE_URL API_TOKEN=staging.token -- npm test
 ```
 
+To verify setup first, run `engram vault run --check DATABASE_URL API_TOKEN=staging.token`. It looks up and decrypts the requested secrets, prints only the binding count on success and exits nonzero on failure. It never starts a command or tests whether the external service accepts the credentials.
+
 Here `DATABASE_URL` maps to itself and `API_TOKEN` gets the value of `staging.token`. Use `ENV_NAME=vault.name` when a saved name contains dots or hyphens. Both sides are names. The executable and its arguments follow `--`.
 
 Choose ordinary credential variable names. Targets must match `^[A-Za-z_][A-Za-z0-9_]*$` and be unique even when ignoring case. The CLI and SDK reject reserved targets including `ENGRAM_API_KEY`, `ENGRAM_VAULT_KEY`, `PATH`, `NODE_OPTIONS`, `LD_PRELOAD` and names beginning with `DYLD_`. An empty value or a value containing a NUL character can't be passed this way.

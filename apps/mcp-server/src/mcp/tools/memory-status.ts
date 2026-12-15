@@ -1,3 +1,4 @@
+import { variant, monthly } from "../../services/capacity.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { TIER_LIMITS } from "@getengram/shared";
@@ -74,8 +75,9 @@ export function registerMemoryStatus(
       ]);
 
       const storageUsed = storageRow?.messages_stored_total ?? 0;
-      const storageLimit = storageLimitFor(auth.tier, org?.seat_limit ?? 1);
-      const monthlyLimit = TIER_LIMITS[auth.tier].messages_per_month;
+      const plan=variant(auth.tier,org);
+      const storageLimit = storageLimitFor(auth.tier, org?.seat_limit ?? 1)+(plan?.storage ?? 0);
+      const monthlyLimit = monthly(auth.tier,!!plan?.max,usage).messages_per_month;
       const monthlyUsed = usage?.messages_stored ?? 0;
 
       const isOAuth = isExternalOAuthClient(auth);
@@ -107,7 +109,7 @@ export function registerMemoryStatus(
               files: {
                 ...files,
                 // Team pools per seat, known only once the org row is read.
-                limit_bytes: attachmentLimitFor(auth.tier, org?.seat_limit ?? 1),
+                limit_bytes: attachmentLimitFor(auth.tier, org?.seat_limit ?? 1)+(plan?.files ?? 0),
               },
             }
           : {}),

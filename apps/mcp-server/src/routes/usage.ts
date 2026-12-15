@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { TIER_LIMITS } from "@getengram/shared";
+import { variant, monthly, available, plans, packs, prices } from "../services/capacity.js";
 import { getUsage, getUsageHistory, getApiKeyCount, getSeatCount, getOrganizationById } from "@getengram/db";
 import { checkFeatureAccess, storageLimitFor } from "../services/tier.js";
 import { attachmentUsage } from "../services/attachments.js";
@@ -12,13 +12,14 @@ const usage = new Hono<HonoEnv>();
 // Current period usage
 usage.get("/", async (c) => {
   const auth = c.get("auth");
-  const limits = TIER_LIMITS[auth.tier];
+
 
   const [currentUsage, keyCount, seatCount, org] = await Promise.all([
     getUsage(c.env.DB, auth.organizationId),
     getApiKeyCount(c.env.DB, auth.organizationId),
     getSeatCount(c.env.DB, auth.organizationId),
     getOrganizationById(c.env.DB, auth.organizationId) as Promise<{
+      capacity_plan?: string;
       seat_limit: number;
       stripe_subscription_id: string | null;
       grace_ends_at: string | null;
@@ -35,11 +36,15 @@ usage.get("/", async (c) => {
     period: string;
   } | null;
   // For team tier, seat limit comes from Stripe subscription quantity
+  const plan=variant(auth.tier,org);
+  const limits=monthly(auth.tier,!!plan?.max,u);
+  const offers=await available(c.env) ? Object.entries({...plans,...packs}).filter(([id])=>prices(c.env)[id]).map(([id,value])=>({id,...value})) : [];
   const seatLimit = limits.seats === -1 ? (org?.seat_limit ?? 1) : limits.seats;
-  const storageLimit = storageLimitFor(auth.tier, org?.seat_limit ?? 1);
+  const storageLimit = storageLimitFor(auth.tier, org?.seat_limit ?? 1) + (plan?.storage ?? 0);
 
   return c.json({
     tier: auth.tier,
+    capacity_plan: plan ? org?.capacity_plan : null, offers,
     has_subscription: !!org?.stripe_subscription_id,
     grace_ends_at: org?.grace_ends_at ?? null,
     // The paid plan paused for a failed renewal (engram#831), or null. The

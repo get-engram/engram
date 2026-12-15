@@ -17,7 +17,7 @@ describe("storage cap tiers (engram#275)", () => {
   it("paid tiers keep a monthly abuse guard but sell storage", () => {
     expect(TIER_LIMITS.pro.storage_messages).toBe(1_000_000);
     expect(TIER_LIMITS.pro.messages_per_month).toBe(100_000);
-    expect(TIER_LIMITS.enterprise.storage_messages).toBe(-1);
+    expect(TIER_LIMITS.enterprise.storage_messages).toBe(3_000_000);
   });
 
   it("team storage pools per seat", () => {
@@ -27,10 +27,10 @@ describe("storage cap tiers (engram#275)", () => {
     expect(storageLimitFor("team", 0)).toBe(1_000_000);
   });
 
-  it("non-team tiers ignore seats; unlimited passes through", () => {
+  it("only multi-seat plans pool storage", () => {
     expect(storageLimitFor("free", 5)).toBe(10_000);
     expect(storageLimitFor("pro", 5)).toBe(1_000_000);
-    expect(storageLimitFor("enterprise", 5)).toBe(-1);
+    expect(storageLimitFor("enterprise", 5)).toBe(15_000_000);
   });
 });
 

@@ -135,12 +135,12 @@ describe("kept images and files (engram#829), against real SQLite and R2", () =>
     expect(sniffMediaType(new TextEncoder().encode("<svg onload=alert(1)>"))).toBeNull();
   });
 
-  it("limits: free keeps notes only, team pools per seat, enterprise is unlimited", () => {
+  it("limits: free keeps notes only, team pools per seat, enterprise pools per contracted seat", () => {
     expect(attachmentLimitFor("free")).toBe(0);
     expect(attachmentLimitFor("pro")).toBe(5 * 1024 ** 3);
     expect(attachmentLimitFor("student")).toBe(5 * 1024 ** 3);
     expect(attachmentLimitFor("team", 3)).toBe(30 * 1024 ** 3);
-    expect(attachmentLimitFor("enterprise")).toBe(-1);
+    expect(attachmentLimitFor("enterprise", 2)).toBe(50 * 1024 ** 3);
   });
 
   it("refuses the Free plan, a file over 10 MB, a type it doesn't keep, and an empty one", async () => {

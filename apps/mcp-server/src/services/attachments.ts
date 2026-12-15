@@ -1,3 +1,4 @@
+import { accountPlan } from "./capacity.js";
 import {
   ATTACHMENT_MAX_FILE_BYTES,
   TIER_LIMITS,
@@ -117,7 +118,7 @@ export function attachmentLimitFor(tier: string, seatLimit?: number | null): num
   if (!isPaidTier(tier)) return 0;
   const base = TIER_LIMITS[tier as Tier].attachment_bytes;
   if (base <= 0) return base;
-  return tier === "team" ? base * Math.max(1, seatLimit ?? 1) : base;
+  return TIER_LIMITS[tier as Tier].seats === -1 ? base * Math.max(1, seatLimit ?? 1) : base;
 }
 
 export async function attachmentBytesUsed(db: D1Database, organizationId: string): Promise<number> {
@@ -131,7 +132,7 @@ export async function attachmentBytesUsed(db: D1Database, organizationId: string
 }
 
 export async function attachmentUsage(db: D1Database, organizationId: string, tier: string, seatLimit?: number | null) {
-  const limit = attachmentLimitFor(tier, seatLimit);
+  const limit = attachmentLimitFor(tier, seatLimit) + ((await accountPlan(db,organizationId,tier))?.files ?? 0);
   const used = limit === 0 ? 0 : await attachmentBytesUsed(db, organizationId);
   return { used_bytes: used, limit_bytes: limit, max_file_bytes: ATTACHMENT_MAX_FILE_BYTES };
 }
@@ -165,7 +166,7 @@ export async function storeAttachment(
   },
 ): Promise<StoreAttachmentResult> {
   const { organizationId, conversationId, bytes } = input;
-  const limit = attachmentLimitFor(input.tier, input.seatLimit);
+  const limit = attachmentLimitFor(input.tier, input.seatLimit) + ((await accountPlan(env.DB,organizationId,input.tier))?.files ?? 0);
   if (limit === 0) {
     return {
       ok: false,

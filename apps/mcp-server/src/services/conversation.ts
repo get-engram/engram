@@ -1,3 +1,9 @@
+import { recordEmbedding } from "./capacity.js";
+async function meteredEmbeddings(env:Env, organizationId:string, texts:string[]) {
+  const result=await generateEmbeddings(env.AI,texts);
+  await recordEmbedding(env.DB,organizationId,texts);
+  return result;
+}
 import { HTTPException } from "hono/http-exception";
 import {
   generateId,
@@ -429,7 +435,7 @@ export async function appendMessages(
     if (chunks.length > 0) {
       // Generate embeddings for all chunks
       const texts = chunks.map((c) => c.text);
-      const embeddings = await generateEmbeddings(env.AI, texts);
+      const embeddings = await meteredEmbeddings(env, organizationId, texts);
 
       // Prepare chunk records with vectorize IDs
       const chunkRecords = chunks.map((chunk, i) => {
@@ -1053,7 +1059,7 @@ async function applyReindex(
   if (old.length === 0 && chunks.length === 0) return;
   const texts = chunks.map((c) => c.text);
   const embeddings = texts.length
-    ? await generateEmbeddings(env.AI, texts)
+    ? await meteredEmbeddings(env, organizationId, texts)
     : [];
   const chunkRecords = chunks.map((chunk, i) => {
     const cid = chunkId(

@@ -70,7 +70,7 @@ export async function capacityCheckout(env: Env, id: string, key: string) {
       })
     ).url;
   }
-  if (!org.stripe_subscription_id || !plan) return;
+  if (!org.stripe_subscription_id || !plan || !env.CAPACITY_PORTAL) return;
   const sub = await stripeFetch<{
     customer: string;
     status: string;
@@ -97,6 +97,7 @@ export async function capacityCheckout(env: Env, id: string, key: string) {
     secret,
     "/billing_portal/sessions",
     {
+      configuration: env.CAPACITY_PORTAL,
       customer: customer.customerId,
       return_url: cancelUrl,
       "flow_data[type]": "subscription_update_confirm",

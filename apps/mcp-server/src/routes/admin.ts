@@ -131,6 +131,7 @@ admin.get("/metrics", async (c) => {
 
   return c.json({
     mrr,
+    monthly_by_customer: subscriptions.monthlyByCustomer,
     // Accounts that paid once for a year (engram#768). The admin page counts
     // paying customers as committed subscriptions plus these, so
     // `also_monthly` is measured against the committed ones: an account

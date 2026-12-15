@@ -16,6 +16,7 @@ export interface Env {
   STRIPE_PRICE_ID_PRO: string;
   CAPACITY_PRICES?: string;
   CAPACITY_SALES?: string;
+  CAPACITY_PORTAL?: string;
   STRIPE_PRICE_ID_TEAM: string;
   /** Black Friday 2026: a one-time $27 price for a year of Pro (engram#763). Unset = offer not sold. */
   STRIPE_PRICE_ID_PRO_YEAR_BF?: string;

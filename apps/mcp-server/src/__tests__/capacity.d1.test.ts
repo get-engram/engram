@@ -31,6 +31,7 @@ it("isolates credits, handles retries and refunds and preserves raw counters", a
       DB: db,
       CAPACITY_PRICES: '{"max_0_0":"price_max"}',
       CAPACITY_SALES: "on",
+      CAPACITY_PORTAL:"bpc_test",
     } as unknown as Env;
     await db
       .prepare(

@@ -1,3 +1,5 @@
+import { capacityCheckout, applyImport } from "../services/capacity-checkout.js";
+import { planForPrice } from "../services/capacity.js";
 import { Hono } from "hono";
 import { clearPaymentPause, pauseForPayment } from "../services/payment-pause.js";
 import { sendBillingNotice, sendPausedNotice } from "../services/billing-notice.js";
@@ -105,6 +107,14 @@ async function academicallyVerified(db: D1Database, orgId: string): Promise<bool
     new Date(row.student_expires_at + "Z").getTime() > Date.now()
   );
 }
+
+billing.post("/capacity",async c=>{
+  const denied=denyUnlessOwner(c,BILLING_OWNER_ONLY);
+  if(denied) return denied;
+  const body=await c.req.json<{key:string}>().catch(()=>null);
+  const url=typeof body?.key==="string" && await capacityCheckout(c.env,c.get("auth").organizationId,body.key);
+  return url ? c.json({url}) : c.json({error:"unavailable",message:"This capacity option is unavailable. No charge was made."},409);
+});
 
 // POST /api/billing/checkout
 // Authed. Creates a Checkout Session and returns its URL. The caller is
@@ -364,6 +374,7 @@ billingSession.post("/", async (c) => {
 export const billingWebhook = new Hono<{ Bindings: Env }>();
 
 type StripeEvent = {
+  created?: number;
   id: string;
   type: string;
   data: { object: Record<string, unknown> };
@@ -378,13 +389,13 @@ const STRIPE_EVENT_ID = /^evt_[A-Za-z0-9_]{1,250}$/;
 
 function asStripeEvent(parsed: unknown): StripeEvent | null {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const e = parsed as { id?: unknown; type?: unknown; data?: unknown };
+  const e = parsed as { id?: unknown; created?: unknown; type?: unknown; data?: unknown };
   if (typeof e.id !== "string" || !STRIPE_EVENT_ID.test(e.id)) return null;
   if (typeof e.type !== "string" || e.type.length === 0 || e.type.length > 100) return null;
   if (!e.data || typeof e.data !== "object") return null;
   const obj = (e.data as { object?: unknown }).object;
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
-  return { id: e.id, type: e.type, data: { object: obj as Record<string, unknown> } };
+  return { id: e.id, created: typeof e.created==="number" ? e.created : undefined, type: e.type, data: { object: obj as Record<string, unknown> } };
 }
 
 async function resolveOrgIdFromEvent(
@@ -487,7 +498,11 @@ async function applyStripeEvent(env: Env, event: StripeEvent): Promise<void> {
   const obj = event.data.object;
 
   switch (event.type) {
+    case "charge.refunded":
+      await applyImport(env,{...obj,paid_at:event.created},true);
+      break;
     case "checkout.session.completed": {
+      if(await applyImport(env,{...obj,paid_at:event.created})) break;
       // Cache the customer id on the org (usually already done at /checkout
       // time, but defensive).
       const orgId = await resolveOrgIdFromEvent(env, obj);
@@ -523,6 +538,8 @@ async function applyStripeEvent(env: Env, event: StripeEvent): Promise<void> {
       ) {
         const seatLimit = newTier === "team" ? quantity : 1;
         await setOrganizationTier(env.DB, orgId, newTier, subscriptionId, seatLimit);
+        if(env.CAPACITY_PRICES) await env.DB.prepare("UPDATE organizations SET capacity_plan=? WHERE id=? AND stripe_subscription_id=?")
+          .bind(planForPrice(env,priceId)??null,orgId,subscriptionId).run();
         // Track scheduled cancellation ("pro but cancelling" in admin). An
         // active sub also clears any past churn stamp — they came back.
         // Stripe records a scheduled cancel two ways: cancel_at_period_end

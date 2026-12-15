@@ -1,3 +1,4 @@
+import { accountPlan, monthly } from "./capacity.js";
 import {
   TIER_LIMITS,
   MAX_MESSAGE_CONTENT_CHARS,
@@ -57,11 +58,10 @@ export async function checkAndTrackMessages(
   tier: Tier,
   messageCount: number,
   period: string = getCurrentPeriod(),
+  snapshot?: Awaited<ReturnType<typeof accountPlan>> | null,
 ): Promise<TierCheckResult> {
-  const limits = TIER_LIMITS[tier];
-
-  // Ensure usage row exists
-  await ensureUsage(db, organizationId, period);
+  const row = await ensureUsage(db, organizationId, period);
+  const limits = monthly(tier, !!(snapshot === undefined ? await accountPlan(db,organizationId,tier) : snapshot)?.max,row);
 
   // Unlimited tier — just increment, no limit check
   if (limits.messages_per_month === -1) {
@@ -106,13 +106,13 @@ export async function checkMessageLimit(
   tier: Tier,
   messageCount: number
 ): Promise<TierCheckResult> {
-  const limits = TIER_LIMITS[tier];
+  const usage = await ensureUsage(db, organizationId);
+  const limits = monthly(tier,!!(await accountPlan(db,organizationId,tier))?.max,usage);
 
   if (limits.messages_per_month === -1) {
     return { allowed: true };
   }
 
-  const usage = await ensureUsage(db, organizationId);
   const used = (usage as { messages_stored: number }).messages_stored;
   const remaining = limits.messages_per_month - used;
 
@@ -250,10 +250,11 @@ export async function checkAndTrackIndexing(
   tier: Tier,
   units: number,
   period: string = getCurrentPeriod(),
+  snapshot?: Awaited<ReturnType<typeof accountPlan>> | null,
 ): Promise<TierCheckResult> {
-  const limit = TIER_LIMITS[tier].chunks_indexed_per_month;
-  if (units <= 0) return { allowed: true, limit, tier };
-  await ensureUsage(db, organizationId, period);
+  if (units <= 0) return { allowed: true, limit:TIER_LIMITS[tier].chunks_indexed_per_month, tier };
+  const row = await ensureUsage(db, organizationId, period);
+  const limit = monthly(tier,!!(snapshot === undefined ? await accountPlan(db,organizationId,tier) : snapshot)?.max,row).chunks_indexed_per_month;
 
   if (limit === -1) {
     await incrementChunksIndexed(db, organizationId, units, period);
@@ -289,7 +290,7 @@ export async function trackApiRequest(db: D1Database, organizationId: string) {
 export function storageLimitFor(tier: Tier, seatLimit?: number | null): number {
   const base = TIER_LIMITS[tier].storage_messages;
   if (base === -1) return -1;
-  if (tier === "team") return base * Math.max(1, seatLimit ?? 1);
+  if (TIER_LIMITS[tier].seats === -1) return base * Math.max(1, seatLimit ?? 1);
   return base;
 }
 
@@ -304,15 +305,16 @@ export async function checkAndTrackStorage(
   organizationId: string,
   tier: Tier,
   messageCount: number,
+  snapshot?: Awaited<ReturnType<typeof accountPlan>> | null,
 ): Promise<TierCheckResult> {
   let seatLimit: number | null = null;
-  if (tier === "team") {
+  if (TIER_LIMITS[tier].seats === -1) {
     const org = (await getOrganizationById(db, organizationId)) as {
       seat_limit?: number;
     } | null;
     seatLimit = org?.seat_limit ?? 1;
   }
-  const limit = storageLimitFor(tier, seatLimit);
+  const limit = storageLimitFor(tier, seatLimit) + ((snapshot === undefined ? await accountPlan(db,organizationId,tier) : snapshot)?.storage ?? 0);
 
   if (limit === -1) {
     const r = await incrementStorage(db, organizationId, messageCount);
@@ -445,12 +447,13 @@ export async function reserveAppend(
     chunks: 0,
   };
 
-  const storage = await checkAndTrackStorage(db, organizationId, tier, count);
+  const snapshot = await accountPlan(db,organizationId,tier) ?? null;
+  const storage = await checkAndTrackStorage(db, organizationId, tier, count, snapshot);
   if (!storage.allowed) return { allowed: false, gate: "storage", check: storage };
   charges.storage = count;
 
   try {
-    const monthly = await checkAndTrackMessages(db, organizationId, tier, count, charges.period);
+    const monthly = await checkAndTrackMessages(db, organizationId, tier, count, charges.period, snapshot);
     if (!monthly.allowed) {
       await releaseAppendCharges(db, organizationId, charges);
       return { allowed: false, gate: "messages", check: monthly };
@@ -458,7 +461,7 @@ export async function reserveAppend(
     charges.messages = count;
 
     const units = estimateIndexingUnits(messages);
-    const indexing = await checkAndTrackIndexing(db, organizationId, tier, units, charges.period);
+    const indexing = await checkAndTrackIndexing(db, organizationId, tier, units, charges.period, snapshot);
     if (!indexing.allowed) {
       await releaseAppendCharges(db, organizationId, charges);
       return { allowed: false, gate: "indexing", check: indexing };

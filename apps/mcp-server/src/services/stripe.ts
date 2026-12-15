@@ -3,6 +3,7 @@
 // verification, so we don't need to ship the `stripe` npm package (which
 // pulls in Node-only Buffer / crypto code).
 
+import { planForPrice } from "./capacity.js";
 const STRIPE_API = "https://api.stripe.com/v1";
 
 function encodeForm(obj: Record<string, string | number | undefined>): string {
@@ -14,7 +15,7 @@ function encodeForm(obj: Record<string, string | number | undefined>): string {
   return params.toString();
 }
 
-async function stripeFetch<T = unknown>(
+export async function stripeFetch<T = unknown>(
   secretKey: string,
   path: string,
   body?: Record<string, string | number | undefined>,
@@ -221,6 +222,7 @@ export function deactivatePrice(secretKey: string, priceId: string): Promise<Str
  */
 export function priceToTier(
   env: {
+    CAPACITY_PRICES?: string;
     STRIPE_PRICE_ID_PRO?: string;
     STRIPE_PRICE_ID_TEAM?: string;
     STRIPE_PRICE_ID_STUDENT?: string;
@@ -229,6 +231,7 @@ export function priceToTier(
   priceId: string | undefined,
 ): "pro" | "student" | "team" | null {
   if (!priceId) return null;
+  if (planForPrice(env,priceId)) return "pro";
   if (priceId === env.STRIPE_PRICE_ID_PRO) return "pro";
   if (priceId === env.STRIPE_PRICE_ID_TEAM) return "team";
   if (priceId === env.STRIPE_PRICE_ID_STUDENT) return "student";

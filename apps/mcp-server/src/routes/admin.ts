@@ -274,6 +274,13 @@ admin.get("/users", async (c) => {
       -- disagree with it — surfacing both makes that drift visible instead of
       -- silently misreporting who is at the storage cap.
       o.messages_stored_total,
+      o.capacity_plan,
+      COALESCE(m.embedding_chars,0) AS embedding_chars,
+      COALESCE(m.embedding_vectors,0) AS embedding_vectors,
+      COALESCE(m.searches_run,0) AS monthly_searches,
+      COALESCE(m.chunks_indexed,0) AS monthly_chunks,
+      (SELECT COALESCE(SUM(size_bytes),0) FROM attachments WHERE organization_id=o.id) AS file_bytes,
+      (SELECT COALESCE(SUM(cents),0) FROM import_purchases WHERE organization_id=o.id AND refunded=0 AND period=strftime('%Y-%m','now')) AS import_cents,
       o.maxout_nudged_at,
       o.digest_opt_out,
       -- When the account's prepaid plan runs out (engram#768): set only
@@ -286,6 +293,7 @@ admin.get("/users", async (c) => {
       COUNT(c.id) as conversations,
       COALESCE(SUM(c.message_count), 0) as total_messages
     FROM organizations o
+    LEFT JOIN usage m ON m.organization_id=o.id AND m.period=strftime('%Y-%m','now')
     LEFT JOIN conversations c ON c.organization_id = o.id${own?.and("c.organization_id") ?? ""}
     WHERE o.deleted_at IS NULL
     GROUP BY o.id

@@ -33,6 +33,12 @@ database_name = "engram-shard-a"
 database_id = "10509a73-88dc-4e75-addb-b7c39c7a396d"
 migrations_dir = "../../packages/db/shard-migrations"
 
+[[d1_databases]]
+binding = "SHARD_B"
+database_name = "engram-shard-b"
+database_id = "08532941-f27b-42e9-9b79-46e7b735b24f"
+migrations_dir = "../../packages/db/shard-migrations"
+
 # Verbatim message content lives here (unbounded), keyed by message id. D1
 # holds only metadata + a pointer, so it never hits the 10 GB cap again.
 [[r2_buckets]]

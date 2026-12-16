@@ -249,11 +249,17 @@ export function createMockD1(): D1Database {
         return table[0] || null;
       }),
       all: vi.fn(async (): Promise<D1Result> => {
-        const tableMatch = sql.match(/FROM\s+(\w+)/i);
+        const tableMatch = sql.match(/\bFROM\s+(\w+)/i);
         if (!tableMatch) return { results: [], success: true, meta: {} };
         const table = getTable(tableMatch[1]);
 
         let results = [...table];
+
+        // everyDatabase and residenceIn distinguish an empty catalog from
+        // a failed answer by putting this known row ahead of the catalog.
+        if (tableMatch[1] === "org_databases" && sql.includes("SELECT '' AS organization_id")) {
+          results.unshift({ organization_id: "", binding: "DB", state: "live", moving_to: null, moved_from: null });
+        }
 
         // FTS query — will match against chunks_fts which doesn't exist in mock
         if (sql.includes("chunks_fts")) {

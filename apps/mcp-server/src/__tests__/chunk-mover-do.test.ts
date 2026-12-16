@@ -547,21 +547,72 @@ describe("ChunkMoverDO (engram#384)", () => {
     expect(fs.saved()).toMatchObject({ active: false, stoppedReason: "finished", cleared: 40, cur: 9_200 });
   });
 
-  it("clear: a page that finds a cleared row with no object stops the run, its id in samples", async () => {
+  it("clear: a page that finds a cleared row with no object three times over stops the run, its id in samples", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
     mover = clearMover(9_000);
     await start({ mode: "clear", maxClears: 1_000 });
-    clear
-      .mockResolvedValueOnce(page({ scanned: 50, cleared: 50, nextAfter: 100 }))
-      .mockResolvedValueOnce(page({ scanned: 50, clearedOk: 49, lost: 1, problems: ["chk_gone"], nextAfter: 180 }));
+    const lost = page({ scanned: 50, clearedOk: 49, lost: 1, problems: ["chk_gone"], nextAfter: 180 });
+    clear.mockResolvedValueOnce(page({ scanned: 50, cleared: 50, nextAfter: 100 }));
+    for (let look = 1; look <= 2; look++) {
+      clear.mockResolvedValueOnce(lost);
+      const before = Date.now();
+      await fire();
+      // Not stopped yet: the same page again, a minute later.
+      expect(clear).toHaveBeenCalledTimes(1 + look);
+      expect(fs.saved()).toMatchObject({ active: true, cur: 100, cleared: 50, lost: 0, stoppedReason: null, samples: [] });
+      expect(fs.alarmAt()! - before).toBeGreaterThanOrEqual(60_000);
+      expect(fs.alarmAt()! - before).toBeLessThan(65_000);
+    }
+    // A restart between two looks does not start the count over.
+    mover = clearMover(9_000);
+    clear.mockResolvedValueOnce(lost);
     await fire();
 
-    expect(clear).toHaveBeenCalledTimes(2);
+    expect(clear.mock.calls.slice(1).map((c) => c[1].after)).toEqual([100, 100, 100]);
     const s = fs.saved()!;
-    expect(s).toMatchObject({ active: false, cur: 180, cleared: 50, clearedOk: 49, lost: 1, samples: ["chk_gone"] });
+    expect(s).toMatchObject({ active: false, cur: 180, scanned: 100, cleared: 50, clearedOk: 49, lost: 1, samples: ["chk_gone"] });
     expect(s.stoppedReason).toBe(
-      "lost: the page after rowid 100 found 1 cleared rows with no object (their ids are in samples); clearing stopped",
+      "lost: the page after rowid 100 found 1 cleared rows with no object 3 times, a minute apart " +
+        "(their ids are in samples); clearing stopped",
     );
     expect(fs.alarmAt()).toBeNull();
+    expect((await call("/daily", { method: "POST" })).body).toMatchObject({ started: false });
+  });
+
+  it("clear: a delete caught halfway is gone at the next look, and the run carries on with every count right", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    mover = clearMover(9_000);
+    await start({ mode: "clear", maxClears: 100 });
+    // First look: 30 rows cleared and 2 given back, so 32 have left the page.
+    clear.mockResolvedValueOnce(
+      page({ scanned: 50, cleared: 30, restored: 2, clearedOk: 10, young: 7, lost: 1, firstYoung: 144, problems: ["chk_going"], nextAfter: 150 }),
+    );
+    await fire();
+    expect(fs.saved()).toMatchObject({ active: true, cur: 0, scanned: 32, cleared: 30, restored: 2, clearedOk: 0, lost: 0, firstYoung: 144 });
+
+    // Second look: what is left of the page, and never more than the cap allows.
+    clear.mockResolvedValueOnce(page({ scanned: 17, clearedOk: 10, young: 7, firstYoung: 144, nextAfter: 150 }));
+    // A later page with one of its own starts its looks from one again.
+    clear.mockResolvedValueOnce(page({ scanned: 50, clearedOk: 49, lost: 1, problems: ["chk_other"], nextAfter: 200 }));
+    await fire();
+    expect(clear.mock.calls.map((c) => [c[1].after, c[1].limit])).toEqual([[0, 50], [0, 50], [150, 50]]);
+    expect(fs.saved()).toMatchObject({ active: true, cur: 150, lostLooks: 1, scanned: 49, cleared: 30, clearedOk: 10, young: 7, samples: [] });
+
+    clear.mockResolvedValueOnce(page({ scanned: 49, clearedOk: 49, nextAfter: 200, done: true }));
+    await fire();
+    expect(fs.saved()).toMatchObject({ active: false, stoppedReason: "finished", lost: 0, scanned: 98, clearedOk: 59, samples: [] });
+  });
+
+  it("clear: a stop while it waits to look again ends the run", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    mover = clearMover(9_000);
+    await start({ mode: "clear", maxClears: 100 });
+    clear.mockResolvedValueOnce(page({ scanned: 1, lost: 1, problems: ["chk_going"], nextAfter: 1 }));
+    await fire();
+    expect((await call("/stop", { method: "POST" })).body).toMatchObject({ stopped: true, stoppedReason: "stopped by admin" });
+    expect(fs.alarmAt()).toBeNull();
+    await fire();
+    expect(clear).toHaveBeenCalledTimes(1);
   });
 
   it("clear: a restore that keeps failing stops the run at once, the rows' ids in samples", async () => {
@@ -789,8 +840,9 @@ describe("ChunkMoverDO (engram#384)", () => {
       await finishAllOrgClear(1_000, 9_000);
       mover = clearMover(9_500);
       await start({ mode: "clear", maxClears: 1_000, start: 9_000 });
-      clear.mockResolvedValueOnce(page({ scanned: 5, lost: 1, problems: ["chk_gone"], nextAfter: 9_100 }));
-      await fire();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      clear.mockResolvedValue(page({ scanned: 5, lost: 1, problems: ["chk_gone"], nextAfter: 9_100 }));
+      for (let look = 0; look < 3; look++) await fire();
       const res = await daily();
       expect(res.body.started).toBe(false);
       expect(res.body.reason).toMatch(/^the last clear stopped: lost:/);
@@ -806,6 +858,14 @@ describe("ChunkMoverDO (engram#384)", () => {
         await finishAllOrgClear(1_000, 9_000);
         mover = clearMover(top);
         expect((await daily()).body.started).toBe(true);
+      }
+
+      /** A page with a row whose text is gone, read the three times it takes to stop on it. */
+      async function stopOnLost(cleared: number) {
+        for (const now of [{ cleared }, { clearedOk: cleared }, { clearedOk: cleared }]) {
+          clear.mockResolvedValueOnce(page({ scanned: cleared + 1, ...now, lost: 1, problems: ["chk_gone"], nextAfter: 9_100 }));
+          await fire();
+        }
       }
 
       it("why it did not start, asked when", async () => {
@@ -834,8 +894,7 @@ describe("ChunkMoverDO (engram#384)", () => {
 
         mover = clearMover(9_500);
         await start({ mode: "clear", maxClears: 1_000, start: 9_000, force: true });
-        clear.mockResolvedValueOnce(page({ scanned: 5, cleared: 4, lost: 1, problems: ["chk_gone"], nextAfter: 9_100 }));
-        await fire();
+        await stopOnLost(4);
         await daily();
         // The stopped clear was not the nightly job's, so its rows are not.
         expect(await nightly()).toMatchObject({
@@ -902,8 +961,7 @@ describe("ChunkMoverDO (engram#384)", () => {
 
       it("that it stopped early, stopped by hand included", async () => {
         await startedNightly();
-        clear.mockResolvedValueOnce(page({ scanned: 5, cleared: 3, lost: 1, problems: ["chk_gone"], nextAfter: 9_100 }));
-        await fire();
+        await stopOnLost(3);
         expect(await nightly()).toMatchObject({ started: true, running: false, cleared: 3, stoppedReason: expect.stringMatching(/^lost: /) });
         // The night after, nothing starts because of it.
         await daily();
@@ -1067,6 +1125,41 @@ describe("ChunkMoverDO (engram#384)", () => {
       expect((await post("/daily")).body).toMatchObject({ started: true, cur: 40 });
       await post("/stop");
       expect((await post("/daily")).body).toMatchObject({ started: true, cur: 40 });
+    });
+
+    it("starts the next nightly clear below the rows a move brought in, and never later than before", async () => {
+      const m = new ChunkMoverDO(fs.state, shardEnv());
+      const arrived = (from: unknown) => shardCall(m, `/arrived?db=SHARD_A&from=${from}`, { method: "POST" });
+      // Nothing has run yet: the first nightly clear starts at the first row as it is.
+      expect((await arrived(12)).body).toEqual({ dailyFrom: null });
+
+      await shardCall(m, "/daily?db=SHARD_A", { method: "POST" });
+      clear.mockResolvedValueOnce(page({ scanned: 40, cleared: 40, nextAfter: 40, done: true }));
+      fs.clearFired();
+      await m.alarm();
+      expect((await arrived(41)).body).toEqual({ dailyFrom: 40 });
+      expect((await arrived(12)).body).toEqual({ dailyFrom: 11 });
+      expect((await arrived(30)).body).toEqual({ dailyFrom: 11 });
+      expect((await shardCall(m, "/daily?db=SHARD_A", { method: "POST" })).body).toMatchObject({ started: true, cur: 11 });
+
+      for (const bad of ["", "0", "-3", "1.5", "x"]) expect((await arrived(bad)).status, bad).toBe(400);
+      expect((await shardCall(m, "/arrived?db=SHARD_A", { method: "POST" })).status).toBe(400);
+    });
+
+    it("rows that arrive while a clear is going are below its next start, whatever it had passed", async () => {
+      const m = new ChunkMoverDO(fs.state, shardEnv());
+      await shardCall(m, "/daily?db=SHARD_A", { method: "POST" });
+      clear.mockResolvedValueOnce(page({ scanned: 20, cleared: 20, nextAfter: 20, firstYoung: 18 }));
+      clear.mockImplementationOnce(async () => {
+        await shardCall(m, "/arrived?db=SHARD_A&from=25", { method: "POST" }); // above what it left: no change
+        await shardCall(m, "/arrived?db=SHARD_A&from=5", { method: "POST" });
+        await shardCall(m, "/arrived?db=SHARD_A&from=12", { method: "POST" }); // nor does a later one raise it
+        return page({ scanned: 20, cleared: 20, nextAfter: 40, done: true });
+      });
+      fs.clearFired();
+      await m.alarm();
+      expect(fs.saved()).toMatchObject({ active: false, stoppedReason: "finished", firstYoung: 5 });
+      expect((await shardCall(m, "/status?db=SHARD_A")).body).toMatchObject({ dailyFrom: 4 });
     });
 
     it("keeps its database for good: a request for another one is refused, even after a restart", async () => {

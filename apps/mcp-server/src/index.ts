@@ -114,6 +114,11 @@ app.onError((err, c) => {
   // flush; honoring Retry-After is engram#596.)
   // An account being moved between databases (engram#394): a pause, not a
   // failure. Clients retry a 503.
+  // A request already past routing may hit the database seal directly.
+  if (err.message?.includes("ENGRAM_MOVE_SEALED")) {
+    c.header("Retry-After", "30");
+    return c.json({ error: "service_unavailable", message: "This account's memory is being moved. Try again in a minute." }, 503);
+  }
   if (err instanceof OrgMovingError) {
     c.header("Retry-After", String(err.retryAfterSeconds));
     return c.json({ error: "service_unavailable", message: err.message }, 503);

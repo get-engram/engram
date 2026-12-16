@@ -251,12 +251,11 @@ v1.delete("/conversations/:id", async (c) => {
 
   const conversationId = c.req.param("id");
   const deleted = await deleteConversation(c.env, auth.organizationId, conversationId, auth);
+  if (!deleted) return c.json({ error: "conversation_not_found" }, 404);
 
   await audit(c.env.DB, auth.organizationId, auth.apiKeyId, "conversation.delete", "conversation", conversationId, {
     source: "rest",
   });
-
-  if (!deleted) return c.json({ error: "conversation_not_found" }, 404);
   return c.json({ deleted: true });
 });
 

@@ -66,6 +66,7 @@ import {
   loadFastMetrics,
   loadSlowMetrics,
 } from "../services/admin-metrics.js";
+import { drainBatch } from "../services/drain-batch.js";
 import { loadConversationGrowth } from "../services/conversation-growth.js";
 import { ftsRowid, orgFtsToken } from "@getengram/db";
 import { loadChunkTexts } from "../services/chunk-store.js";
@@ -78,9 +79,11 @@ import {
   currentMove,
   dropOldCopy,
   finishMove,
+  withMoveCommand,
   MOVED_TABLES,
   MoveError,
   pauseMove,
+  resumeMove,
   startMove,
   verifyMove,
   type MovedTable,
@@ -220,7 +223,7 @@ admin.get("/timeseries", async (c) => {
 // for ten minutes per isolate (see services/conversation-growth.ts).
 // ---------------------------------------------------------------------------
 admin.get("/conversation-growth", async (c) => {
-  return c.json(await loadConversationGrowth(c.env.DB));
+  return c.json(await loadConversationGrowth(c.env));
 });
 
 // ---------------------------------------------------------------------------
@@ -1553,6 +1556,9 @@ admin.get("/stripe-customer/:customerId", async (c) => {
   });
 });
 
+/** The part of a "call this next" hint that keeps an operator on the database they named. */
+const sameDatabase = (db: string | undefined) => (db ? `&db=${encodeURIComponent(db)}` : "");
+
 // POST /admin/reclaim-space?scope=logs|fts — EMERGENCY: free D1 space at the
 // 10 GB cap WITHOUT deleting any user data. scope=logs clears audit_log +
 // old email_log (pure observability). scope=fts additionally empties the
@@ -1925,64 +1931,27 @@ admin.post("/backfill-fts", async (c) => {
     indexed: ready.length,
     unavailable,
     next_after: nextAfter,
-    hint: `POST /admin/backfill-fts?batch=${batch}&after=${nextAfter}`,
+    hint: `POST /admin/backfill-fts?batch=${batch}&after=${nextAfter}${sameDatabase(c.req.query("db"))}`,
   });
 });
 
 admin.post("/backfill-content-to-r2", async (c) => {
   // One database at a time: ?db=SHARD_<NAME> for a shard, the main one by
   // default (engram#394).
-  const db = databaseNamed(c.env, c.req.query("db"));
-  if (!db) return c.json({ error: "unknown or unbound database" }, 400);
+  const binding = c.req.query("db") || "DB";
+  if (!databaseNamed(c.env, binding)) return c.json({ error: "unknown or unbound database" }, 400);
   const batch = Math.min(800, Math.max(1, parseInt(c.req.query("batch") ?? "400", 10)));
   const after = parseInt(c.req.query("after") ?? "0", 10);
-
-  const rows = await db.prepare(
-    `SELECT rowid AS rid, id, content, content_encoding FROM messages
-     WHERE rowid > ? AND content != ''
-       AND (content_encoding IS NULL OR content_encoding NOT LIKE 'r2:%')
-     ORDER BY rowid LIMIT ?`,
-  )
-    .bind(after, batch)
-    .all<{ rid: number; id: string; content: string; content_encoding: string | null }>();
-
-  const list = rows.results ?? [];
-
-  // R2 puts run in PARALLEL (sequential put+get was ~440ms/row -> ~17 days for
-  // 3.4M rows). R2 put() resolves only on a durable write, so a fulfilled
-  // promise is the confirmation; no read-back needed. Content is copied to R2
-  // before the D1 row is ever cleared, and we swap only rows whose put succeeded.
-  const outcomes = await Promise.all(
-    list.map(async (r) => {
-      try {
-        await c.env.CONTENT.put(`content/${r.id}`, r.content);
-        return { id: r.id, enc: `r2:${r.content_encoding ?? "raw"}`, ok: true };
-      } catch {
-        return { id: r.id, enc: "", ok: false };
-      }
-    }),
-  );
-  const toSwap = outcomes.filter((o) => o.ok);
-
-  if (toSwap.length > 0) {
-    await db.batch(
-      toSwap.map((sw) =>
-        db
-          .prepare("UPDATE messages SET content = '', content_encoding = ? WHERE id = ?")
-          .bind(sw.enc, sw.id),
-      ),
-    );
-  }
-
-  const maxRid = list.length ? list[list.length - 1].rid : after;
+  const r = await drainBatch(c.env, after, batch, binding);
   return c.json({
     batch,
     after,
-    processed: list.length,
-    verified_and_swapped: toSwap.length,
-    put_failed: outcomes.length - toSwap.length,
-    next_after: maxRid,
-    done: list.length === 0,
+    processed: r.processed,
+    elsewhere: r.elsewhere,
+    verified_and_swapped: r.swapped,
+    put_failed: r.putFailed,
+    next_after: r.nextAfter,
+    done: r.done,
   });
 });
 
@@ -2205,8 +2174,10 @@ admin.get("/chunk-mover/status", async (c) => {
 //   POST /admin/org-move/pause   {"org": "..."}   the organization is offline from here
 //   GET  /admin/org-move/verify?org=...
 //   POST /admin/org-move/finish  {"org": "..."}
+//   POST /admin/org-move/resume  {"org": "..."}   reopen the source and keep both copies
 //   POST /admin/org-move/abort   {"org": "..."}
-//   POST /admin/org-move/drop    {"org": "..."}   a week after finish, until done
+//   POST /admin/org-move/drop    {"org": "..."}   a week after finish, until done;
+//                                "seen": n, "gone": [ids] once what it named was looked at
 async function moveRoute(c: Context<{ Bindings: Env }>, run: () => Promise<unknown>) {
   try {
     return c.json(await run());
@@ -2226,9 +2197,12 @@ const needOrg = (org: unknown): string => {
   if (typeof org !== "string" || org === "") throw new MoveError("pass the organization's id as org", 400);
   return org;
 };
+function moveCommand(c: Context<{ Bindings: Env }>, org: unknown, run: () => Promise<unknown>) {
+  return moveRoute(c, () => withMoveCommand(c.env.DB, needOrg(org), c.req.path, run));
+}
 admin.post("/org-move/start", async (c) => {
   const b = await moveBody(c);
-  return moveRoute(c, async () => {
+  return moveCommand(c, b.org, async () => {
     if (typeof b.to !== "string") throw new MoveError("pass the database to move to as to", 400);
     const m = await startMove(c.env, needOrg(b.org), b.to);
     return {
@@ -2243,7 +2217,7 @@ admin.post("/org-move/start", async (c) => {
 });
 admin.post("/org-move/copy", async (c) => {
   const b = await moveBody(c);
-  return moveRoute(c, async () => {
+  return moveCommand(c, b.org, async () => {
     const table = b.table as MovedTable;
     if (!MOVED_TABLES.includes(table)) throw new MoveError(`table must be one of ${MOVED_TABLES.join(", ")}`, 400);
     const after = Number(b.after ?? 0);
@@ -2258,11 +2232,11 @@ admin.post("/org-move/copy", async (c) => {
 });
 admin.post("/org-move/catchup", async (c) => {
   const b = await moveBody(c);
-  return moveRoute(c, async () => catchUp(c.env, await currentMove(c.env, needOrg(b.org))));
+  return moveCommand(c, b.org, async () => catchUp(c.env, await currentMove(c.env, needOrg(b.org))));
 });
 admin.post("/org-move/pause", async (c) => {
   const b = await moveBody(c);
-  return moveRoute(c, async () => {
+  return moveCommand(c, b.org, async () => {
     const m = await pauseMove(c.env, needOrg(b.org));
     return {
       org: m.org,
@@ -2278,15 +2252,32 @@ admin.get("/org-move/verify", async (c) =>
 );
 admin.post("/org-move/finish", async (c) => {
   const b = await moveBody(c);
-  return moveRoute(c, () => finishMove(c.env, needOrg(b.org)));
+  return moveCommand(c, b.org, () => finishMove(c.env, needOrg(b.org)));
+});
+admin.post("/org-move/resume", async (c) => {
+  const b = await moveBody(c);
+  return moveCommand(c, b.org, async () => {
+    const move = await resumeMove(c.env, needOrg(b.org));
+    return { org: move.org, home: move.from, to: move.to, state: "live" };
+  });
 });
 admin.post("/org-move/abort", async (c) => {
   const b = await moveBody(c);
-  return moveRoute(c, () => abortMove(c.env, needOrg(b.org)));
+  return moveCommand(c, b.org, () => abortMove(c.env, needOrg(b.org)));
 });
 admin.post("/org-move/drop", async (c) => {
   const b = await moveBody(c);
-  return moveRoute(c, () => dropOldCopy(c.env, needOrg(b.org)));
+  return moveCommand(c, b.org, async () => {
+    const seen = b.seen ?? 0;
+    if (typeof seen !== "number" || !Number.isInteger(seen) || seen < 0) {
+      throw new MoveError("seen is the number the last refusal named", 400);
+    }
+    const gone = b.gone ?? [];
+    if (!Array.isArray(gone) || !gone.every((id): id is string => typeof id === "string")) {
+      throw new MoveError("gone is a list of row ids", 400);
+    }
+    return dropOldCopy(c.env, needOrg(b.org), { seen, gone });
+  });
 });
 
 // POST /admin/reindex-tags?after=<rowid>&pages=<n> — rebuild missing
@@ -2337,7 +2328,7 @@ admin.post("/reindex-tags", async (c) => {
     top,
     inserted,
     done,
-    ...(done ? {} : { hint: `POST /admin/reindex-tags?after=${next}&pages=${pages}` }),
+    ...(done ? {} : { hint: `POST /admin/reindex-tags?after=${next}&pages=${pages}${sameDatabase(c.req.query("db"))}` }),
   });
 });
 
@@ -2460,9 +2451,14 @@ admin.post("/backfill/compress", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const batchSize = Math.min(Math.max(body.batch_size ?? 500, 1), 1000);
 
-  // Count remaining uncompressed messages
+  // This legacy backfill is main-only. Never rewrite a rollback copy
+  // or a row edited since compression started.
+  const eligible = `content_encoding IS NULL AND NOT EXISTS (
+    SELECT 1 FROM org_databases d WHERE d.organization_id = messages.organization_id
+    AND (d.binding <> 'DB' OR d.state <> 'live')
+  )`;
   const countResult = await c.env.DB
-    .prepare("SELECT COUNT(*) as cnt FROM messages WHERE content_encoding IS NULL")
+    .prepare(`SELECT COUNT(*) as cnt FROM messages WHERE ${eligible}`)
     .first<{ cnt: number }>();
   const remaining = countResult?.cnt ?? 0;
 
@@ -2473,10 +2469,10 @@ admin.post("/backfill/compress", async (c) => {
   // Fetch a batch of uncompressed messages
   const rows = await c.env.DB
     .prepare(
-      "SELECT id, content FROM messages WHERE content_encoding IS NULL LIMIT ?"
+      `SELECT id, organization_id, content FROM messages WHERE ${eligible} LIMIT ?`
     )
     .bind(batchSize)
-    .all<{ id: string; content: string }>();
+    .all<{ id: string; organization_id: string; content: string }>();
 
   if (!rows.results || rows.results.length === 0) {
     return c.json({ status: "done", processed: 0, remaining: 0 });
@@ -2489,7 +2485,7 @@ admin.post("/backfill/compress", async (c) => {
       // Mark uncompressed messages as 'raw' so they're excluded from
       // future backfill queries (distinguishes "checked, too small" from
       // "never processed").
-      return { id: row.id, content, encoding: encoding ?? "raw" };
+      return { row, content, encoding: encoding ?? "raw" };
     })
   );
 
@@ -2497,20 +2493,21 @@ admin.post("/backfill/compress", async (c) => {
   const stmts = updates.map((u) =>
     c.env.DB
       .prepare(
-        "UPDATE messages SET content = ?, content_encoding = ? WHERE id = ?"
+        `UPDATE messages SET content = ?, content_encoding = ? WHERE id = ? AND organization_id = ? AND content = ? AND ${eligible} RETURNING id`
       )
-      .bind(u.content, u.encoding, u.id)
+      .bind(u.content, u.encoding, u.row.id, u.row.organization_id, u.row.content)
   );
-  await c.env.DB.batch(stmts);
+  const results = await c.env.DB.batch(stmts);
+  const applied = updates.filter((_, i) => results[i].results.length > 0);
 
-  const compressed = updates.filter((u) => u.encoding === ENCODING_GZIP).length;
-  const skipped = updates.length - compressed;
+  const compressed = applied.filter((u) => u.encoding === ENCODING_GZIP).length;
+  const skipped = applied.length - compressed;
 
   return c.json({
     status: "progress",
-    processed: updates.length,
+    processed: applied.length,
     compressed,
     skipped_too_small: skipped,
-    remaining: remaining - updates.length,
+    remaining: remaining - applied.length,
   });
 });

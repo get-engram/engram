@@ -92,8 +92,8 @@ export async function decompressContent(
   const compressed = base64ToUint8(content);
   const ds = new DecompressionStream("gzip");
   const writer = ds.writable.getWriter();
-  writer.write(compressed);
-  writer.close();
-
-  return new Response(ds.readable).text();
+  // A damaged gzip can reject both sides of the stream. Observe the writer
+  // failures too so a failed integrity check leaves no unhandled rejection.
+  const [text] = await Promise.all([new Response(ds.readable).text(), writer.write(compressed), writer.close()]);
+  return text;
 }

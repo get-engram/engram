@@ -88,6 +88,17 @@ describe("/mcp transport failures (engram#458)", () => {
     expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
   });
 
+  it("asks a caller with a stale database handle to retry the save without exposing SQL", async () => {
+    failure.current = new Error("D1_ERROR: ENGRAM_MOVE_SEALED: SQLITE_CONSTRAINT");
+    const res = await initialize();
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Retry-After")).toBe("30");
+    expect(await res.json()).toEqual({
+      error: "service_unavailable",
+      message: "This account's memory is being moved. Try again in a minute.",
+    });
+  });
+
   it("turns transient D1 pressure into a 503 with Retry-After", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     failure.current = new Error("D1 DB is overloaded. Requests queued for too long");

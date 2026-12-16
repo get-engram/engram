@@ -1,5 +1,7 @@
 import { createTtlMemo } from "../utils/ttl-memo.js";
 import { ADMIN_TZ_OFFSET, SLOW_METRICS_ERROR_BACKOFF_MS, SLOW_METRICS_TTL_MS } from "./admin-metrics.js";
+import { rowsAcrossOrgs } from "./shards.js";
+import type { Env } from "../types.js";
 
 /**
  * Conversations created per day since the first one, for the admin's growth
@@ -7,8 +9,9 @@ import { ADMIN_TZ_OFFSET, SLOW_METRICS_ERROR_BACKOFF_MS, SLOW_METRICS_TTL_MS } f
  * its day), so the running total ends at the same figure as the page's
  * "Conversations" number.
  *
- * One pass over idx_conversations_created (organization_id, created_at),
- * which covers the query, so the table itself is not read. The figure moves
+ * One pass per database over idx_conversations_created (organization_id,
+ * created_at), which covers the query, so the table itself is not read. An
+ * organization is counted where it lives now (orgSlices). The figure moves
  * slowly, so it is cached per isolate like the funnel and the last good
  * answer is served while D1 refuses a recompute.
  */
@@ -65,18 +68,17 @@ export function denseGrowth(rows: Array<{ d: string; n: number }>, nowMs: number
   return { total, series };
 }
 
-export function loadConversationGrowth(db: D1Database, nowMs = Date.now()): Promise<ConversationGrowth> {
+export function loadConversationGrowth(env: Env, nowMs = Date.now()): Promise<ConversationGrowth> {
   return memo.get(async () => {
-    const res = await db
-      .prepare(
-        `SELECT date(created_at, '${ADMIN_TZ_OFFSET}') AS d, COUNT(*) AS n
+    const rows = await rowsAcrossOrgs<{ d: string | null; n: number }>(
+      env,
+      (s) => `SELECT date(created_at, '${ADMIN_TZ_OFFSET}') AS d, COUNT(*) AS n
          FROM conversations
-         WHERE created_at IS NOT NULL
+         WHERE created_at IS NOT NULL${s.and("organization_id")}
          GROUP BY d`,
-      )
-      .all<{ d: string | null; n: number }>();
+    );
     return denseGrowth(
-      (res.results ?? []).filter((r): r is { d: string; n: number } => r.d !== null),
+      rows.filter((r): r is { d: string; n: number } => r.d !== null),
       nowMs,
     );
   });

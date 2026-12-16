@@ -70,6 +70,7 @@ import {
   linkAttachments,
 } from "./attachments.js";
 import { dbFor } from "./shards.js";
+import { trackOrgWriter, withOrgWriter } from "./move-writers.js";
 import { importStartsAt, recordImportCursorStatement, takeImportCursor } from "./import-cursor.js";
 
 export async function createConversation(
@@ -282,7 +283,7 @@ function importMoved(): HTTPException {
  * another seat's private conversation is answered exactly like a missing
  * one. Every append surface passes it.
  */
-export async function appendMessages(
+export const appendMessages = trackOrgWriter(async function appendMessages(
   env: Env,
   organizationId: string,
   conversationId: string,
@@ -512,7 +513,7 @@ export async function appendMessages(
   }
 
   return messages;
-}
+});
 
 export async function getConversation(
   env: Env,
@@ -579,7 +580,7 @@ export async function getConversation(
  * Returns the updated message, or null if the conversation/message doesn't
  * exist (or the viewer can't access a private conversation).
  */
-export async function updateMessage(
+export const updateMessage = trackOrgWriter(async function updateMessage(
   env: Env,
   organizationId: string,
   conversationId: string,
@@ -713,7 +714,7 @@ export async function updateMessage(
   }
 
   return updated;
-}
+});
 
 /**
  * A search-index rebuild for the chunk window that spans one sequence: the
@@ -1003,11 +1004,14 @@ export async function reapplyKeptWindow(
   sequence: number,
   opts: { dryRun?: boolean } = {}
 ): Promise<{ state: "applied" | "ready"; chunks: number } | { state: "kept"; kept: KeptWindow }> {
-  const plan = await planReindex(env, conversationId, organizationId, sequence, { repair: false });
-  if (plan.kept) return { state: "kept", kept: plan.kept };
-  if (opts.dryRun) return { state: "ready", chunks: plan.chunks.length };
-  await applyReindex(env, conversationId, organizationId, plan);
-  return { state: "applied", chunks: plan.chunks.length };
+  const apply = async () => {
+    const plan = await planReindex(env, conversationId, organizationId, sequence, { repair: false });
+    if (plan.kept) return { state: "kept" as const, kept: plan.kept };
+    if (opts.dryRun) return { state: "ready" as const, chunks: plan.chunks.length };
+    await applyReindex(env, conversationId, organizationId, plan);
+    return { state: "applied" as const, chunks: plan.chunks.length };
+  };
+  return opts.dryRun ? apply() : withOrgWriter(env, organizationId, apply);
 }
 
 /**
@@ -1177,7 +1181,7 @@ async function applyReindex(
  * can't access a private conversation) — indistinguishable from absent,
  * like the other delete paths.
  */
-export async function deleteMessage(
+export const deleteMessage = trackOrgWriter(async function deleteMessage(
   env: Env,
   organizationId: string,
   conversationId: string,
@@ -1292,9 +1296,9 @@ export async function deleteMessage(
   await releaseStorage(env.DB, organizationId, 1);
 
   return true;
-}
+});
 
-export async function deleteConversation(
+export const deleteConversation = trackOrgWriter(async function deleteConversation(
   env: Env,
   organizationId: string,
   conversationId: string,
@@ -1405,4 +1409,4 @@ export async function deleteConversation(
   await releaseStorage(env.DB, organizationId, freed);
 
   return true;
-}
+});

@@ -14,7 +14,6 @@ import {
 import { CHUNK_R2_ENCODING, isTextInR2Only } from "./chunk-store.js";
 import { loadContentOrNull } from "./content-store.js";
 import type { Env } from "../types.js";
-import { allDatabases } from "./shards.js";
 
 /**
  * Rebuilding a lost chunk from its messages (engram#567).
@@ -47,19 +46,14 @@ export type RebuildResult =
   /** Nothing written: a message in the window cannot be read, or no piece is the row's. */
   | { status: "unreadable"; reason: string };
 
-export async function rebuildLostChunk(env: Env, id: string): Promise<RebuildResult> {
-  // Found by id alone, so in whichever database holds it (engram#394); its
-  // messages and the refill are in that same database.
-  let db: D1Database | null = null;
-  let row: Awaited<ReturnType<typeof getChunkForRebuild>> = null;
-  for (const candidate of allDatabases(env)) {
-    row = await getChunkForRebuild(candidate, id);
-    if (row) {
-      db = candidate;
-      break;
-    }
+export async function rebuildLostChunk(env: Env, id: string, organizationId?: string): Promise<RebuildResult> {
+  // The walker supplies the database it read. If that row has since gone,
+  // looking elsewhere could rebuild a rollback copy over the live object.
+  const db = env.DB;
+  const row = await getChunkForRebuild(db, id);
+  if (!row || (organizationId !== undefined && row.organization_id !== organizationId) || !isTextInR2Only(row)) {
+    return { status: "gone" };
   }
-  if (!db || !row || !isTextInR2Only(row)) return { status: "gone" };
   if (row.chunk_encoding !== CHUNK_R2_ENCODING) {
     return { status: "unreadable", reason: `unknown chunk_encoding ${row.chunk_encoding}` };
   }

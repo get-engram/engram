@@ -34,6 +34,7 @@ import type { Env } from "../types.js";
  *   POST /start {mode: "clear", maxClears, org?, start?, force?}
  *   POST /start {mode: "orphans", delete?, maxDeletes?, force?}
  *   POST /daily — the nightly clear (engram#820), see below
+ *   POST /arrived?from=<rowid> — a move brought rows in from there on (engram#394)
  *   POST /stop
  *   GET  /status
  *
@@ -42,9 +43,10 @@ import type { Env } from "../types.js";
  * It walks only the rows that existed when it started (up to `upto`, the
  * highest rowid then) and stops when it has cleared maxClears rows; resume
  * with `start` set to the stopped run's `cur`. It also stops at the first
- * page that finds a cleared row with no object (`lost`), and when it could
- * not give a row its text back (ChunkRestoreError): either means some text
- * may exist nowhere, and nothing more is cleared until that is understood.
+ * page that finds a cleared row with no object (`lost`) each time it looks
+ * (LOST_LOOKS), and when it could not give a row its text back
+ * (ChunkRestoreError): either means some text may exist nowhere, and nothing
+ * more is cleared until that is understood.
  *
  * A verify run with `repair` rewrites the copies that are missing or differ
  * from their rows, and rebuilds each lost row's text from its messages
@@ -65,7 +67,8 @@ import type { Env } from "../types.js";
  * growing at the full rate. POST /daily starts a clear across every
  * organization from `dailyFrom`: just below the first row that the last
  * clear across every organization left as too new to clear, or that
- * clear's ceiling when it left none. It starts nothing
+ * clear's ceiling when it left none. A move that brings an organization in
+ * lowers it to the first of its rows (/arrived). It starts nothing
  * before such a clear has finished on the main database (rows below that
  * point may have no copy yet), while another run is active, or after a
  * clear stopped because some text might exist nowhere — a person looks at
@@ -88,6 +91,14 @@ const BATCHES_PER_ALARM = 4;
 const REARM_MS = 750;
 const MAX_BACKOFF_MS = 60_000;
 const MAX_CONSECUTIVE_ERRORS = 50;
+/**
+ * A delete removes a chunk's object first and its row last, so a clear that
+ * reads the row in between finds a cleared row with no object. Nothing is
+ * lost: the row is about to go. So a page with such rows is read again after
+ * a pause, and only the last of these looks stops the run.
+ */
+const LOST_LOOKS = 3;
+const LOST_RECHECK_MS = 60_000;
 const MAX_SAMPLES = 20;
 /** Upper bound on an orphans run's maxDeletes. */
 const MAX_DELETES_LIMIT = 100_000;
@@ -112,6 +123,8 @@ export interface ChunkMoverState extends ChunkMoverCounts {
    * it (engram#820).
    */
   firstYoung?: number | null;
+  /** clear: looks so far at the page after `cur` that found cleared rows with no object. */
+  lostLooks?: number;
   /** clear: most rows the run may clear. */
   maxClears: number;
   /** orphans: last object key done; null before the first page. */
@@ -397,6 +410,21 @@ export class ChunkMoverDO {
       return res;
     }
 
+    if (req.method === "POST" && url.pathname === "/arrived") {
+      const from = Number(url.searchParams.get("from"));
+      if (!Number.isSafeInteger(from) || from < 1) {
+        return Response.json({ error: "from must be a rowid" }, { status: 400 });
+      }
+      const stored = await this.state.storage.get("dailyFrom");
+      if (typeof stored === "number" && stored >= from) await this.state.storage.put("dailyFrom", from - 1);
+      // A clear that is going sets the next start when it finishes.
+      if (s?.active && s.mode === "clear" && (s.firstYoung == null || s.firstYoung > from)) {
+        s.firstYoung = from;
+        await this.save(s);
+      }
+      return Response.json({ dailyFrom: (await this.state.storage.get("dailyFrom")) ?? null });
+    }
+
     if (req.method === "POST" && url.pathname === "/stop") {
       if (!s) return Response.json({ stopped: false, reason: "never started" });
       if (s.active) {
@@ -512,7 +540,7 @@ export class ChunkMoverDO {
       await this.save(s);
       return;
     }
-    // The main database's walk goes exactly as before engram#394.
+    // The pages walk the main database unless told otherwise.
     const on = this.binding === "DB" ? {} : { on: { binding: this.binding, db } };
 
     for (let i = 0; i < BATCHES_PER_ALARM; i++) {
@@ -583,11 +611,30 @@ export class ChunkMoverDO {
             }
             return;
           }
+          s.lostLooks = b.lost > 0 ? (s.lostLooks ?? 0) + 1 : 0;
+          if (b.lost > 0 && s.lostLooks < LOST_LOOKS) {
+            // The page is read again. What it cleared has moved past the
+            // ceiling and will not be on it, so count that now.
+            for (const k of ["cleared", "restored"] as const) s[k] = (s[k] ?? 0) + b[k];
+            s.scanned += b.cleared + b.restored;
+            s.batches++;
+            s.consecutiveErrors = 0;
+            if (b.firstYoung !== undefined && (s.firstYoung == null || b.firstYoung < s.firstYoung)) {
+              s.firstYoung = b.firstYoung;
+            }
+            console.warn(
+              `[chunk-mover] the page after ${position(s)} found ${b.lost} cleared rows with no object; ` +
+                `looking again in ${LOST_RECHECK_MS / 1000}s`,
+            );
+            await this.save(s);
+            await this.state.storage.setAlarm(Date.now() + LOST_RECHECK_MS);
+            return;
+          }
           if (b.lost > 0) {
             halted = true;
             s.stoppedReason =
               `lost: the page after ${position(s)} found ${b.lost} cleared rows with no object ` +
-              `(their ids are in samples); clearing stopped`;
+              `${LOST_LOOKS} times, a minute apart (their ids are in samples); clearing stopped`;
           }
           s.cur = b.nextAfter;
           if (b.firstYoung !== undefined && (s.firstYoung == null || b.firstYoung < s.firstYoung)) {

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { createMockD1, createMockEnv } from "./helpers.js";
-import { storeContent, loadContent, deleteContent } from "../services/content-store.js";
+import { bodyFitsItsMark, storeContent, loadContent, deleteContent } from "../services/content-store.js";
 import type { Env } from "../types.js";
 
 function env(): Env {
@@ -8,6 +8,20 @@ function env(): Env {
 }
 
 describe("content-store", () => {
+  it("rejects unknown marks and damaged R2 gzip even when its header is intact", async () => {
+    const e = env();
+    const id = "msg_gzip";
+    const check = (content_encoding: string) => bodyFitsItsMark(e, { id, content: "", content_encoding });
+    await storeContent(e, id, "compressible text ".repeat(200));
+    expect(await check("r2:gzip+base64")).toBe(true);
+    const stored = await (await e.CONTENT.get(`content/${id}`))!.text();
+    await e.CONTENT.put(`content/${id}`, stored.slice(0, 16));
+    expect(await check("r2:gzip+base64")).toBe(false);
+    await e.CONTENT.put(`content/${id}`, "plaintext");
+    expect(await check("r2:unknown")).toBe(false);
+    expect(await check("r2:raw")).toBe(true);
+  });
+
   it("stores content in R2 and round-trips it (D1 keeps only a pointer)", async () => {
     const e = env();
     const text = "hello world, this is a verbatim message";

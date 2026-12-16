@@ -251,12 +251,14 @@ describe("walking past moved accounts, page by page", () => {
     });
   });
 
-  it("an account arrives only where it is going, and while paused still lives where it was", async () => {
+  it("an account is on the way only where it is going, and while paused where it was too", async () => {
     const two = { ...env, SHARD_B: shard } as unknown as Env;
-    await home("org_moving", { binding: "DB", movingTo: "SHARD_B", state: "moving" });
-    expect((await residenceIn(two, "DB"))("org_moving")).toBe("here");
-    expect((await residenceIn(two, "SHARD_B"))("org_moving")).toBe("arriving");
-    expect((await residenceIn(two, "SHARD_A"))("org_moving")).toBe("left");
+    for (const [state, source] of [["live", "here"], ["moving", "moving"]] as const) {
+      await home("org_moving", { binding: "DB", movingTo: "SHARD_B", state });
+      expect((await residenceIn(two, "DB"))("org_moving"), state).toBe(source);
+      expect((await residenceIn(two, "SHARD_B"))("org_moving"), state).toBe("moving");
+      expect((await residenceIn(two, "SHARD_A"))("org_moving"), state).toBe("left");
+    }
   });
 
   it("a page that cannot read where accounts live fails and changes nothing", async () => {

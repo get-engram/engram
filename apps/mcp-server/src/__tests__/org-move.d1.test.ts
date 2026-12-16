@@ -718,22 +718,25 @@ describe("moving an organization to a shard (engram#394), against real SQLite", 
       }
     });
 
-    it("and at whether it can read every body the old one can", async () => {
-      const long = "a long message about the lighthouse ".repeat(20);
-      const gzip = await encodeContent(long, "gzip+base64");
-      // [old mark, live mark, what the bucket holds, does the live mark fit it]
-      const cases: Array<[string | null, string | null, string | null, boolean]> = [
-        ["r2:raw", "r2:gzip+base64", "plain", false],
-        ["r2:gzip+base64", "r2:raw", gzip, false],
-        [null, "r2:raw", null, false],
-        // Edited since the move, to a longer text and to a shorter one.
-        ["r2:raw", "r2:gzip+base64", gzip, true],
-        ["r2:gzip+base64", "r2:raw", "plain", true],
-        ["r2:gzip+base64", null, null, true],
-        // Missing in both: nothing the old copy could still say.
-        ["r2:raw", "r2:raw", null, true],
-      ];
-      for (const [i, [was, is, object, fits]] of cases.entries()) {
+    // Run each pair of moves in isolation so a slow D1 emulator has the
+    // full per-test timeout and failures identify the exact encoding case.
+    const bodyCases: Array<[string | null, string | null, string | null, boolean]> = [
+      ["r2:raw", "r2:gzip+base64", "plain", false],
+      ["r2:gzip+base64", "r2:raw", "gzip", false],
+      [null, "r2:raw", null, false],
+      // Edited since the move, to a longer text and to a shorter one.
+      ["r2:raw", "r2:gzip+base64", "gzip", true],
+      ["r2:gzip+base64", "r2:raw", "plain", true],
+      ["r2:gzip+base64", null, null, true],
+      // Missing in both: nothing the old copy could still say.
+      ["r2:raw", "r2:raw", null, true],
+    ];
+    it.each(bodyCases.map(([was, is, stored, fits], i) => ({ was, is, stored, fits, i })))(
+      "checks body encoding $was to $is with $stored in the bucket",
+      async ({ was, is, stored, fits, i }) => {
+        const object = stored === "gzip"
+          ? await encodeContent("a long message about the lighthouse ".repeat(20), "gzip+base64")
+          : stored;
         for (const table of ["messages", "message_revisions"]) {
           const org = `org_mark_${table}_${i}`;
           const idIn = (conv: string) => (table === "messages" ? `msg_${conv}_2` : `rev_${conv}`);
@@ -753,8 +756,8 @@ describe("moving an organization to a shard (engram#394), against real SQLite", 
           } else await dropAll(org);
           expect(await count(main, "conversations", org), said).toBe(0);
         }
-      }
-    });
+      },
+    );
 
     it("takes a conversation the account or its retention setting deleted, with everything under it", async () => {
       for (const [org, action] of [["org_gone_a", "conversation.delete"], ["org_gone_b", "conversation.retention_purge"]] as const) {

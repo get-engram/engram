@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { TIER_LIMITS, MAX_MESSAGE_CONTENT_CHARS, type Tier } from "@getengram/shared";
 import { getCurrentPeriod } from "@getengram/db";
 import {
@@ -176,6 +176,19 @@ describe("checkAndTrackSearch", () => {
       used: 50_000,
       tier: "free",
     });
+  });
+
+  it("lets the search run when a full database cannot count it, and only then", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const tier of ["free", "enterprise"] as const) {
+      const failing = (message: string) =>
+        stubDb(() => {
+          throw new Error(message);
+        }).db;
+      expect(await checkAndTrackSearch(failing("D1_ERROR: Exceeded maximum DB size."), "org_s", tier)).toEqual({ allowed: true, tier });
+      await expect(checkAndTrackSearch(failing("D1 DB is overloaded."), "org_s", tier)).rejects.toThrow("overloaded");
+    }
+    vi.restoreAllMocks();
   });
 
   it("just counts on unlimited tiers", async () => {

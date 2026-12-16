@@ -1,7 +1,8 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpError, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { HTTPException } from "hono/http-exception";
-import { isTransientD1Error } from "../services/resilient-d1.js";
+import { isDatabaseFull, isTransientD1Error } from "../services/resilient-d1.js";
+import { databaseFull } from "../services/writes-paused.js";
 
 /**
  * Tool failure policy (engram#513).
@@ -26,6 +27,7 @@ import { isTransientD1Error } from "../services/resilient-d1.js";
  *   it is rethrown untouched.
  * - Transient D1 pressure, judged by the predicate app.onError and the retry
  *   layer share: a retry hint, never the D1 text.
+ * - A database with no room left: `writes_paused`, the body REST answers with.
  * - Anything else: logged server-side with the tool name and a short
  *   reference, answered with a generic failure that quotes the reference so
  *   a support thread can find the log line.
@@ -107,6 +109,10 @@ export async function toolFailureResult(
     return failure(
       `The ${name} tool could not complete because Engram's storage is briefly overloaded (ref ${ref}). Retry in a few seconds.`,
     );
+  }
+  if (isDatabaseFull(err)) {
+    log.error(`[tool ${name}] database full (ref ${ref}): ${detail}`);
+    return failure(await httpFailureText(name, databaseFull()));
   }
   log.error(`[tool ${name}] failed (ref ${ref}): ${detail}`);
   return failure(

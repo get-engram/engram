@@ -44,7 +44,7 @@ describe("shards (engram#394)", () => {
         dir: /^\s*migrations_dir\s*=\s*"([^"]+)"/m.exec(b)?.[1] ?? "",
       }))
       .filter((d) => SHARD_BINDING.test(d.binding));
-    expect(shards.map((d) => d.binding)).toEqual(["SHARD_A"]);
+    expect(shards.map((d) => d.binding)).toEqual(["SHARD_A", "SHARD_B"]);
     for (const d of shards) expect(d.dir).toBe("../../packages/db/shard-migrations");
   });
 

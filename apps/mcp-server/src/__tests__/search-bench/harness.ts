@@ -5,7 +5,9 @@ import { applyAllMigrations } from "../miniflare.js";
 import { createMockEnv } from "../helpers.js";
 import { isWeakPage, searchConversations } from "../../services/search.js";
 import { CHUNK_R2_ENCODING, chunkObjectKey } from "../../services/chunk-store.js";
-import { RERANK_MODEL } from "../../services/relevance-check.js";
+import { MULTILINGUAL_MODEL, RERANK_MODEL } from "../../services/relevance-check.js";
+import { TRANSLATION_MODEL } from "../../services/search-translation.js";
+import { MULTILINGUAL_QUERIES } from "./multilingual.js";
 import { CONVERSATIONS, QUERIES, type BenchQuery } from "./corpus.js";
 import {
   corpusChunks,
@@ -13,6 +15,7 @@ import {
   decodeVector,
   readEmbeddingsFile,
   readRerankFile,
+  MULTILINGUAL_FILE,
   recordedRelevance,
   textKey,
 } from "./vectors.js";
@@ -37,7 +40,12 @@ const LIMIT = 5;
 type SearchEnv = Parameters<typeof searchConversations>[0];
 
 export interface Bench {
-  search(q: BenchQuery, options?: { limit?: number; snippetChars?: number; keywordOnly?: boolean }): Promise<SearchResult[]>;
+  search(q: BenchQuery, options?: {
+    limit?: number;
+    snippetChars?: number;
+    keywordOnly?: boolean;
+    translationOff?: boolean;
+  }): Promise<SearchResult[]>;
   /** Cosine similarity of the best-matching chunk for a query, as Vectorize would report it. */
   topSimilarity(query: string): number;
   dispose(): Promise<void>;
@@ -58,11 +66,12 @@ export async function buildBench(): Promise<Bench> {
     return decodeVector(encoded);
   };
   const reranked = readRerankFile();
-  if (!reranked) {
+  const multilingual = readRerankFile(MULTILINGUAL_FILE);
+  if (!reranked || !multilingual) {
     throw new Error("search-bench/rerank.json is missing: run `pnpm --filter @getengram/mcp-server bench:record`");
   }
-  const relevanceOf = (query: string, text: string): number => {
-    const score = recordedRelevance(reranked, query, text);
+  const relevanceOf = (model: string, query: string, text: string): number => {
+    const score = recordedRelevance(model === MULTILINGUAL_MODEL ? multilingual : reranked, query, text);
     if (score === undefined) {
       throw new Error(
         "no recorded relevance score for a benchmark query and text: the corpus changed, run `pnpm --filter @getengram/mcp-server bench:record`",
@@ -127,13 +136,21 @@ export async function buildBench(): Promise<Bench> {
   };
   mocks.AI.run = async (
     model: string,
-    input: { text?: string[]; query?: string; contexts?: { text: string }[] },
+    input: { text?: string[] | string; source_lang?: string; target_lang?: string; query?: string; contexts?: { text: string }[] },
   ) => {
-    if (model === RERANK_MODEL) {
-      const scored = input.contexts!.map((c, id) => ({ id, score: relevanceOf(input.query!, c.text) }));
+    if (model === TRANSLATION_MODEL) {
+      const q = MULTILINGUAL_QUERIES.find((q) => q.query === input.text);
+      if (!q || input.source_lang !== (q.language === "mixed" ? "es" : q.language) || input.target_lang !== "en") {
+        throw new Error("Unexpected translation request");
+      }
+      return { translated_text: q.translated };
+    }
+    if (model === RERANK_MODEL || model === MULTILINGUAL_MODEL) {
+      const scored = input.contexts!.map((c, id) => ({ id, score: relevanceOf(model, input.query!, c.text) }));
       return { response: scored.sort((a, b) => b.score - a.score) };
     }
-    return { data: input.text!.map(vectorOf) };
+    if (!Array.isArray(input.text)) throw new Error("Expected embedding input");
+    return { data: input.text.map(vectorOf) };
   };
   mocks.VECTORIZE.query = async (
     vector: number[],
@@ -145,9 +162,13 @@ export async function buildBench(): Promise<Bench> {
   };
 
   return {
-    search: (q, { limit = LIMIT, snippetChars, keywordOnly } = {}) =>
+    search: (q, { limit = LIMIT, snippetChars, keywordOnly, translationOff } = {}) =>
       searchConversations(
-        (keywordOnly ? { ...env, VECTORIZE: { query: async () => ({ matches: [] }) } } : env) as unknown as SearchEnv,
+        {
+          ...env,
+          ...(keywordOnly && { VECTORIZE: { query: async () => ({ matches: [] }) } }),
+          ...(translationOff && { SEARCH_TRANSLATION: "off" }),
+        } as unknown as SearchEnv,
         BENCH_ORG,
         q.query,
         limit,

@@ -5,13 +5,14 @@
  *
  *   pnpm --filter @getengram/mcp-server bench:record
  *
- * Run after editing src/__tests__/search-bench/corpus.ts. It embeds every
+ * Run after editing search-bench/corpus.ts or multilingual.ts. Translations
+ * are fixed inputs in multilingual.ts for reproducible runs. It embeds every
  * chunk and query that has no recorded vector yet with the production model,
  * through the Workers AI binding of whoever is logged in to wrangler, and
  * rewrites embeddings.json with exactly the texts the corpus now has. The
  * corpus is invented text, so nothing private is sent. A full recording is
- * a few hundred short texts to embed, then one reranker call per query and
- * forty texts (about a minute and a half).
+ * a few hundred short texts to embed, then one call per model, query and
+ * batch of forty texts.
  */
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -25,6 +26,7 @@ import {
   readEmbeddingsFile,
   readRerankFile,
   recordedRelevance,
+  MULTILINGUAL_FILE,
   RERANK_FILE,
   textKey,
   textsToEmbed,
@@ -32,7 +34,10 @@ import {
   type RerankFile,
 } from "../src/__tests__/search-bench/vectors.js";
 import { QUERIES } from "../src/__tests__/search-bench/corpus.js";
-import { RERANK_MODEL } from "../src/services/relevance-check.js";
+import { MULTILINGUAL_QUERIES } from "../src/__tests__/search-bench/multilingual.js";
+import { MULTILINGUAL_MODEL, RERANK_MODEL } from "../src/services/relevance-check.js";
+
+const multilingualTexts = MULTILINGUAL_QUERIES.flatMap((q) => [q.query, q.translated]);
 
 const BATCH = 50;
 const RERANK_BATCH = 40;
@@ -46,12 +51,12 @@ async function openProxy(): Promise<Proxy> {
   });
 }
 
-async function rerank(proxy: Proxy, query: string, texts: string[]): Promise<number[]> {
+async function rerank(proxy: Proxy, model: string, query: string, texts: string[]): Promise<number[]> {
   for (let attempt = 1; ; attempt++) {
     try {
       const res = (await proxy.env.AI.run(
-        RERANK_MODEL as keyof AiModels,
-        { query, contexts: texts.map((text) => ({ text })), top_k: texts.length } as never,
+        model as keyof AiModels,
+        { query, contexts: texts.map((text) => ({ text })), ...(model === RERANK_MODEL ? { top_k: texts.length } : {}) } as never,
       )) as { response: { id: number; score: number }[] };
       const scores = new Array<number>(texts.length).fill(NaN);
       for (const row of res.response) scores[row.id] = row.score;
@@ -64,12 +69,11 @@ async function rerank(proxy: Proxy, query: string, texts: string[]): Promise<num
   }
 }
 
-async function recordRelevance(): Promise<void> {
+async function recordRelevance(model: string, path: string, queries: string[]): Promise<void> {
   const texts = chunkTexts();
-  const queries = [...new Set(QUERIES.map((q) => q.query))];
-  const previous = readRerankFile();
-  const reusable = previous?.model === RERANK_MODEL ? previous : null;
-  const file: RerankFile = { model: RERANK_MODEL, texts: texts.map(textKey), queries: {} };
+  const previous = readRerankFile(path);
+  const reusable = previous?.model === model ? previous : null;
+  const file: RerankFile = { model, texts: texts.map(textKey), queries: {} };
 
   let proxy: Proxy | undefined;
   let scored = 0;
@@ -82,7 +86,7 @@ async function recordRelevance(): Promise<void> {
       for (let i = 0; i < missing.length; i += RERANK_BATCH) {
         proxy ??= await openProxy();
         const batch = missing.slice(i, i + RERANK_BATCH);
-        const scores = await rerank(proxy, query, batch.map((column) => texts[column]));
+        const scores = await rerank(proxy, model, query, batch.map((column) => texts[column]));
         batch.forEach((column, j) => {
           row[column] = Math.round(scores[j] * 10_000) / 10_000;
         });
@@ -98,16 +102,16 @@ async function recordRelevance(): Promise<void> {
     .sort()
     .map((key) => `${JSON.stringify(key)}:${JSON.stringify(file.queries[key])}`);
   writeFileSync(
-    RERANK_FILE,
+    path,
     `{"model":${JSON.stringify(file.model)},\n"texts":${JSON.stringify(file.texts)},\n"queries":{\n${rows.join(",\n")}\n}}\n`,
   );
   console.log(
-    `${queries.length} queries x ${texts.length} texts, ${scored} pairs newly scored, written to ${RERANK_FILE}`,
+    `${queries.length} queries x ${texts.length} texts, ${scored} pairs newly scored, written to ${path}`,
   );
 }
 
 async function main() {
-  const texts = textsToEmbed();
+  const texts = [...new Set([...textsToEmbed(), ...multilingualTexts])];
   const previous = readEmbeddingsFile();
   const reusable = previous?.model === EMBEDDING_MODEL ? previous.vectors : {};
   const vectors: Record<string, string> = {};
@@ -144,7 +148,8 @@ async function main() {
   writeFileSync(EMBEDDINGS_FILE, JSON.stringify(file, null, 0).replace(/","/g, '",\n"') + "\n");
   console.log(`${texts.length} texts, ${missing.length} newly embedded, written to ${EMBEDDINGS_FILE}`);
 
-  await recordRelevance();
+  await recordRelevance(RERANK_MODEL, RERANK_FILE, [...new Set([...QUERIES.map((q) => q.query), ...multilingualTexts])]);
+  await recordRelevance(MULTILINGUAL_MODEL, MULTILINGUAL_FILE, MULTILINGUAL_QUERIES.map((q) => q.query));
 }
 
 main().catch((err) => {

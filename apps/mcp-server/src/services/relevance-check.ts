@@ -14,17 +14,33 @@ import type { Env } from "../types.js";
  * It is not right often enough to delete results on its word. A few real
  * answers that share no wording with the query scored under 0.02 as well
  * (0.000 for one in the benchmark). So the check only labels: see `match` on
- * SearchResult. Nothing is dropped and the order does not change.
+ * SearchResult. A separate multilingual comparison can break a close
+ * contest when a translated query retrieved additional candidates.
  *
  * It fails open: an error, a timeout or an answer in an unexpected shape
  * means no labels, never a failed search.
  */
 
+export const MULTILINGUAL_MODEL = "@cf/baai/bge-m3";
 export const RERANK_MODEL = "@cf/baai/bge-reranker-base";
 
 /** Below this the model is saying "unrelated". Measured, not chosen by feel:
  *  see the numbers on engram#758 before moving it. */
 export const WEAK_MATCH_SCORE = 0.02;
+
+/**
+ * BGE-M3 returns similarities, not the cross-encoder's probability-like
+ * scores. Require a clear lead over an actual alternative: even an
+ * unanswered question can score over 0.5 on the multilingual benchmark.
+ * Bound the bonus and never use this evidence to discard a passage.
+ */
+export function multilingualWinner(scores: (number | undefined)[]): { index: number; bonus: number } | undefined {
+  if (scores.length < 2 || scores.some((s) => s === undefined || !Number.isFinite(s) || s < -1 || s > 1)) return;
+  const ranked = scores.map((value, index) => ({ score: value!, index })).sort((a, b) => b.score - a.score);
+  const lead = ranked[0].score - ranked[1].score;
+  if (ranked[0].score < 0.5 || lead < 0.05) return;
+  return { index: ranked[0].index, bonus: Math.min(lead, 0.2) };
+}
 
 /** How long a search waits for the check before returning without labels. */
 export const RELEVANCE_CHECK_BUDGET_MS = 1200;
@@ -53,6 +69,7 @@ export async function scoreRelevance(
   query: string,
   texts: string[],
   budgetMs: number = RELEVANCE_CHECK_BUDGET_MS,
+  model: typeof RERANK_MODEL | typeof MULTILINGUAL_MODEL = RERANK_MODEL,
 ): Promise<RelevanceScores> {
   if (texts.length === 0) return { ok: true, scores: [] };
 
@@ -62,11 +79,11 @@ export async function scoreRelevance(
   });
   try {
     const call = ai.run(
-      RERANK_MODEL as keyof AiModels,
+      model as keyof AiModels,
       {
         query,
         contexts: texts.map((text) => ({ text: text.slice(0, MAX_CONTEXT_CHARS) })),
-        top_k: texts.length,
+        ...(model === RERANK_MODEL ? { top_k: texts.length } : {}),
       } as never,
     ) as Promise<unknown>;
     // A call that loses the race keeps running; its late failure is not ours.

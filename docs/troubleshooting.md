@@ -69,7 +69,7 @@ If using a self-hosted instance:
 ### Search results seem irrelevant
 
 - Semantic search works on meaning, not keywords. "authentication error" will match "login failed" even though they share no words.
-- Try rephrasing your query in natural language.
+- Try a full question. If your saved text is in English, you can also ask in Spanish, Portuguese, French, German, Japanese, Chinese or Korean. For names and technical identifiers, use the original spelling.
 - Use more specific queries for better results.
 - Reduce the `limit` to get only the highest-confidence matches.
 

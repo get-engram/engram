@@ -1,11 +1,14 @@
 import type { Env } from "../types.js";
 import type { SearchResult } from "@getengram/shared";
 import { generateEmbedding } from "./embedding.js";
-import { expandSearch } from "./search-translation.js";
+import { expandSearch, EXPANSION_BUDGET_MS } from "./search-translation.js";
 import { getChunksByVectorizeIds, getChunksByIds, isFtsStopword, searchChunksFts, type ChunkKeywordHit } from "@getengram/db";
 import { literalLookup, preferRunnerUp, words, type Contest } from "./search-evidence.js";
 import { isTextInR2Only, loadChunkTexts } from "./chunk-store.js";
-import { MULTILINGUAL_MODEL, multilingualWinner, relevanceCheckEnabled, scoreRelevance, WEAK_MATCH_SCORE } from "./relevance-check.js";
+import {
+  MULTILINGUAL_MODEL, multilingualWinner, RELEVANCE_CHECK_BUDGET_MS,
+  relevanceCheckEnabled, scoreRelevance, WEAK_MATCH_SCORE,
+} from "./relevance-check.js";
 import { dbFor } from "./shards.js";
 
 interface VectorizeMatch {
@@ -281,14 +284,27 @@ export async function searchConversations(
     filter.conversation_id = conversationId;
   }
 
-  // Vectorize can start as soon as the embedding is ready, even if D1 is
-  // still ranking keyword hits. Either branch can succeed independently.
-  const [original, expansion, ftsResults] = await Promise.all([
-    searchVectors(env, query, fetchK, filter),
+  // The translated lookup can take longer than two seconds. Give finding
+  // the answer priority over labelling it, without stacking a longer timeout
+  // on top of the check. Measure this branch alone so native searches and
+  // slow keyword lookups still get their usual check budget.
+  async function translatedLookup() {
+    const checkMs = !conversationId && relevanceCheckEnabled(env) ? RELEVANCE_CHECK_BUDGET_MS : 0;
+    const budgetMs = EXPANSION_BUDGET_MS + checkMs;
+    const started = Date.now();
     // Same index and filter. The hydration query also binds the org ID,
     // so leave room under D1's 100 parameters (at most 50 + 40 + 1).
-    expandSearch(env, query, (text, expired) =>
-      searchVectors(env, text, Math.min(fetchK, 40), filter, expired)),
+    const expansion = await expandSearch(env, query, (text, expired) =>
+      searchVectors(env, text, Math.min(fetchK, 40), filter, expired), budgetMs);
+    const remaining = budgetMs - (Date.now() - started);
+    return { expansion, checkBudget: Math.min(checkMs, remaining) };
+  }
+
+  // Vectorize can start as soon as the embedding is ready, even if D1 is
+  // still ranking keyword hits. Either branch can succeed independently.
+  const [original, { expansion, checkBudget }, ftsResults] = await Promise.all([
+    searchVectors(env, query, fetchK, filter),
+    translatedLookup(),
     searchChunksFts(orgDb, query, organizationId, fetchK, conversationId)
       .then((r) => {
         // A declined search is not a failure, but counting them is how the
@@ -525,7 +541,7 @@ export async function searchConversations(
   // Compare up to five results across languages or two in an ordinary
   // contest. Extra rows share the first batch and never force a refill.
   const translated = expansion && new Set(expansion.results.map((m) => vecIdToChunkId.get(m.id)));
-  const crossLanguage = !conversationId && translated && relevanceCheckEnabled(env) &&
+  const crossLanguage = checkBudget > 0 && translated &&
     results.slice(0, Math.max(limit, 5)).some((r) => translated.has(r.chunk_id))
     ? expansion.text : undefined;
   const pageSize = crossLanguage ? Math.max(limit, 5) : contest && limit === 1 ? 2 : limit;
@@ -575,14 +591,14 @@ export async function searchConversations(
   // query the English checker sees the translation, while a multilingual
   // model independently compares the original question to the leading
   // passages. Both see only visible text, never the unfiltered candidate pool.
-  if (!conversationId && page.length > 0 && relevanceCheckEnabled(env)) {
+  if (checkBudget > 0 && page.length > 0) {
     const readable = page.filter((r) => fullText.has(r.chunk_id));
     const texts = readable.map((r) => fullText.get(r.chunk_id)!);
     const started = Date.now();
     const [check, multilingual] = await Promise.all([
-      scoreRelevance(env.AI, crossLanguage ?? query, texts),
+      scoreRelevance(env.AI, crossLanguage ?? query, texts, checkBudget),
       crossLanguage && texts.length >= 2
-        ? scoreRelevance(env.AI, query, texts.slice(0, 5), undefined, MULTILINGUAL_MODEL)
+        ? scoreRelevance(env.AI, query, texts.slice(0, 5), checkBudget, MULTILINGUAL_MODEL)
         : undefined,
     ]);
     if (check.ok) {

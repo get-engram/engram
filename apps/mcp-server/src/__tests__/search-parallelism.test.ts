@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { searchChunksFts } from "@getengram/db";
+import { MULTILINGUAL_MODEL, RERANK_MODEL } from "../services/relevance-check.js";
+import { TRANSLATION_MODEL } from "../services/search-translation.js";
 import { searchConversations } from "../services/search.js";
 import type { Env } from "../types.js";
 import { createMockD1, createMockEnv } from "./helpers.js";
@@ -81,5 +83,84 @@ describe("independent keyword and semantic search", () => {
     expect(log.mock.calls[0]).toEqual([expect.stringContaining(stage)]);
     expect(JSON.stringify(log.mock.calls)).not.toContain("private kestrel");
     expect(JSON.stringify(log.mock.calls)).not.toContain("provider echoed");
+  });
+});
+
+describe("multilingual search deadline", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.mocked(searchChunksFts).mockReset();
+  });
+
+  async function startSearch(translation: "slow" | "stalled", relevance = "on") {
+    vi.useFakeTimers();
+    const db = createMockD1();
+    for (const [id, text] of [["es", "Nuestro tren sale a las ocho."], ["en", "The train leaves at eight."]]) {
+      await db.prepare("INSERT INTO conversations (id, organization_id, title, tags) VALUES (?,?,?,?)")
+        .bind(id, "org_1", "Travel", "[]").run();
+      await db.prepare(
+        "INSERT INTO conversation_chunks (id, conversation_id, organization_id, chunk_text, start_sequence, end_sequence, vectorize_id) VALUES (?,?,?,?,?,?,?)",
+      ).bind(`chk_${id}`, id, "org_1", text, 1, 1, `vec_${id}`).run();
+    }
+    const english = "When does our train leave?";
+    const translate = vi.fn(() => new Promise<{ translated_text: string }>((resolve) => {
+      if (translation === "slow") setTimeout(() => resolve({ translated_text: english }), 2_200);
+    }));
+    const check = vi.fn((_model: string) => new Promise<never>(() => {}));
+    const run = async (model: string, input: { text: string[] }) => {
+      if (model === TRANSLATION_MODEL) return translate();
+      if (model === RERANK_MODEL || model === MULTILINGUAL_MODEL) return check(model);
+      return { data: [[input.text[0] === english ? 1 : 0]] };
+    };
+    // The Spanish vector lookup always succeeds immediately. Only the
+    // translated query can retrieve the English passage, 300 ms later.
+    const query = vi.fn(async ([translated]: number[]) => {
+      if (translated) await new Promise<void>((resolve) => setTimeout(resolve, 300));
+      return { matches: [{ id: translated ? "vec_en" : "vec_es", score: 0.95 }] };
+    });
+    vi.mocked(searchChunksFts).mockResolvedValueOnce({ results: [] });
+    const env = {
+      DB: db, AI: { run }, VECTORIZE: { query }, SEARCH_RELEVANCE_CHECK: relevance, SEARCH_TRANSLATION: "on",
+    } as unknown as Env;
+    const finished = vi.fn();
+    void searchConversations(env, "org_1", "¿Cuándo sale nuestro tren?", 5)
+      .then((rows) => finished(rows.map((r) => r.chunk_id).sort()));
+    return { check, finished, query, translate };
+  }
+
+  it("keeps a translated vector hit at 2.5 s and limits both hanging checks to the remaining 700 ms", async () => {
+    const { check, finished } = await startSearch("slow");
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(check).toHaveBeenCalledWith(RERANK_MODEL);
+    expect(check).toHaveBeenCalledWith(MULTILINGUAL_MODEL);
+    await vi.advanceTimersByTimeAsync(699);
+    expect(finished).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finished).toHaveBeenCalledExactlyOnceWith(["chk_en", "chk_es"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps the 2 s translation deadline when relevance checks are disabled", async () => {
+    const { query, check, finished, translate } = await startSearch("slow", "off");
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(translate).toHaveBeenCalledOnce();
+    expect(finished).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finished).toHaveBeenCalledExactlyOnceWith(["chk_es"]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(query).toHaveBeenCalledOnce();
+    expect(check).not.toHaveBeenCalled();
+  });
+
+  it("returns native hits at 3.2 s without starting a relevance check if translation never answers", async () => {
+    const { check, finished, translate } = await startSearch("stalled");
+    await vi.advanceTimersByTimeAsync(3_199);
+    expect(translate).toHaveBeenCalledOnce();
+    expect(finished).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finished).toHaveBeenCalledExactlyOnceWith(["chk_es"]);
+    expect(check).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

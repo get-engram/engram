@@ -32,14 +32,10 @@ describe("search relevance benchmark (engram#758)", () => {
     expect(outcomes).toHaveLength(QUERIES.length);
   });
 
-  // Floors just under the measured numbers (hit@1 0.88, MRR 0.94, recall 1.00
-  // with the tool-answer queries added in stage 2; 0.46, 0.59 and 0.86 before
-  // the stage 1 retune). Raise them when ranking improves; do not lower them
-  // to make a change pass.
-  it("puts a relevant result first for most queries", () => {
-    const s = summarize(outcomes);
-    expect(s.hitAt1).toBeGreaterThanOrEqual(0.85);
-    expect(s.mrr).toBeGreaterThanOrEqual(0.92);
+  // Stage 2 put the answer second on four queries (28/32 first). Tool
+  // output is the right answer on some of these, a distraction on others.
+  it("puts a relevant result first for every answerable query", () => {
+    expect(outcomes.filter((o) => o.groups > 0 && o.rank !== 1).map((o) => o.id)).toEqual([]);
   });
 
   it("finds everything there is to find within the page", () => {
@@ -50,15 +46,21 @@ describe("search relevance benchmark (engram#758)", () => {
     expect(summarize(outcomes).duplicates).toBe(0);
   });
 
-  // The scenarios ranking gets entirely right today. tool-noise, tool-answer
-  // and title-recency have known misses, all at rank 2 (a tool dump that
-  // holds every word of the query) and are held by the floors above. Ranking
-  // tool output lower by its role was measured in stage 2 and rejected: every
-  // setting strong enough to fix those misses hid a tool-answer query, where
-  // tool output is the only place the answer is.
-  it("finds the answer in the top two when only tool output holds it", () => {
-    const misses = outcomes.filter((o) => o.scenario === "tool-answer" && (o.rank ?? 99) > 2).map((o) => o.id);
+  it("can return just the best result even with very short snippets", async () => {
+    const misses: string[] = [];
+    for (const q of QUERIES.filter((q) => q.relevant.length > 0)) {
+      const rows = await bench.search(q, { limit: 1, snippetChars: 5 });
+      if (rows.length !== 1 || !q.relevant.flat().includes(rows[0].conversation_id)) misses.push(q.id);
+    }
     expect(misses).toEqual([]);
+  });
+
+  it("finds the names and error code by keyword alone, including text in the bucket", async () => {
+    for (const q of QUERIES.filter((q) => q.scenario === "keyword")) {
+      const [first] = await bench.search(q, { keywordOnly: true });
+      expect(q.relevant.flat(), q.id).toContain(first?.conversation_id);
+      expect(first.chunk_text.toLowerCase()).toContain(q.query.split(" ").at(-1)!.toLowerCase());
+    }
   });
 
   // The relevance check, measured: 10 of the 12 no-answer pages flagged, the
@@ -82,11 +84,4 @@ describe("search relevance benchmark (engram#758)", () => {
     expect(s.recall).toBe(1);
   });
 
-  it.each(["semantic", "keyword", "freshness", "duplicate", "filter"] as const)(
-    "ranks a relevant result first for every %s query",
-    (scenario) => {
-      const misses = outcomes.filter((o) => o.scenario === scenario && o.rank !== 1).map((o) => o.id);
-      expect(misses).toEqual([]);
-    },
-  );
 });

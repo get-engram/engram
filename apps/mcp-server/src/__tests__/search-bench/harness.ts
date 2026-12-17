@@ -37,7 +37,7 @@ const LIMIT = 5;
 type SearchEnv = Parameters<typeof searchConversations>[0];
 
 export interface Bench {
-  search(q: BenchQuery): Promise<SearchResult[]>;
+  search(q: BenchQuery, options?: { limit?: number; snippetChars?: number; keywordOnly?: boolean }): Promise<SearchResult[]>;
   /** Cosine similarity of the best-matching chunk for a query, as Vectorize would report it. */
   topSimilarity(query: string): number;
   dispose(): Promise<void>;
@@ -145,15 +145,15 @@ export async function buildBench(): Promise<Bench> {
   };
 
   return {
-    search: (q) =>
+    search: (q, { limit = LIMIT, snippetChars, keywordOnly } = {}) =>
       searchConversations(
-        env as unknown as SearchEnv,
+        (keywordOnly ? { ...env, VECTORIZE: { query: async () => ({ matches: [] }) } } : env) as unknown as SearchEnv,
         BENCH_ORG,
         q.query,
-        LIMIT,
+        limit,
         undefined,
         q.tags,
-        undefined,
+        snippetChars,
         undefined,
         undefined,
         q.project,

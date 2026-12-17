@@ -2,8 +2,8 @@ import type { Env } from "../types.js";
 import { literalLookup } from "./search-evidence.js";
 
 export const TRANSLATION_MODEL = "@cf/meta/m2m100-1.2b";
-// One deadline for translation, embedding and index lookup combined. The
-// ordinary search is already running and never depends on these succeeding.
+// Translation, embedding and index lookup share this allowance. Callers
+// can lend it time that would otherwise go to optional relevance checks.
 export const EXPANSION_BUDGET_MS = 2_000;
 const MAX_QUERY = 384;
 type Language = "es" | "pt" | "fr" | "de" | "ja" | "zh" | "ko";
@@ -49,6 +49,7 @@ export async function expandSearch<T>(
   env: Pick<Env, "AI" | "SEARCH_TRANSLATION">,
   query: string,
   retrieve: (text: string, expired: () => boolean) => Promise<T>,
+  budgetMs = EXPANSION_BUDGET_MS,
 ): Promise<{ text: string; results: T } | undefined> {
   if (env.SEARCH_TRANSLATION?.trim().toLowerCase() === "off") return;
   const source = translationSource(query);
@@ -58,7 +59,7 @@ export async function expandSearch<T>(
   let expired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<undefined>((resolve) => {
-    timer = setTimeout(() => { expired = true; resolve(undefined); }, EXPANSION_BUDGET_MS);
+    timer = setTimeout(() => { expired = true; resolve(undefined); }, budgetMs);
   });
   async function run() {
     const response = await env.AI.run(TRANSLATION_MODEL, {

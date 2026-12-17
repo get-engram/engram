@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import {
+  MULTILINGUAL_MODEL,
+  multilingualWinner,
   relevanceCheckEnabled,
   RERANK_MODEL,
   scoreRelevance,
@@ -14,6 +16,23 @@ import type { Env } from "../types.js";
  */
 
 const ai = (run: (model: string, input: unknown) => unknown) => ({ run: vi.fn(run) }) as unknown as Env["AI"];
+
+describe("multilingual comparison", () => {
+  it("needs complete, valid scores and a clear lead", () => {
+    for (const scores of [[], [0.9], [0.5, undefined], [0.6, NaN], [1.1, 0.4], [0.7, -2], [0.49, 0.1], [0.64, 0.63]]) {
+      expect(multilingualWinner(scores)).toBeUndefined();
+    }
+  });
+
+  it("aligns scores by ID and caps the bonus even for a wide margin", async () => {
+    const binding = ai(async () => ({ response: [{ id: 1, score: 0.8 }, { id: 0, score: 0.2 }] }));
+    const check = await scoreRelevance(binding, "¿Dónde?", ["a", "b"], undefined, MULTILINGUAL_MODEL);
+    expect(binding.run).toHaveBeenCalledExactlyOnceWith(MULTILINGUAL_MODEL, {
+      query: "¿Dónde?", contexts: [{ text: "a" }, { text: "b" }],
+    });
+    expect(check.ok && multilingualWinner(check.scores)).toEqual({ index: 1, bonus: 0.2 });
+  });
+});
 
 describe("scoreRelevance", () => {
   it("returns one score per text, in the order the texts were given", async () => {

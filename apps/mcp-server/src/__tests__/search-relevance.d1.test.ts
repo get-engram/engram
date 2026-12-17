@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { buildBench, formatReport, runBench, summarize, type Bench, type CaseOutcome } from "./search-bench/harness.js";
+import { buildBench, formatReport, runBench, scoreCase, summarize, type Bench, type CaseOutcome } from "./search-bench/harness.js";
 import { QUERIES } from "./search-bench/corpus.js";
+import { MULTILINGUAL_QUERIES } from "./search-bench/multilingual.js";
+import { translationSource } from "../services/search-translation.js";
 
 /**
  * Search relevance benchmark (engram#758): the real search over a fixed
@@ -30,7 +32,34 @@ describe("search relevance benchmark (engram#758)", () => {
 
   it("runs every labelled query", () => {
     expect(outcomes).toHaveLength(QUERIES.length);
+    expect(QUERIES.filter((q) => translationSource(q.query))).toEqual([]);
   });
+
+  it("finds English memories from other languages, including mixed questions", async () => {
+    const before: CaseOutcome[] = [];
+    const after: CaseOutcome[] = [];
+    for (const q of MULTILINGUAL_QUERIES) {
+      expect(translationSource(q.query), q.id).toBe(q.language === "mixed" ? "es" : q.language);
+      before.push(scoreCase(q, await bench.search(q, { translationOff: true })));
+      const results = await bench.search(q);
+      expect(results.every((r) => r.match !== undefined), q.id).toBe(true);
+      expect(results.map((r) => r.score)).toEqual(results.map((r) => r.score).sort((a, b) => b - a));
+      after.push(scoreCase(q, results));
+      if (q.relevant.length) {
+        const one = await bench.search(q, { limit: 1, snippetChars: 5 });
+        expect(one, q.id).toHaveLength(1);
+        expect(q.relevant.flat(), q.id).toContain(one[0].conversation_id);
+      }
+    }
+    if (process.env.BENCH_REPORT) {
+      console.log("Multilingual baseline", summarize(before));
+      console.log(formatReport(after));
+    }
+    expect(after.filter((r) => r.groups > 0 && r.rank !== 1).map((r) => r.id)).toEqual([]);
+    expect(summarize(after)).toMatchObject({ recall: 1, duplicates: 0, noAnswerFlagged: 1 });
+    // The French lodging paraphrase can still be labelled weak.
+    expect(summarize(after).relevantWeak).toBeLessThanOrEqual(1);
+  }, 30_000);
 
   // Stage 2 put the answer second on four queries (28/32 first). Tool
   // output is the right answer on some of these, a distraction on others.
@@ -83,5 +112,4 @@ describe("search relevance benchmark (engram#758)", () => {
     expect(s.noAnswerReturned).toBeGreaterThan(0);
     expect(s.recall).toBe(1);
   });
-
 });

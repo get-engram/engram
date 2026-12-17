@@ -107,6 +107,7 @@ export function textsToEmbed(): string[] {
  * same script. `texts` holds the key of each distinct chunk text; each
  * query's row holds one score per text, in that order, to four decimals.
  */
+export const MULTILINGUAL_FILE = join(dirname(fileURLToPath(import.meta.url)), "multilingual-rerank.json");
 export const RERANK_FILE = join(dirname(fileURLToPath(import.meta.url)), "rerank.json");
 
 export interface RerankFile {
@@ -115,9 +116,9 @@ export interface RerankFile {
   queries: Record<string, number[]>;
 }
 
-export function readRerankFile(): RerankFile | null {
-  if (!existsSync(RERANK_FILE)) return null;
-  return JSON.parse(readFileSync(RERANK_FILE, "utf8")) as RerankFile;
+export function readRerankFile(path = RERANK_FILE): RerankFile | null {
+  if (!existsSync(path)) return null;
+  return JSON.parse(readFileSync(path, "utf8")) as RerankFile;
 }
 
 /** Every distinct chunk text, in corpus order. */

@@ -50,6 +50,8 @@ export interface Env {
    *  that labels results `match: "weak"`, services/relevance-check.ts).
    *  Set with `wrangler secret put SEARCH_RELEVANCE_CHECK`; unset, it is on. */
   SEARCH_RELEVANCE_CHECK?: string;
+  /** "off" keeps only the original keyword and semantic searches. */
+  SEARCH_TRANSLATION?: string;
   // Supabase JWT secret — used to verify access tokens from engram-web.
   // The dashboard sends the user's Supabase access token as a Bearer on
   // /signup; the worker verifies the HS256 signature and extracts the

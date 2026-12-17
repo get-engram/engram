@@ -140,7 +140,7 @@ describe("ranking, end to end (engram#758)", () => {
     return chunkId;
   }
 
-  const search = (query: string, limit = 5, extra: { tags?: string[]; dedupe?: boolean; seat?: string } = {}) =>
+  const search = (query: string, limit = 5, extra: { tags?: string[]; project?: string; dedupe?: boolean; seat?: string } = {}) =>
     searchConversations(
       env as unknown as SearchEnv,
       ORG,
@@ -151,7 +151,7 @@ describe("ranking, end to end (engram#758)", () => {
       undefined,
       undefined,
       extra.dedupe ?? true,
-      undefined,
+      extra.project,
       extra.seat,
     );
 
@@ -180,6 +180,7 @@ describe("ranking, end to end (engram#758)", () => {
 
     await addConversation("conv_old_best", "Kitchen", 300, "[user]: zzalpha one\n[assistant]: the old, best answer");
     await addConversation("conv_new_weak", "Garden", 0, "[user]: zzbeta two\n[assistant]: the new, weaker answer");
+    await addConversation("conv_atlas", "Atlas delivery", 90, "[user]: zzshipment", { tags: ["logistics"] });
     await addConversation("conv_twin_a", "Twin", 40, "[user]: zzgamma three\n[assistant]: the very same words");
     await addConversation("conv_twin_b", "Twin", 2, "[user]: zzgamma three\n[assistant]: the very same words", {
       inBucket: true,
@@ -222,6 +223,44 @@ describe("ranking, end to end (engram#758)", () => {
     ];
     const results = await search("qqnomatch");
     expect(results.map((r) => r.conversation_id)).toEqual(["conv_new_weak", "conv_old_best"]);
+  });
+
+  it("prefers a discussion to an incidental transcript but preserves the exact command and error code", async () => {
+    const dump = await addConversation("conv_dump", "Terminal", 0,
+      "[user]: Inspect this\n[tool]: $ backup.sh\narchive mirror retry 741\narchive mirror retry 741\n[assistant]: Done.",
+      { inBucket: true });
+    const answer = await addConversation("conv_policy", "Redundancy", 180,
+      "[user]: Why keep two copies?\n[assistant]: A mirror protects against disk failure.", { inBucket: true });
+    matches = [
+      { id: answer, score: 0.84 },
+      { id: dump, score: 0.82 },
+      { id: "chk_conv_third", score: 0.8 },
+    ];
+    const results = await search("why archive mirror");
+    expect(results.map((r) => r.chunk_id)).toEqual([answer, dump, "chk_conv_third"]);
+    expect(results[0].score).toBeGreaterThan(results[1].score);
+    expect(results[1].score).toBeGreaterThan(results[2].score);
+    for (const q of ["why archive mirror 741", "why archive mirror backup.sh", 'why "archive mirror"']) {
+      expect((await search(q, 1))[0].chunk_id, q).toBe(dump);
+    }
+    // A tool result that is also the closest semantic hit stays first.
+    matches = [{ id: dump, score: 0.84 }, { id: answer, score: 0.82 }];
+    expect((await search("why archive mirror", 1))[0].chunk_id).toBe(dump);
+  });
+
+  it("reads at most one challenger and sends only the requested winner to the model", async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      ids.push(await addConversation(`conv_tied_${i}`, "Notes", 20,
+        "[tool]: archived output from one repeated session", { inBucket: true }));
+    }
+    matches = ids.map((id) => ({ id, score: 0.81 }));
+    rerank = rerankBy([]);
+    vi.mocked(env.CHUNKS.get).mockClear();
+    const rows = await search("unseen subject", 1);
+    expect(rows).toHaveLength(1);
+    expect(env.CHUNKS.get).toHaveBeenCalledTimes(2);
+    expect(rerankInputs[0].contexts).toHaveLength(1);
   });
 
   it("drops a semantic-only hit that is far behind the best one", async () => {
@@ -295,6 +334,21 @@ describe("ranking, end to end (engram#758)", () => {
     // The seat that owns it does see it.
     const owner = await search("qqnomatch", 5, { seat: "seat_other" });
     expect(owner[0].conversation_id).toBe("conv_private");
+  });
+
+  it.each([
+    { scope: "tag", filter: { tags: ["logistics"] } },
+    { scope: "project", filter: { project: "Atlas" } },
+  ])("scores the best $scope match independently of stronger hits outside the filter", async ({ filter }) => {
+    // No keyword rescue. The sole eligible result would fall below the
+    // default score floor if measured against the excluded conversation.
+    matches = [{ id: "chk_conv_atlas", score: 0.54 }];
+    const alone = await search("qqnomatch", 5, filter);
+    expect(alone.map((r) => r.conversation_id)).toEqual(["conv_atlas"]);
+    matches = [{ id: "chk_conv_new_weak", score: 0.93 }, ...matches];
+    const filtered = await search("qqnomatch", 5, filter);
+    expect(filtered.map((r) => r.conversation_id)).toEqual(["conv_atlas"]);
+    expect(filtered[0].score).toBeCloseTo(alone[0].score, 5);
   });
 
   it("asks both lists for more when a tag filter is set", async () => {
@@ -414,6 +468,25 @@ describe("ranking, end to end (engram#758)", () => {
     const byTitle = await search("kitchen");
     expect(byTitle.find((r) => r.conversation_id === "conv_old_best")?.match).toBe("strong");
     expect(byTitle.find((r) => r.conversation_id === "conv_third")?.match).toBe("weak");
+  });
+
+  it.each([
+    ["accent", "Jose", "Agenda José", "Agenda Julia"],
+    ["fragment", "María", "Contacto Maria", "Mar"],
+    ["japanese", "東京計画", "会議 東京計画", "会議 東京計画書"],
+    ["stopword", "para María", "Contacto María", "Notas para ventas"],
+  ])("uses only matching whole title words for ranking and relevance (%s)", async (name, query, title, other) => {
+    // The words occur only in titles. Give the distractor the first vector
+    // position and both texts the same low relevance judgment.
+    const distractor = await addConversation(`conv_other_${name}`, other, 30, "[user]: zzothernote");
+    const answer = await addConversation(`conv_title_${name}`, title, 30, "[user]: zzanswernote");
+    matches = [{ id: distractor, score: 0.8 }, { id: answer, score: 0.8 }];
+    rerank = rerankBy([]);
+    const results = await search(query);
+    expect(results.map((r) => [r.chunk_id, r.match])).toEqual([
+      [answer, "strong"],
+      [distractor, "weak"],
+    ]);
   });
 
   it("returns the page unlabelled when the model fails or answers nonsense", async () => {

@@ -1,7 +1,8 @@
 import type { Env } from "../types.js";
 import type { SearchResult } from "@getengram/shared";
 import { generateEmbedding } from "./embedding.js";
-import { getChunksByVectorizeIds, getChunksByIds, searchChunksFts, type ChunkKeywordHit } from "@getengram/db";
+import { getChunksByVectorizeIds, getChunksByIds, isFtsStopword, searchChunksFts, type ChunkKeywordHit } from "@getengram/db";
+import { literalLookup, preferRunnerUp, words, type Contest } from "./search-evidence.js";
 import { isTextInR2Only, loadChunkTexts } from "./chunk-store.js";
 import { relevanceCheckEnabled, scoreRelevance, WEAK_MATCH_SCORE } from "./relevance-check.js";
 import { dbFor } from "./shards.js";
@@ -93,6 +94,8 @@ const RECENCY_HALFLIFE_DAYS = 30;
 // whose conversation title contains the query's words gets up to +20%, scaled
 // by the share of the query's words the title has.
 const TITLE_BOOST = 1.2;
+// Only use partial word matches to settle a near-tie (within 8%).
+const COVERAGE_TIE_RATIO = 1.08;
 // Words that say nothing about which conversation is meant. A title is
 // matched on whole words that are not in this list and are not bare numbers.
 const TITLE_STOP_WORDS = new Set(
@@ -125,14 +128,14 @@ export function recencyMultiplier(updatedAt?: string | null): number {
   return 1 + RECENCY_WEIGHT * Math.pow(0.5, ageDays / RECENCY_HALFLIFE_DAYS);
 }
 
-/** Distinct lowercased query terms of length >= 3. */
+/** Keep words intact across accents and non-Latin scripts. */
 export function queryTerms(query: string): string[] {
-  return [...new Set(query.toLowerCase().match(/[a-z0-9]{3,}/g) ?? [])];
+  return [...new Set(words(query))].filter((word) => [...word].length >= 3);
 }
 
 /** The query terms a title is matched on: no stop words, no bare numbers. */
 export function titleTerms(query: string): string[] {
-  return queryTerms(query).filter((t) => !TITLE_STOP_WORDS.has(t) && !/^[0-9]+$/.test(t));
+  return queryTerms(query).filter((t) => !TITLE_STOP_WORDS.has(t) && !isFtsStopword(t) && !/^\p{N}+$/u.test(t));
 }
 
 /**
@@ -143,8 +146,8 @@ export function titleTerms(query: string): string[] {
  */
 export function titleMultiplier(title: string | null | undefined, terms: string[]): number {
   if (!title || terms.length === 0) return 1;
-  const words = new Set(title.toLowerCase().match(/[a-z0-9]+/g) ?? []);
-  const hits = terms.filter((t) => words.has(t)).length;
+  const titleWords = new Set(words(title));
+  const hits = terms.filter((t) => titleWords.has(t)).length;
   return 1 + (TITLE_BOOST - 1) * (hits / terms.length);
 }
 
@@ -165,7 +168,7 @@ export function semanticContribution(similarity: number, bestSimilarity: number,
  * has something left to pick from. Capped at 50.
  */
 export function candidatePoolSize(limit: number, filtered: boolean): number {
-  return Math.min(filtered ? limit * 6 : limit * 3, 50);
+  return Math.min(limit * (filtered ? 6 : 3), 50);
 }
 
 /** Why a keyword search failed, in words that are safe to log. */
@@ -216,6 +219,29 @@ export function classifyKeywordFailure(err: unknown): { class: KeywordFailureCla
   return codes.length > 0 ? { class: cls, codes } : { class: cls };
 }
 
+async function searchVectors(
+  env: Env,
+  query: string,
+  topK: number,
+  filter: VectorizeVectorMetadataFilter,
+): Promise<VectorizeMatch[]> {
+  // Both providers can echo user content in their errors.
+  let embedding: number[];
+  try {
+    embedding = await generateEmbedding(env.AI, query);
+  } catch {
+    console.error("[search] embedding failed, using FTS-only");
+    return [];
+  }
+  try {
+    const result = await env.VECTORIZE.query(embedding, { topK, filter, returnMetadata: "all" });
+    return (result.matches ?? []) as VectorizeMatch[];
+  } catch {
+    console.error("[search] vectorize query failed, using FTS-only");
+    return [];
+  }
+}
+
 export async function searchConversations(
   env: Env,
   organizationId: string,
@@ -235,25 +261,22 @@ export async function searchConversations(
     MAX_SNIPPET_CHARS
   );
 
-  // Tag and project filters can discard most of the retrieved candidates,
-  // so they get a wider pool.
-  const fetchK = candidatePoolSize(limit, !!project || (tags?.length ?? 0) > 0);
+  // Retain competition after filtering and collapsing hits from the same
+  // conversation, even if the caller only wants the winner.
+  const terms = titleTerms(query);
+  const comparePair = !conversationId && terms.length >= 2 && !literalLookup(query);
+  const filtered = !!project || (tags?.length ?? 0) > 0;
+  const fetchK = candidatePoolSize(limit === 1 && (comparePair || filtered) ? 2 : limit, filtered);
 
   const filter: VectorizeVectorMetadataFilter = { organization_id: organizationId };
   if (conversationId) {
     filter.conversation_id = conversationId;
   }
 
-  // Run embedding generation and FTS5 keyword search in parallel.
-  // Both degrade gracefully — if the AI model or Vectorize is down,
-  // search falls back to whichever source is available.
-  const [embeddingResult, ftsResults] = await Promise.all([
-    generateEmbedding(env.AI, query)
-      .then((emb) => ({ ok: true as const, embedding: emb }))
-      .catch((err) => {
-        console.error(`[search] embedding failed, falling back to FTS-only: ${err instanceof Error ? err.message : err}`);
-        return { ok: false as const, embedding: null };
-      }),
+  // Vectorize can start as soon as the embedding is ready, even if D1 is
+  // still ranking keyword hits. Either branch can succeed independently.
+  const [vectorMatches, ftsResults] = await Promise.all([
+    searchVectors(env, query, fetchK, filter),
     searchChunksFts(orgDb, query, organizationId, fetchK, conversationId)
       .then((r) => {
         // A declined search is not a failure, but counting them is how the
@@ -266,20 +289,6 @@ export async function searchConversations(
         return { results: [] as ChunkKeywordHit[] };
       }),
   ]);
-
-  let vectorMatches: VectorizeMatch[] = [];
-  if (embeddingResult.ok) {
-    try {
-      const vectorResults = await env.VECTORIZE.query(embeddingResult.embedding, {
-        topK: fetchK,
-        filter,
-        returnMetadata: "all",
-      });
-      vectorMatches = (vectorResults.matches ?? []) as VectorizeMatch[];
-    } catch (err) {
-      console.error(`[search] vectorize query failed, using FTS-only: ${err instanceof Error ? err.message : err}`);
-    }
-  }
 
   const ftsMatches = ftsResults.results ?? [];
 
@@ -342,7 +351,7 @@ export async function searchConversations(
   const uniqueConvIds = [...new Set([...chunkMap.values()].map((c) => c.conversation_id))];
   const convMeta = new Map<
     string,
-    { title: string; tags: string[]; updatedAt: string | null; matchesProject: boolean }
+    { title: string; tags: string[]; updatedAt: string | null }
   >();
   // Conversations the caller may NOT see (engram#264). Kept as an explicit
   // set for the log line and the test, even though a blocked conversation
@@ -383,11 +392,15 @@ export async function searchConversations(
         blockedConvIds.add(row.id);
         continue;
       }
+      // Excluded hits must not set the similarity scale. A strong result
+      // outside the requested scope can otherwise erase every hit inside it.
+      if (matchesProject && !matchesProject(row.title, metadata)) continue;
+      const rowTags: string[] = row.tags ? JSON.parse(row.tags) : [];
+      if (tags?.length && !tags.every((tag) => rowTags.includes(tag))) continue;
       convMeta.set(row.id, {
         title: row.title,
-        tags: row.tags ? JSON.parse(row.tags) : [],
+        tags: rowTags,
         updatedAt: row.updated_at ?? null,
-        matchesProject: matchesProject?.(row.title, metadata) ?? true,
       });
     }
   }
@@ -421,13 +434,12 @@ export async function searchConversations(
   }
 
   // Normalise, then apply the two boosts: recency and title match.
-  const terms = titleTerms(query);
   let results: SearchResult[] = [];
   for (const [chunkId, rawScore] of fused) {
     const chunk = chunkMap.get(chunkId);
     if (!visible(chunk)) continue;
     const meta = convMeta.get(chunk.conversation_id);
-    if (!meta?.matchesProject) continue;
+    if (!meta) continue;
     const boosted =
       (rawScore / RRF_MAX) *
       recencyMultiplier(meta.updatedAt) *
@@ -456,14 +468,6 @@ export async function searchConversations(
     results = results.filter((r) => r.score >= floor);
   }
 
-  // Filter by tags
-  if (tags && tags.length > 0) {
-    results = results.filter((r) => {
-      if (!r.tags) return false;
-      return tags.every((t) => r.tags!.includes(t));
-    });
-  }
-
   // Deduplicate: keep only the highest-scoring chunk per conversation — this
   // gives cross-conversation searches diversity (one hit per conversation).
   // But when the search is SCOPED to a single conversation, dedupe-by-
@@ -479,21 +483,33 @@ export async function searchConversations(
     });
   }
 
-  // Fill the page. A row whose text lives only in R2 (engram#384) carries ''
-  // in chunk_text, so its snippet above is empty: fetch the text for the rows
-  // about to be returned, never for the whole candidate set. A copy that
-  // cannot be read degrades to the summary rather than failing the search.
-  //
-  // With the text in hand, a result that repeats an earlier result word for
-  // word is dropped and the next candidate takes its place: the same session
-  // saved twice should not take two places on the page. A row whose text
-  // could not be read is kept.
+  // Consider only the leading pair, after access checks, filters and the
+  // score floor. Both need semantic evidence. A keyword hit in second
+  // place already got credit for its words.
+  const [first, second] = results;
+  let contest: Contest | undefined;
+  if (comparePair && second && !ftsRank.has(second.chunk_id)) {
+    const a = semanticHits.find((h) => h.chunkId === first.chunk_id);
+    const b = semanticHits.find((h) => h.chunkId === second.chunk_id);
+    if (a && b && bestSimilarity > 0) {
+      if (ftsRank.has(first.chunk_id)) {
+        if (b.similarity === bestSimilarity && b.similarity > a.similarity) contest = "discussion";
+      } else if (second.score * COVERAGE_TIE_RATIO >= first.score) {
+        contest = "coverage";
+      }
+    }
+  }
+
+  // Fill the page. Fetch at most one additional text for a single-result
+  // contest, in the same batch. No extra reads for larger pages. A missing
+  // object degrades to the summary and cannot change the ranking.
+  const pageSize = contest && limit === 1 ? 2 : limit;
   const page: SearchResult[] = [];
   const fullText = new Map<string, string>();
   const seenText = new Set<string>();
   let cursor = 0;
   for (let round = 0; round < PAGE_FILL_ROUNDS && page.length < limit && cursor < results.length; round++) {
-    const batch = results.slice(cursor, cursor + (limit - page.length));
+    const batch = results.slice(cursor, cursor + (pageSize - page.length));
     cursor += batch.length;
     const inR2 = batch
       .map((r) => chunkMap.get(r.chunk_id))
@@ -516,6 +532,19 @@ export async function searchConversations(
       page.push(r);
     }
   }
+
+  // Resolve just these two rank positions. Keep the score slots in
+  // descending order, without changing the floor or displacing other
+  // results. A duplicate runner-up may have been removed during refill.
+  if (contest && page[1] === second) {
+    const a = fullText.get(first.chunk_id);
+    const b = fullText.get(second.chunk_id);
+    if (a && b && preferRunnerUp(contest, query, terms, a, b)) {
+      [first.score, second.score] = [second.score, first.score];
+      [page[0], page[1]] = [second, first];
+    }
+  }
+  if (page.length > limit) page.length = limit;
 
   // Label the page (engram#758, stage 2). Ranking always finds a nearest
   // text, so a query about something never saved still fills the page. A

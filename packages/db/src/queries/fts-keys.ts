@@ -131,6 +131,11 @@ function tokenize(s: string): Token[] {
   return [...s.matchAll(TOKEN)].map((m) => ({ text: m[0], key: fold(m[0]) }));
 }
 
+/** Share the keyword index's multilingual stop words with title matching. */
+export function isFtsStopword(word: string): boolean {
+  return STOPWORDS.has(fold(word));
+}
+
 const isStopword = (t: Token) => STOPWORDS.has(t.key);
 
 /** A token that narrows a search: two or more characters, not a stopword,

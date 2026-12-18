@@ -508,7 +508,7 @@ describe("POST /signup/claim", () => {
     expect(revoke.sql).toMatch(/id != \?/);
     expect(revoke.args).toEqual(["org_h", newKeyId]); // the key just minted survives
     expect(has(writes, /DELETE FROM oauth_access_tokens WHERE organization_id/i)).toBe(true);
-    expect(has(writes, /UPDATE oauth_refresh_tokens SET revoked_at/i)).toBe(true);
+    expect(has(writes, /UPDATE oauth_refresh_tokens\s+SET revoked_at/i)).toBe(true);
     // the revocation happens AFTER the new key exists, never before
     const order = writes.map((w) => w.sql);
     expect(order.findIndex((s) => /UPDATE api_keys SET revoked_at/i.test(s))).toBeGreaterThan(

@@ -6,6 +6,7 @@ import {
   touchOrganizationCountry,
   updateApiKeyLastUsed,
   getAccessTokenWithOrg,
+  markPairUsed,
 } from "@getengram/db";
 import { originOf, wwwAuthenticate } from "../oauth/metadata.js";
 import { ALL_SCOPES, parseScopes, oauthScopeToInternal } from "../mcp/scopes.js";
@@ -65,6 +66,14 @@ export async function authMiddleware(
     if (!row) {
       challenge();
       return c.json({ error: "Invalid or expired access token" }, 401);
+    }
+    // Once per pair: the app has it, so the refresh token it replaced no
+    // longer stands in for it (renewReplacedToken). If the note can't be
+    // written now, the next request writes it.
+    if (row.refresh_hash && row.pair_used === 0) {
+      await markPairUsed(c.env.DB, row.refresh_hash).catch((err: unknown) => {
+        console.error(`[auth] could not note a token pair as used: ${err instanceof Error ? err.message : err}`);
+      });
     }
     c.set("auth", {
       organizationId: row.organization_id,

@@ -428,6 +428,12 @@ export async function createCheckoutSession(
   if (params.submitMessage) body["custom_text[submit][message]"] = params.submitMessage;
   // Left out when false: without the field Stripe shows no promotion-code box.
   if (params.allowPromotionCodes !== false) body.allow_promotion_codes = "true";
+  // A recovery link must never extend a time-limited offer.
+  if (!once && !params.offer && !params.expiresAt) {
+    body["after_expiration[recovery][enabled]"] = "true";
+    body["after_expiration[recovery][allow_promotion_codes]"] =
+      params.allowPromotionCodes === false ? "false" : "true";
+  }
   if (params.expiresAt) body.expires_at = params.expiresAt;
   if (params.offer) {
     body["metadata[offer]"] = params.offer;

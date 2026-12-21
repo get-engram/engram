@@ -23,6 +23,7 @@ import type { Env, AuthContext } from "../types.js";
 import { verifySupabaseJwt } from "../utils/jwt.js";
 import { ipThrottle, takeToken } from "../middleware/ip-throttle.js";
 import { hasScope, parseScopes } from "../mcp/scopes.js";
+import { isSeatMember } from "../mcp/auth-kind.js";
 import { audit } from "../services/audit.js";
 
 /**
@@ -279,6 +280,17 @@ signup.post("/link", async (c) => {
   }
   // Re-pointing the org's email is a write — a read-only key may not do it.
   if (!hasScope(auth, "write")) return c.json({ error: "insufficient_scope", message: "This action requires the 'write' scope." }, 403);
+  // Owner-only (engram#893), as PATCH /api/account has been since #441. The
+  // org's email is the address every sign-in path finds the org by, so a Team
+  // member who could point it at an inbox of their own, then give it a
+  // password through /signup/set-password, would sign in as the org and get a
+  // key with no seat: the owner's.
+  if (isSeatMember(auth)) {
+    return c.json(
+      { error: "forbidden", message: "Only the organization owner can change the account email." },
+      403,
+    );
+  }
   const keyRow = { organization_id: auth.organizationId };
 
   const body = await c.req.json<{ email?: string }>().catch(() => ({} as { email?: string }));
@@ -324,6 +336,16 @@ signup.post("/set-password", async (c) => {
     return c.json({ error: "unauthorized", message: "Missing, invalid, or revoked API key" }, 401);
   }
   if (!hasScope(auth, "write")) return c.json({ error: "insufficient_scope", message: "This action requires the 'write' scope." }, 403);
+  // Owner-only (engram#893). The sign-in created here is recorded below as one
+  // of the org's own identities, and /signup/login and the website hand that
+  // identity a key with no seat, so a Team member's key must not create one.
+  // Refused before the audit row and before Supabase is asked for anything.
+  if (isSeatMember(auth)) {
+    return c.json(
+      { error: "forbidden", message: "Only the organization owner can set the account's sign-in password." },
+      403,
+    );
+  }
   const keyRow = { organization_id: auth.organizationId };
   await audit(c.env.DB, auth.organizationId, auth.apiKeyId, "account.set_password", "organization", auth.organizationId);
 

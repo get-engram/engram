@@ -211,18 +211,97 @@ describe("/signup/link", () => {
     expect(writes.some((w) => /UPDATE organizations SET email/i.test(w))).toBe(true);
     expect(writes.some((w) => /INSERT INTO audit_log/i.test(w))).toBe(true);
   });
+
+  // engram#893: the org's email is what every sign-in path finds the org by.
+  it("refuses a Team member's seat key, full scopes and all, and writes nothing", async () => {
+    const { db, writes } = stubDb({
+      keyWithOrg: { key_id: "k_seat", organization_id: "org_1", scopes: "read,write,search,delete", seat_id: "seat_1", tier: "team" },
+      orgByEmail: null,
+      orgById: { email: "owner@b.com" },
+    });
+    const { app, env } = signupApp(db);
+    const res = await app.request("/signup/link", { method: "POST", headers: hdr, body: JSON.stringify({ email: "member@b.com" }) }, env);
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({
+      error: "forbidden",
+      message: "Only the organization owner can change the account email.",
+    });
+    expect(writes).toEqual([]);
+  });
 });
 
 describe("/signup/set-password", () => {
+  const hdr = { Authorization: "Bearer engram_sk_live_" + "x".repeat(32), "Content-Type": "application/json" };
+  const withSupabase = (env: Env) => ({ ...env, SUPABASE_ANON_KEY: "anon" }) as Env;
+
   it("rejects a revoked key", async () => {
     const { db } = stubDb({ keyWithOrg: null });
     const { app, env } = signupApp(db);
     const res = await app.request(
       "/signup/set-password",
-      { method: "POST", headers: { Authorization: "Bearer engram_sk_live_" + "x".repeat(32), "Content-Type": "application/json" }, body: JSON.stringify({ password: "hunter2hunter2" }) },
+      { method: "POST", headers: hdr, body: JSON.stringify({ password: "hunter2hunter2" }) },
       env,
     );
     expect(res.status).toBe(401);
+  });
+
+  // engram#893: the sign-in this creates becomes one of the org's own
+  // identities, which /signup/login hands a key with no seat.
+  it("refuses a Team member's seat key before the audit row and before asking Supabase", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      const { db, writes } = stubDb({
+        keyWithOrg: { key_id: "k_seat", organization_id: "org_1", scopes: "read,write,search,delete", seat_id: "seat_1", tier: "team" },
+        orgById: { email: "owner@b.com" },
+      });
+      const { app, env } = signupApp(db);
+      const res = await app.request(
+        "/signup/set-password",
+        { method: "POST", headers: hdr, body: JSON.stringify({ password: "hunter2hunter2" }) },
+        withSupabase(env),
+      );
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({
+        error: "forbidden",
+        message: "Only the organization owner can set the account's sign-in password.",
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("still lets the owner's key set it, and records the new sign-in as the org's", async () => {
+    // Supabase under autoconfirm answers a signup with the session itself.
+    const fetchSpy = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ access_token: "at", user: { id: "sub_owner", identities: [{}] } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      const { db, writes } = stubDb({
+        keyWithOrg: { key_id: "k_owner", organization_id: "org_1", scopes: "read,write,search,delete", seat_id: null, tier: "team" },
+        orgById: { email: "owner@b.com" },
+      });
+      const { app, env } = signupApp(db);
+      const res = await app.request(
+        "/signup/set-password",
+        { method: "POST", headers: hdr, body: JSON.stringify({ password: "hunter2hunter2" }) },
+        withSupabase(env),
+      );
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ ok: true, email: "owner@b.com" });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(writes.some((w) => /INSERT INTO audit_log/i.test(w))).toBe(true);
+      expect(writes.some((w) => /INSERT INTO org_identities/i.test(w))).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

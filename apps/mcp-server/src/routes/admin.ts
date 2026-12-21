@@ -1,3 +1,4 @@
+import { loadFailedPayments } from "../services/admin-failures.js";
 import { Hono, type Context } from "hono";
 import {
   getAuditLogs,
@@ -115,7 +116,7 @@ export const admin = new Hono<AdminEnv>();
 // the page down (engram-web#274).
 // ---------------------------------------------------------------------------
 admin.get("/metrics", async (c) => {
-  const [{ fast, slow }, subscriptions, sales] = await Promise.all([
+  const [{ fast, slow }, subscriptions, sales, failed_payments] = await Promise.all([
     (async () => {
       // Sequential on purpose: one D1 request in flight per call, not eight.
       // The per-organization figures add up every database (engram#394).
@@ -129,11 +130,13 @@ admin.get("/metrics", async (c) => {
     readSubscriptions(c.env),
     // Every payment to date, from Stripe, kept for a minute (services/sales.ts).
     loadSales(c.env),
+    loadFailedPayments(c.env),
   ]);
   const mrr = subscriptions.mrr;
 
   return c.json({
     mrr,
+    failed_payments,
     monthly_by_customer: subscriptions.monthlyByCustomer,
     // Accounts that paid once for a year (engram#768). The admin page counts
     // paying customers as committed subscriptions plus these, so

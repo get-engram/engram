@@ -37,8 +37,6 @@ export function registerDeleteConversation(
         auth
       );
 
-      await audit(env.DB, auth.organizationId, auth.apiKeyId, "conversation.delete", "conversation", params.conversation_id);
-
       if (!deleted) {
         return {
           content: [
@@ -50,6 +48,8 @@ export function registerDeleteConversation(
           isError: true,
         };
       }
+
+      await audit(env.DB, auth.organizationId, auth.apiKeyId, "conversation.delete", "conversation", params.conversation_id);
 
       return {
         content: [

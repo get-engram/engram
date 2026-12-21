@@ -11,8 +11,9 @@ import {
   type AnnualPlanRow,
   type AnnualPlans,
 } from "./annual-plans.js";
-import { websiteBearer } from "./secrets.js";
+import { deliver, DeliveryError, describe } from "./report-delivery.js";
 import { sumAcrossOrgs, type OrgSlice } from "./shards.js";
+import { storageReport, type StorageReport } from "./storage-watch.js";
 import { PRIORITY_SUPPORT_TIERS, sqlTierList } from "@getengram/shared";
 
 export interface DailyReport {
@@ -68,6 +69,9 @@ export interface DailyReport {
    *  is totals.paying + annual.plans - annual.also_monthly. A field of its
    *  own, so totals.paying keeps agreeing with the revenue line. */
   annual: AnnualPlans;
+  /** How full each database is, the main one first (engram#862). Null when
+   *  the sizes could not be read. */
+  storage: StorageReport[] | null;
 }
 
 export async function buildDailyReport(env: Env): Promise<DailyReport> {
@@ -174,6 +178,12 @@ export async function buildDailyReport(env: Env): Promise<DailyReport> {
   const subscriptions = await readSubscriptions(env);
   const mrr = subscriptions.mrr;
 
+  // The sizes must not fail the report either: it goes out without them.
+  const storage = await storageReport(env).catch((err: unknown) => {
+    console.error(`[daily-report] database sizes left out: ${describe(err)}`);
+    return null;
+  });
+
   const byTier: Record<string, number> = {};
   for (const r of tiers.results ?? []) byTier[r.tier] = r.n;
 
@@ -227,6 +237,7 @@ export async function buildDailyReport(env: Env): Promise<DailyReport> {
         ? holdsSubscription(subscriptions.externalCustomers)
         : (plan) => plan.has_subscription_id === 1,
     ),
+    storage,
   };
 }
 
@@ -238,8 +249,6 @@ export async function buildDailyReport(env: Env): Promise<DailyReport> {
  * trace (engram#569).
  */
 export const REPORT_ATTEMPT_DELAYS_MS = [0, 60_000, 180_000];
-/** Bounds a hung delivery. engram-web reads the inbox (15 s cap), then sends. */
-const DELIVERY_TIMEOUT_MS = 30_000;
 /** Each error carried into the failure notice is cut to this length. */
 const MAX_ERROR_CHARS = 300;
 
@@ -249,51 +258,6 @@ export interface SendReportOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Email a failure notice when every attempt fails. Default true. */
   notifyOnFailure?: boolean;
-}
-
-function describe(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-class DeliveryError extends Error {
-  /** False for a refusal (401, 400): it is the same answer every time. */
-  readonly retryable: boolean;
-  constructor(message: string, retryable: boolean) {
-    super(message);
-    this.retryable = retryable;
-  }
-}
-
-/** POST to engram-web, which owns SMTP. Throws a DeliveryError. */
-async function deliver(env: Env, body: unknown): Promise<void> {
-  const bearer = websiteBearer(env);
-  // Not retried: it is the same answer every time.
-  if (!bearer) {
-    throw new DeliveryError(
-      "delivery failed: neither INTERNAL_CRON_SECRET nor ADMIN_SECRET is set",
-      false,
-    );
-  }
-  let res: Response;
-  try {
-    res = await fetch(`${env.APP_URL}/api/reports/daily`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        Authorization: `Bearer ${bearer}`,
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
-    });
-  } catch (err) {
-    throw new DeliveryError(`delivery failed: ${describe(err)}`, true);
-  }
-  if (res.ok) return;
-  const text = (await res.text().catch(() => "")).slice(0, 200);
-  throw new DeliveryError(
-    `delivery failed: ${res.status} ${text}`,
-    res.status === 429 || res.status >= 500,
-  );
 }
 
 /**

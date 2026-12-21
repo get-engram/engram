@@ -47,6 +47,30 @@ export function allDatabases(env: Env): D1Database[] {
 }
 
 /**
+ * allDatabases, for a job that deletes what no database has a row for.
+ * Throws OrgDatabaseMissingError when the catalog puts an organization in a
+ * database this worker does not bind: that database cannot be asked, so
+ * everything the organization stored would look abandoned. This includes
+ * a previous home until its rollback copy is explicitly dropped.
+ */
+export async function everyDatabase(env: Env): Promise<D1Database[]> {
+  const rows = await env.DB
+    // As in residenceIn, distinguish an empty catalog from a missing answer.
+    .prepare(
+      `SELECT '' AS organization_id, 'DB' AS binding, NULL AS moving_to, NULL AS moved_from
+       UNION ALL SELECT organization_id, binding, moving_to, moved_from FROM org_databases`,
+    )
+    .all<{ organization_id: string; binding: string; moving_to: string | null; moved_from: string | null }>();
+  if (rows?.results?.[0]?.organization_id !== "") throw new Error("reading org_databases returned no rows");
+  for (const r of rows.results) {
+    for (const name of [r.binding, r.moving_to, r.moved_from]) {
+      if (name !== null && !databaseNamed(env, name)) throw new OrgDatabaseMissingError(r.organization_id, name);
+    }
+  }
+  return allDatabases(env);
+}
+
+/**
  * Where one organization's data is: `data` for the per-organization tables,
  * `main` for everything else (and the counters kept on `organizations`).
  */
@@ -215,6 +239,44 @@ export async function rowsAcrossOrgs<T>(
     out.push(...(res.results ?? []));
   }
   return out;
+}
+
+/**
+ * Whose rows a database holds. "here": the organization reads and writes
+ * them. "moving": a move is still copying them in, or the organization is
+ * paused while the last changes are copied out. "left": a finished move
+ * left them behind, and they wait to be dropped.
+ */
+export type Residence = "here" | "moving" | "left";
+
+/**
+ * Tells, for rows found in `binding`, whether their organization's data is
+ * in that database. A walk over one database's rows has to ask: an
+ * organization that deletes a conversation removes it from its own database
+ * and its text from R2, and neither an old copy nor a half-made one hears
+ * of it (a move in progress catches up later). A paused organization's rows
+ * are left alone too: whatever a walk changed in them would have to be
+ * caught up before the move could finish.
+ */
+export async function residenceIn(env: Env, binding: string): Promise<(organizationId: string) => Residence> {
+  if (shardBindings(env).length === 0) return () => "here";
+  // Read as "nobody has moved", an empty answer would let a walk write an
+  // old copy's text over what the organization has now. So the first row is
+  // always there, and an answer without it is no answer.
+  const rows = await env.DB
+    .prepare(
+      `SELECT '' AS organization_id, 'DB' AS binding, 'live' AS state, NULL AS moving_to
+       UNION ALL SELECT organization_id, binding, state, moving_to FROM org_databases`,
+    )
+    .all<{ organization_id: string; binding: string; state: string; moving_to: string | null }>();
+  if (!rows?.results?.length) throw new Error("reading org_databases returned no rows");
+  const catalog = new Map(rows.results.map((r) => [r.organization_id, r]));
+  return (organizationId) => {
+    const row = catalog.get(organizationId);
+    // No row means the main database (orgDatabases).
+    if ((row?.binding ?? "DB") === binding) return row?.state === "moving" ? "moving" : "here";
+    return row?.moving_to === binding ? "moving" : "left";
+  };
 }
 
 /** The database a binding name refers to, for the operator's one-database tools. */

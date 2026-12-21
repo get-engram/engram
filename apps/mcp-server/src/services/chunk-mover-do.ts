@@ -34,6 +34,7 @@ import type { Env } from "../types.js";
  *   POST /start {mode: "clear", maxClears, org?, start?, force?}
  *   POST /start {mode: "orphans", delete?, maxDeletes?, force?}
  *   POST /daily — the nightly clear (engram#820), see below
+ *   POST /arrived?from=<rowid> — a move brought rows in from there on (engram#394)
  *   POST /stop
  *   GET  /status
  *
@@ -42,9 +43,10 @@ import type { Env } from "../types.js";
  * It walks only the rows that existed when it started (up to `upto`, the
  * highest rowid then) and stops when it has cleared maxClears rows; resume
  * with `start` set to the stopped run's `cur`. It also stops at the first
- * page that finds a cleared row with no object (`lost`), and when it could
- * not give a row its text back (ChunkRestoreError): either means some text
- * may exist nowhere, and nothing more is cleared until that is understood.
+ * page that finds a cleared row with no object (`lost`) each time it looks
+ * (LOST_LOOKS), and when it could not give a row its text back
+ * (ChunkRestoreError): either means some text may exist nowhere, and nothing
+ * more is cleared until that is understood.
  *
  * A verify run with `repair` rewrites the copies that are missing or differ
  * from their rows, and rebuilds each lost row's text from its messages
@@ -65,19 +67,38 @@ import type { Env } from "../types.js";
  * growing at the full rate. POST /daily starts a clear across every
  * organization from `dailyFrom`: just below the first row that the last
  * clear across every organization left as too new to clear, or that
- * clear's ceiling when it left none. It starts nothing
- * before such a clear has finished (rows below that point may have no
- * copy yet), while another run is active, or after a clear stopped because
- * some text might exist nowhere — a person looks at that first.
+ * clear's ceiling when it left none. A move that brings an organization in
+ * lowers it to the first of its rows (/arrived). It starts nothing
+ * before such a clear has finished on the main database (rows below that
+ * point may have no copy yet), while another run is active, or after a
+ * clear stopped because some text might exist nowhere — a person looks at
+ * that first. A shard needs no such run first (engram#864): moves began
+ * after every older row had been given its copy, so its first nightly
+ * clear starts at its first row.
+ *
+ * GET /status gives what the last POST /daily did as `nightly`, whatever
+ * has run since, and the daily report carries it (engram#862): a clear that
+ * does not start, night after night, shows nowhere else. A POST /daily that
+ * finds the clear of an earlier one still going leaves that one's record.
  */
 const DAILY_MAX_CLEARS = 300_000;
 /** A clear that stopped like this is never followed by a nightly one. */
 const UNSAFE_STOP = /^(lost|restore failed)/;
+/** What a run that an operator ended with /stop says. */
+const STOPPED_BY_ADMIN = "stopped by admin";
 
 const BATCHES_PER_ALARM = 4;
 const REARM_MS = 750;
 const MAX_BACKOFF_MS = 60_000;
 const MAX_CONSECUTIVE_ERRORS = 50;
+/**
+ * A delete removes a chunk's object first and its row last, so a clear that
+ * reads the row in between finds a cleared row with no object. Nothing is
+ * lost: the row is about to go. So a page with such rows is read again after
+ * a pause, and only the last of these looks stops the run.
+ */
+const LOST_LOOKS = 3;
+const LOST_RECHECK_MS = 60_000;
 const MAX_SAMPLES = 20;
 /** Upper bound on an orphans run's maxDeletes. */
 const MAX_DELETES_LIMIT = 100_000;
@@ -96,11 +117,14 @@ export interface ChunkMoverState extends ChunkMoverCounts {
   /** clear: the highest rowid when the run started; the walk stops there. */
   upto: number | null;
   /**
-   * clear: the lowest rowid of a row this run left because it was written
-   * inside the settle window; null or absent when it has met none. The next
-   * nightly clear has to start below it (engram#820).
+   * clear: the lowest rowid of a row this run left for a later one: written
+   * inside the settle window, or still being copied in by a move. Null or
+   * absent when it has met none. The next nightly clear has to start below
+   * it (engram#820).
    */
   firstYoung?: number | null;
+  /** clear: looks so far at the page after `cur` that found cleared rows with no object. */
+  lostLooks?: number;
   /** clear: most rows the run may clear. */
   maxClears: number;
   /** orphans: last object key done; null before the first page. */
@@ -119,6 +143,27 @@ export interface ChunkMoverState extends ChunkMoverCounts {
   lastError: string | null;
   /** First problem chunk ids (copy, verify, clear) or object keys (orphans) seen — ids only, never text. */
   samples: string[];
+}
+
+/** The last nightly clear, as GET /status gives it. */
+export interface NightlyClear {
+  /** When the nightly job asked for it (ISO 8601). */
+  askedAt: string;
+  started: boolean;
+  /** Why it did not start; null when it did. */
+  reason: string | null;
+  /** Rows cleared so far; 0 when it did not start. */
+  cleared: number;
+  running: boolean;
+  finishedAt: string | null;
+  /** Why the run ended, "finished" included; null while it runs, and when it did not start. */
+  stoppedReason: string | null;
+}
+
+/** The same, as stored. `cleared` and what follows are the run's own until another run replaces it (keepNightly). */
+interface StoredNightly extends Omit<NightlyClear, "running"> {
+  /** The run it started; null when it started none. */
+  runId: string | null;
 }
 
 interface StartBody {
@@ -316,15 +361,35 @@ export class ChunkMoverDO {
     }
 
     if (req.method === "POST" && url.pathname === "/daily") {
-      if (s?.active) return Response.json({ started: false, reason: "a run is active" });
+      const askedAt = new Date().toISOString();
+      const record = (ask: Pick<StoredNightly, "started" | "reason" | "runId">) =>
+        this.state.storage.put<StoredNightly>("nightly", {
+          askedAt,
+          ...ask,
+          cleared: 0,
+          finishedAt: null,
+          stoppedReason: null,
+        });
+      const refuse = async (reason: string) => {
+        // Asked twice in one night, the second ask finds the clear that the
+        // first one started. That is still the last clear: its record stays.
+        const last = await this.state.storage.get<StoredNightly>("nightly");
+        if (!s?.active || last?.runId !== s.runId) await record({ started: false, reason, runId: null });
+        return Response.json({ started: false, reason });
+      };
+      if (s?.active) return refuse("a run is active");
       if (s?.mode === "clear" && s.stoppedReason && UNSAFE_STOP.test(s.stoppedReason)) {
-        return Response.json({ started: false, reason: `the last clear stopped: ${s.stoppedReason}` });
+        return refuse(`the last clear stopped: ${s.stoppedReason}`);
       }
-      const from = await this.state.storage.get("dailyFrom");
+      // A shard that was never cleared starts at its first row, unless an
+      // operator stopped its clear: then starting again is up to them.
+      const stopped = s?.mode === "clear" && s.stoppedReason === STOPPED_BY_ADMIN;
+      const from = (await this.state.storage.get("dailyFrom")) ?? (this.binding === "DB" || stopped ? undefined : 0);
       if (typeof from !== "number") {
-        return Response.json({ started: false, reason: "no clear across every organization has finished yet" });
+        const reason = "no clear across every organization has finished yet";
+        return refuse(stopped ? `${reason}, and the last one was ${s.stoppedReason}` : reason);
       }
-      return this.begin({
+      const res = await this.begin({
         mode: "clear",
         org: null,
         start: from,
@@ -334,13 +399,37 @@ export class ChunkMoverDO {
         maxClears: DAILY_MAX_CLEARS,
         force: false,
       });
+      // begin answers with an error when it started nothing; otherwise the
+      // run it started is the current one.
+      if (res.ok) {
+        await record({ started: true, reason: null, runId: this.s?.runId ?? null });
+      } else {
+        const { error } = (await res.clone().json()) as { error: string };
+        await record({ started: false, reason: error, runId: null });
+      }
+      return res;
+    }
+
+    if (req.method === "POST" && url.pathname === "/arrived") {
+      const from = Number(url.searchParams.get("from"));
+      if (!Number.isSafeInteger(from) || from < 1) {
+        return Response.json({ error: "from must be a rowid" }, { status: 400 });
+      }
+      const stored = await this.state.storage.get("dailyFrom");
+      if (typeof stored === "number" && stored >= from) await this.state.storage.put("dailyFrom", from - 1);
+      // A clear that is going sets the next start when it finishes.
+      if (s?.active && s.mode === "clear" && (s.firstYoung == null || s.firstYoung > from)) {
+        s.firstYoung = from;
+        await this.save(s);
+      }
+      return Response.json({ dailyFrom: (await this.state.storage.get("dailyFrom")) ?? null });
     }
 
     if (req.method === "POST" && url.pathname === "/stop") {
       if (!s) return Response.json({ stopped: false, reason: "never started" });
       if (s.active) {
         s.active = false;
-        s.stoppedReason = "stopped by admin";
+        s.stoppedReason = STOPPED_BY_ADMIN;
         s.finishedAt = new Date().toISOString();
         await this.save(s);
       }
@@ -356,10 +445,35 @@ export class ChunkMoverDO {
         db: this.binding,
         alarmSet: alarm !== null,
         dailyFrom,
+        nightly: await this.nightly(),
       });
     }
 
     return Response.json({ error: "not found" }, { status: 404 });
+  }
+
+  /** The last nightly clear and what has come of it; null before the first one recorded. */
+  private async nightly(): Promise<NightlyClear | null> {
+    const stored = await this.state.storage.get<StoredNightly>("nightly");
+    if (!stored) return null;
+    const { runId, ...n } = stored;
+    const s = this.s;
+    if (s?.runId !== runId) return { ...n, running: false };
+    return { ...n, cleared: s.cleared, running: s.active, finishedAt: s.finishedAt, stoppedReason: s.stoppedReason };
+  }
+
+  /** Another run is about to replace the current one: if that is the nightly run, keep what came of it. */
+  private async keepNightly(): Promise<void> {
+    const stored = await this.state.storage.get<StoredNightly>("nightly");
+    const s = this.s;
+    if (!stored || s?.runId !== stored.runId) return;
+    await this.state.storage.put<StoredNightly>("nightly", {
+      ...stored,
+      cleared: s.cleared,
+      // Not over yet: a forced start is what ends it.
+      finishedAt: s.finishedAt ?? new Date().toISOString(),
+      stoppedReason: s.stoppedReason ?? "replaced by another run",
+    });
   }
 
   /** Starts a run from validated options (/start and /daily). */
@@ -402,6 +516,7 @@ export class ChunkMoverDO {
       lastError: null,
       samples: [],
     };
+    await this.keepNightly();
     await this.save(next);
     await this.state.storage.setAlarm(Date.now() + 100);
     return Response.json({ started: true, ...next });
@@ -425,8 +540,8 @@ export class ChunkMoverDO {
       await this.save(s);
       return;
     }
-    // The main database's walk goes exactly as before engram#394.
-    const on = this.binding === "DB" ? {} : { db };
+    // The pages walk the main database unless told otherwise.
+    const on = this.binding === "DB" ? {} : { on: { binding: this.binding, db } };
 
     for (let i = 0; i < BATCHES_PER_ALARM; i++) {
       try {
@@ -496,11 +611,30 @@ export class ChunkMoverDO {
             }
             return;
           }
+          s.lostLooks = b.lost > 0 ? (s.lostLooks ?? 0) + 1 : 0;
+          if (b.lost > 0 && s.lostLooks < LOST_LOOKS) {
+            // The page is read again. What it cleared has moved past the
+            // ceiling and will not be on it, so count that now.
+            for (const k of ["cleared", "restored"] as const) s[k] = (s[k] ?? 0) + b[k];
+            s.scanned += b.cleared + b.restored;
+            s.batches++;
+            s.consecutiveErrors = 0;
+            if (b.firstYoung !== undefined && (s.firstYoung == null || b.firstYoung < s.firstYoung)) {
+              s.firstYoung = b.firstYoung;
+            }
+            console.warn(
+              `[chunk-mover] the page after ${position(s)} found ${b.lost} cleared rows with no object; ` +
+                `looking again in ${LOST_RECHECK_MS / 1000}s`,
+            );
+            await this.save(s);
+            await this.state.storage.setAlarm(Date.now() + LOST_RECHECK_MS);
+            return;
+          }
           if (b.lost > 0) {
             halted = true;
             s.stoppedReason =
               `lost: the page after ${position(s)} found ${b.lost} cleared rows with no object ` +
-              `(their ids are in samples); clearing stopped`;
+              `${LOST_LOOKS} times, a minute apart (their ids are in samples); clearing stopped`;
           }
           s.cur = b.nextAfter;
           if (b.firstYoung !== undefined && (s.firstYoung == null || b.firstYoung < s.firstYoung)) {
@@ -535,12 +669,12 @@ export class ChunkMoverDO {
           if (!halted) s.stoppedReason = "finished";
         }
         // A clear across every organization that reached its ceiling has
-        // dealt with every row below it, except the rows it left because
-        // they were written inside the settle window. The nightly clear
-        // starts just below the first of those, or at the ceiling when
-        // there was none. Starting at the ceiling regardless left every
-        // day's rows behind for good: a night's rows are all less than a
-        // day old when that night's clear walks them (engram#820).
+        // dealt with every row below it, except the rows it left for a
+        // later run (firstYoung). The nightly clear starts just below the
+        // first of those, or at the ceiling when there was none. Starting
+        // at the ceiling regardless left every day's rows behind for good:
+        // a night's rows are all less than a day old when that night's
+        // clear walks them (engram#820).
         const full = !halted && done && s.mode === "clear" && s.org === null && typeof s.upto === "number";
         if (full) {
           const stored = await this.state.storage.get("dailyFrom");

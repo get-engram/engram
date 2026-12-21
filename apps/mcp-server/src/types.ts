@@ -14,6 +14,9 @@ export interface Env {
   STRIPE_SECRET_KEY: string;
   STRIPE_WEBHOOK_SECRET: string;
   STRIPE_PRICE_ID_PRO: string;
+  CAPACITY_PRICES?: string;
+  CAPACITY_SALES?: string;
+  CAPACITY_PORTAL?: string;
   STRIPE_PRICE_ID_TEAM: string;
   /** Black Friday 2026: a one-time $27 price for a year of Pro (engram#763). Unset = offer not sold. */
   STRIPE_PRICE_ID_PRO_YEAR_BF?: string;
@@ -47,6 +50,8 @@ export interface Env {
    *  that labels results `match: "weak"`, services/relevance-check.ts).
    *  Set with `wrangler secret put SEARCH_RELEVANCE_CHECK`; unset, it is on. */
   SEARCH_RELEVANCE_CHECK?: string;
+  /** "off" keeps only the original keyword and semantic searches. */
+  SEARCH_TRANSLATION?: string;
   // Supabase JWT secret — used to verify access tokens from engram-web.
   // The dashboard sends the user's Supabase access token as a Bearer on
   // /signup; the worker verifies the HS256 signature and extracts the

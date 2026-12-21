@@ -45,6 +45,7 @@ describe("team seat minimum", () => {
       organizationId: "org_1",
     });
     const b = sentBody();
+    expect(b.get("after_expiration[recovery][enabled]")).toBe("true");
     expect(b.get("line_items[0][quantity]")).toBe("2");
     expect(b.get("line_items[0][adjustable_quantity][minimum]")).toBe("2");
   });
@@ -59,6 +60,7 @@ describe("team seat minimum", () => {
       organizationId: "org_1",
     });
     const b = sentBody();
+    expect(b.get("after_expiration[recovery][enabled]")).toBe("true");
     expect(b.get("line_items[0][quantity]")).toBe("1");
     expect(b.get("line_items[0][adjustable_quantity][enabled]")).toBeNull();
   });

@@ -1,9 +1,14 @@
 import type { Env } from "../types.js";
 import type { SearchResult } from "@getengram/shared";
 import { generateEmbedding } from "./embedding.js";
-import { getChunksByVectorizeIds, getChunksByIds, searchChunksFts, type ChunkKeywordHit } from "@getengram/db";
+import { expandSearch, EXPANSION_BUDGET_MS } from "./search-translation.js";
+import { getChunksByVectorizeIds, getChunksByIds, isFtsStopword, searchChunksFts, type ChunkKeywordHit } from "@getengram/db";
+import { literalLookup, preferRunnerUp, words, type Contest } from "./search-evidence.js";
 import { isTextInR2Only, loadChunkTexts } from "./chunk-store.js";
-import { relevanceCheckEnabled, scoreRelevance, WEAK_MATCH_SCORE } from "./relevance-check.js";
+import {
+  MULTILINGUAL_MODEL, multilingualWinner, RELEVANCE_CHECK_BUDGET_MS,
+  relevanceCheckEnabled, scoreRelevance, WEAK_MATCH_SCORE,
+} from "./relevance-check.js";
 import { dbFor } from "./shards.js";
 
 interface VectorizeMatch {
@@ -93,6 +98,8 @@ const RECENCY_HALFLIFE_DAYS = 30;
 // whose conversation title contains the query's words gets up to +20%, scaled
 // by the share of the query's words the title has.
 const TITLE_BOOST = 1.2;
+// Only use partial word matches to settle a near-tie (within 8%).
+const COVERAGE_TIE_RATIO = 1.08;
 // Words that say nothing about which conversation is meant. A title is
 // matched on whole words that are not in this list and are not bare numbers.
 const TITLE_STOP_WORDS = new Set(
@@ -125,14 +132,14 @@ export function recencyMultiplier(updatedAt?: string | null): number {
   return 1 + RECENCY_WEIGHT * Math.pow(0.5, ageDays / RECENCY_HALFLIFE_DAYS);
 }
 
-/** Distinct lowercased query terms of length >= 3. */
+/** Keep words intact across accents and non-Latin scripts. */
 export function queryTerms(query: string): string[] {
-  return [...new Set(query.toLowerCase().match(/[a-z0-9]{3,}/g) ?? [])];
+  return [...new Set(words(query))].filter((word) => [...word].length >= 3);
 }
 
 /** The query terms a title is matched on: no stop words, no bare numbers. */
 export function titleTerms(query: string): string[] {
-  return queryTerms(query).filter((t) => !TITLE_STOP_WORDS.has(t) && !/^[0-9]+$/.test(t));
+  return queryTerms(query).filter((t) => !TITLE_STOP_WORDS.has(t) && !isFtsStopword(t) && !/^\p{N}+$/u.test(t));
 }
 
 /**
@@ -143,8 +150,8 @@ export function titleTerms(query: string): string[] {
  */
 export function titleMultiplier(title: string | null | undefined, terms: string[]): number {
   if (!title || terms.length === 0) return 1;
-  const words = new Set(title.toLowerCase().match(/[a-z0-9]+/g) ?? []);
-  const hits = terms.filter((t) => words.has(t)).length;
+  const titleWords = new Set(words(title));
+  const hits = terms.filter((t) => titleWords.has(t)).length;
   return 1 + (TITLE_BOOST - 1) * (hits / terms.length);
 }
 
@@ -165,7 +172,7 @@ export function semanticContribution(similarity: number, bestSimilarity: number,
  * has something left to pick from. Capped at 50.
  */
 export function candidatePoolSize(limit: number, filtered: boolean): number {
-  return Math.min(filtered ? limit * 6 : limit * 3, 50);
+  return Math.min(limit * (filtered ? 6 : 3), 50);
 }
 
 /** Why a keyword search failed, in words that are safe to log. */
@@ -216,6 +223,35 @@ export function classifyKeywordFailure(err: unknown): { class: KeywordFailureCla
   return codes.length > 0 ? { class: cls, codes } : { class: cls };
 }
 
+async function searchVectors(
+  env: Env,
+  query: string,
+  topK: number,
+  filter: VectorizeVectorMetadataFilter,
+  expired?: () => boolean,
+): Promise<VectorizeMatch[]> {
+  // Both providers can echo user content in their errors.
+  let embedding: number[];
+  try {
+    embedding = await generateEmbedding(env.AI, query);
+  } catch {
+    console.error("[search] embedding failed, using FTS-only");
+    return [];
+  }
+  if (expired?.()) return [];
+  try {
+    const result = await env.VECTORIZE.query(embedding, { topK, filter, returnMetadata: "all" });
+    if (!Array.isArray(result?.matches)) return [];
+    return result.matches.slice(0, topK).filter((m) =>
+      typeof m?.id === "string" && !!m.id.trim() &&
+      Number.isFinite(m.score) && m.score >= -1 && m.score <= 1,
+    );
+  } catch {
+    console.error("[search] vectorize query failed, using FTS-only");
+    return [];
+  }
+}
+
 export async function searchConversations(
   env: Env,
   organizationId: string,
@@ -230,30 +266,45 @@ export async function searchConversations(
   viewerSeatId?: string | null
 ): Promise<SearchResult[]> {
   const orgDb = await dbFor(env, organizationId);
+  limit = Math.trunc(limit);
   const cappedSnippet = Math.min(
     Math.max(snippetChars, 0),
     MAX_SNIPPET_CHARS
   );
 
-  // Tag and project filters can discard most of the retrieved candidates,
-  // so they get a wider pool.
-  const fetchK = candidatePoolSize(limit, !!project || (tags?.length ?? 0) > 0);
+  // Retain competition after filtering and collapsing hits from the same
+  // conversation, even if the caller only wants the winner.
+  const terms = titleTerms(query);
+  const comparePair = !conversationId && terms.length >= 2 && !literalLookup(query);
+  const filtered = !!project || (tags?.length ?? 0) > 0;
+  const fetchK = candidatePoolSize(limit === 1 && (comparePair || filtered) ? 2 : limit, filtered);
 
   const filter: VectorizeVectorMetadataFilter = { organization_id: organizationId };
   if (conversationId) {
     filter.conversation_id = conversationId;
   }
 
-  // Run embedding generation and FTS5 keyword search in parallel.
-  // Both degrade gracefully — if the AI model or Vectorize is down,
-  // search falls back to whichever source is available.
-  const [embeddingResult, ftsResults] = await Promise.all([
-    generateEmbedding(env.AI, query)
-      .then((emb) => ({ ok: true as const, embedding: emb }))
-      .catch((err) => {
-        console.error(`[search] embedding failed, falling back to FTS-only: ${err instanceof Error ? err.message : err}`);
-        return { ok: false as const, embedding: null };
-      }),
+  // The translated lookup can take longer than two seconds. Give finding
+  // the answer priority over labelling it, without stacking a longer timeout
+  // on top of the check. Measure this branch alone so native searches and
+  // slow keyword lookups still get their usual check budget.
+  async function translatedLookup() {
+    const checkMs = !conversationId && relevanceCheckEnabled(env) ? RELEVANCE_CHECK_BUDGET_MS : 0;
+    const budgetMs = EXPANSION_BUDGET_MS + checkMs;
+    const started = Date.now();
+    // Same index and filter. The hydration query also binds the org ID,
+    // so leave room under D1's 100 parameters (at most 50 + 40 + 1).
+    const expansion = await expandSearch(env, query, (text, expired) =>
+      searchVectors(env, text, Math.min(fetchK, 40), filter, expired), budgetMs);
+    const remaining = budgetMs - (Date.now() - started);
+    return { expansion, checkBudget: Math.min(checkMs, remaining) };
+  }
+
+  // Vectorize can start as soon as the embedding is ready, even if D1 is
+  // still ranking keyword hits. Either branch can succeed independently.
+  const [original, { expansion, checkBudget }, ftsResults] = await Promise.all([
+    searchVectors(env, query, fetchK, filter),
+    translatedLookup(),
     searchChunksFts(orgDb, query, organizationId, fetchK, conversationId)
       .then((r) => {
         // A declined search is not a failure, but counting them is how the
@@ -267,22 +318,17 @@ export async function searchConversations(
       }),
   ]);
 
-  let vectorMatches: VectorizeMatch[] = [];
-  if (embeddingResult.ok) {
-    try {
-      const vectorResults = await env.VECTORIZE.query(embeddingResult.embedding, {
-        topK: fetchK,
-        filter,
-        returnMetadata: "all",
-      });
-      vectorMatches = (vectorResults.matches ?? []) as VectorizeMatch[];
-    } catch (err) {
-      console.error(`[search] vectorize query failed, using FTS-only: ${err instanceof Error ? err.message : err}`);
-    }
-  }
-
   const ftsMatches = ftsResults.results ?? [];
 
+  // Keep both languages in contention. A chunk found via both queries
+  // contributes once, using its stronger similarity. Visibility, scope and
+  // normalization below are shared with the single-language path.
+  const vectors = new Map(original.map((m) => [m.id, m]));
+  for (const m of expansion?.results ?? []) {
+    if ((vectors.get(m.id)?.score ?? -Infinity) >= m.score) continue;
+    vectors.set(m.id, m);
+  }
+  const vectorMatches = [...vectors.values()];
   if (vectorMatches.length === 0 && ftsMatches.length === 0) {
     return [];
   }
@@ -342,15 +388,14 @@ export async function searchConversations(
   const uniqueConvIds = [...new Set([...chunkMap.values()].map((c) => c.conversation_id))];
   const convMeta = new Map<
     string,
-    { title: string; tags: string[]; updatedAt: string | null; matchesProject: boolean }
+    { title: string; tags: string[]; updatedAt: string | null }
   >();
   // Conversations the caller may NOT see (engram#264). Kept as an explicit
   // set for the log line and the test, even though a blocked conversation
   // also has no entry in convMeta and would be dropped by that rule alone.
   const blockedConvIds = new Set<string>();
 
-  // In batches: both lists at their widest can name 100 conversations, and
-  // D1 takes 100 bound values per statement.
+  // The two semantic lists and keyword hits can exceed D1's 100 bound values.
   for (let i = 0; i < uniqueConvIds.length; i += CONVERSATION_LOOKUP_BATCH) {
     const batch = uniqueConvIds.slice(i, i + CONVERSATION_LOOKUP_BATCH);
     const placeholders = batch.map(() => "?").join(",");
@@ -361,6 +406,7 @@ export async function searchConversations(
       .all<{ id: string; title: string; tags: string; updated_at: string | null; visibility?: string | null; seat_id?: string | null; metadata?: string | null }>();
 
     for (const row of rows.results) {
+      if (conversationId && row.id !== conversationId) continue;
       // Private-space enforcement (engram#264): a chunk whose
       // conversation is private to a different seat is invisible to
       // this caller.
@@ -383,11 +429,15 @@ export async function searchConversations(
         blockedConvIds.add(row.id);
         continue;
       }
+      // Excluded hits must not set the similarity scale. A strong result
+      // outside the requested scope can otherwise erase every hit inside it.
+      if (matchesProject && !matchesProject(row.title, metadata)) continue;
+      const rowTags: string[] = row.tags ? JSON.parse(row.tags) : [];
+      if (tags?.length && !tags.every((tag) => rowTags.includes(tag))) continue;
       convMeta.set(row.id, {
         title: row.title,
-        tags: row.tags ? JSON.parse(row.tags) : [],
+        tags: rowTags,
         updatedAt: row.updated_at ?? null,
-        matchesProject: matchesProject?.(row.title, metadata) ?? true,
       });
     }
   }
@@ -421,13 +471,12 @@ export async function searchConversations(
   }
 
   // Normalise, then apply the two boosts: recency and title match.
-  const terms = titleTerms(query);
   let results: SearchResult[] = [];
   for (const [chunkId, rawScore] of fused) {
     const chunk = chunkMap.get(chunkId);
     if (!visible(chunk)) continue;
     const meta = convMeta.get(chunk.conversation_id);
-    if (!meta?.matchesProject) continue;
+    if (!meta) continue;
     const boosted =
       (rawScore / RRF_MAX) *
       recencyMultiplier(meta.updatedAt) *
@@ -456,14 +505,6 @@ export async function searchConversations(
     results = results.filter((r) => r.score >= floor);
   }
 
-  // Filter by tags
-  if (tags && tags.length > 0) {
-    results = results.filter((r) => {
-      if (!r.tags) return false;
-      return tags.every((t) => r.tags!.includes(t));
-    });
-  }
-
   // Deduplicate: keep only the highest-scoring chunk per conversation — this
   // gives cross-conversation searches diversity (one hit per conversation).
   // But when the search is SCOPED to a single conversation, dedupe-by-
@@ -479,21 +520,37 @@ export async function searchConversations(
     });
   }
 
-  // Fill the page. A row whose text lives only in R2 (engram#384) carries ''
-  // in chunk_text, so its snippet above is empty: fetch the text for the rows
-  // about to be returned, never for the whole candidate set. A copy that
-  // cannot be read degrades to the summary rather than failing the search.
-  //
-  // With the text in hand, a result that repeats an earlier result word for
-  // word is dropped and the next candidate takes its place: the same session
-  // saved twice should not take two places on the page. A row whose text
-  // could not be read is kept.
+  // Consider only the leading pair, after access checks, filters and the
+  // score floor. Both need semantic evidence. A keyword hit in second
+  // place already got credit for its words.
+  const [first, second] = results;
+  let contest: Contest | undefined;
+  if (comparePair && second && !ftsRank.has(second.chunk_id)) {
+    const a = semanticHits.find((h) => h.chunkId === first.chunk_id);
+    const b = semanticHits.find((h) => h.chunkId === second.chunk_id);
+    if (a && b && bestSimilarity > 0) {
+      if (ftsRank.has(first.chunk_id)) {
+        if (b.similarity === bestSimilarity && b.similarity > a.similarity) contest = "discussion";
+      } else if (second.score * COVERAGE_TIE_RATIO >= first.score) {
+        contest = "coverage";
+      }
+    }
+  }
+
+  // Only eligible translated hits can trigger the multilingual check.
+  // Compare up to five results across languages or two in an ordinary
+  // contest. Extra rows share the first batch and never force a refill.
+  const translated = expansion && new Set(expansion.results.map((m) => vecIdToChunkId.get(m.id)));
+  const crossLanguage = checkBudget > 0 && translated &&
+    results.slice(0, Math.max(limit, 5)).some((r) => translated.has(r.chunk_id))
+    ? expansion.text : undefined;
+  const pageSize = crossLanguage ? Math.max(limit, 5) : contest && limit === 1 ? 2 : limit;
   const page: SearchResult[] = [];
   const fullText = new Map<string, string>();
   const seenText = new Set<string>();
   let cursor = 0;
   for (let round = 0; round < PAGE_FILL_ROUNDS && page.length < limit && cursor < results.length; round++) {
-    const batch = results.slice(cursor, cursor + (limit - page.length));
+    const batch = results.slice(cursor, cursor + ((round === 0 ? pageSize : limit) - page.length));
     cursor += batch.length;
     const inR2 = batch
       .map((r) => chunkMap.get(r.chunk_id))
@@ -517,38 +574,61 @@ export async function searchConversations(
     }
   }
 
-  // Label the page (engram#758, stage 2). Ranking always finds a nearest
-  // text, so a query about something never saved still fills the page. A
-  // second model reads the query against each result; one it calls unrelated
-  // is marked weak unless the keywords or the title matched, the two signals
-  // that model is known to miss. Labels only: nothing is dropped, because the
-  // model is occasionally wrong about a real answer. Not for a search inside
-  // one conversation, where the caller already chose what to read.
-  if (!conversationId && page.length > 0 && relevanceCheckEnabled(env)) {
+  // Resolve just these two rank positions. Keep the score slots in
+  // descending order, without changing the floor or displacing other
+  // results. A duplicate runner-up may have been removed during refill.
+  if (contest && page[1] === second) {
+    const a = fullText.get(first.chunk_id);
+    const b = fullText.get(second.chunk_id);
+    if (a && b && preferRunnerUp(contest, query, terms, a, b)) {
+      [first.score, second.score] = [second.score, first.score];
+      [page[0], page[1]] = [second, first];
+    }
+  }
+  if (!crossLanguage && page.length > limit) page.length = limit;
+
+  // English queries retain the existing advisory check. With an expanded
+  // query the English checker sees the translation, while a multilingual
+  // model independently compares the original question to the leading
+  // passages. Both see only visible text, never the unfiltered candidate pool.
+  if (checkBudget > 0 && page.length > 0) {
     const readable = page.filter((r) => fullText.has(r.chunk_id));
+    const texts = readable.map((r) => fullText.get(r.chunk_id)!);
     const started = Date.now();
-    const check = await scoreRelevance(
-      env.AI,
-      query,
-      readable.map((r) => fullText.get(r.chunk_id)!),
-    );
+    const [check, multilingual] = await Promise.all([
+      scoreRelevance(env.AI, crossLanguage ?? query, texts, checkBudget),
+      crossLanguage && texts.length >= 2
+        ? scoreRelevance(env.AI, query, texts.slice(0, 5), checkBudget, MULTILINGUAL_MODEL)
+        : undefined,
+    ]);
     if (check.ok) {
-      let weak = 0;
       readable.forEach((r, i) => {
         const score = check.scores[i];
         if (score === undefined) return;
         const backed = ftsRank.has(r.chunk_id) || titleMultiplier(r.conversation_title, terms) > 1;
         r.match = score < WEAK_MATCH_SCORE && !backed ? "weak" : "strong";
-        if (r.match === "weak") weak++;
       });
-      // Counts only. Never the query or the text: both are user content.
-      console.log(
-        `[search] relevance check ${JSON.stringify({ results: page.length, checked: readable.length, weak, ms: Date.now() - started })}`,
-      );
     } else {
       console.warn(`[search] relevance check skipped ${JSON.stringify({ reason: check.reason })}`);
     }
+    const winner = multilingual?.ok && multilingualWinner(multilingual.scores);
+    if (winner) {
+      const row = readable[winner.index];
+      row.match = "strong";
+      if (!ftsRank.has(page[0].chunk_id)) {
+        row.score *= 1 + winner.bonus;
+        page.sort((a, b) => b.score - a.score);
+      }
+    }
+    // Counts only. Neither wording nor any passage belongs in logs.
+    if (check.ok || winner) {
+      const weak = readable.filter((r) => r.match === "weak").length;
+      console.log(
+        `[search] relevance check ${JSON.stringify({ results: page.length, checked: readable.length, weak, ms: Date.now() - started })}`,
+      );
+    }
   }
+  if (page.length > limit) page.length = limit;
 
   return page;
 }

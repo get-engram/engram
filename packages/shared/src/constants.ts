@@ -186,12 +186,12 @@ export const TIER_LIMITS: Record<Tier, {
     usage_dashboard: true,
   },
   enterprise: {
-    storage_messages: -1, // unlimited
+    storage_messages: 3_000_000, // pooled per contracted seat
     messages_per_month: -1, // unlimited
     chunks_indexed_per_month: -1, // unlimited
     searches_per_month: -1, // unlimited
     conversations: -1,
-    attachment_bytes: -1,
+    attachment_bytes: 25 * GB,
     seats: -1,
     api_keys: -1,
     webhooks: true,

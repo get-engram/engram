@@ -104,7 +104,9 @@ append_messages
 
 ## search
 
-Semantic search across all stored conversations. Returns matching chunk snippets with relevance scores. Each result contains the `chunk_text` window that Vectorize matched on, clipped to `snippet_chars` characters — call `get_conversation` with the returned `start_sequence` / `end_sequence` if you need the full structured messages.
+Search uses keywords and semantic similarity to find passages in saved conversations. Each result contains the original `chunk_text`, clipped to `snippet_chars` characters. Call `get_conversation` with the returned `start_sequence` and `end_sequence` for the full structured messages.
+
+You can ask about English memories in Spanish, Portuguese, French, German, Japanese, Chinese or Korean. When Engram recognizes a question, it searches the original wording and an English translation in parallel. For example, “¿Dónde guardé el contrato?” can find “I saved the agreement in the supplier folder.” The same permissions and filters apply to both searches. Engram keeps the original search if it cannot identify the language or the translation times out. Short names, code and quoted phrases work best in their saved form.
 
 ### Parameters
 
@@ -135,7 +137,7 @@ Semantic search across all stored conversations. Returns matching chunk snippets
 }
 ```
 
-`match` says whether a result looks like an answer to the query. Search always returns the closest saved text, even when nothing saved covers the question, so after ranking a second model reads the query against each result. A result is `"weak"` when that model finds the two unrelated and neither the query's keywords nor the conversation title match; otherwise it is `"strong"`. It is advisory: no result is removed and the order does not change, because the check is occasionally wrong about a real answer worded differently from the question. `match` is absent when the check did not run (a search inside one conversation, or the check failed or timed out).
+`match` indicates whether a passage looks like an answer. A passage can be marked `"weak"` when the relevance model finds it unrelated and neither the keywords nor the title support it. For translated searches, a multilingual model can also compare up to five leading passages against the original question. A clear winner can move up and receive a `"strong"` label. The labels are advisory. A weak result can still contain the answer and is never removed for that label. A search inside one conversation skips these checks. A result can also lack a label if a check fails or times out.
 
 When every result on the page is `"weak"`, the response also carries a top-level `notice` string saying no strong match was found. Treat such a page as "probably nothing saved about this" and read the results before relying on them.
 

@@ -1,4 +1,4 @@
-import { eraseOldCopy } from "../services/org-move.js";
+import { eraseOldCopy, withMoveCommand } from "../services/org-move.js";
 import {
   getExpiredOrganizations,
   getChunkPurgeBatch,
@@ -30,6 +30,9 @@ const BATCH = 1000;
 // while a pathological one (100k+) still completes over a bounded number of
 // nights without ever exceeding the worker's CPU/subrequest budget.
 const MAX_PER_STORE_PER_RUN = 10_000;
+// The same for the old copy of a moved organization, which goes in smaller
+// pages (DROP_PAGE in services/org-move.ts).
+const MAX_OLD_COPY_PER_RUN = 2_500;
 
 /**
  * Permanently deletes organizations whose deleted_at is older than 30 days.
@@ -57,6 +60,10 @@ export async function purgeDeletedOrganizations(
     try {
       // The database holding this organization's data (engram#394).
       const orgDb = await dbFor(env, id);
+      // Check for an open move before touching either copy or shared
+      // objects. An expired organization cannot start another move.
+      const oldCopyGone = databaseBindings(env).length === 1 ||
+        await withMoveCommand(env.DB, id, "erase", () => eraseOldCopy(env, id, MAX_OLD_COPY_PER_RUN));
       // ── Drain chunks: R2 text copies + Vectorize vectors + FTS rows + chunk rows
       // Copies, vectors and FTS go before the chunk rows so a mid-batch
       // failure just retries next run (deleting an already-gone object,
@@ -143,11 +150,6 @@ export async function purgeDeletedOrganizations(
 
       // ── Finalize only when empty ────────────────────────────────────────
       const remaining = await countOrgHeavyData(orgDb, id);
-      // The copy a move left behind (engram#394) goes too, before the
-      // catalog row that points at it. No shard bound means nothing was
-      // ever moved.
-      const oldCopyGone =
-        databaseBindings(env).length === 1 || (await eraseOldCopy(env, id, MAX_PER_STORE_PER_RUN / BATCH, BATCH));
       if (
         attachmentsLeft === 0 &&
         (remaining?.messages ?? 0) === 0 &&

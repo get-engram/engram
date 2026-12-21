@@ -61,6 +61,7 @@ import {
 import type { Env, AuthContext } from "./types.js";
 import { OrgMovingError, SHARD_BINDING } from "./services/shards.js";
 import { startNightlyChunkClears } from "./cron/chunk-clear.js";
+import { watchDatabaseSizes } from "./services/storage-watch.js";
 
 type HonoEnv = {
   Bindings: Env;
@@ -114,6 +115,11 @@ app.onError((err, c) => {
   // flush; honoring Retry-After is engram#596.)
   // An account being moved between databases (engram#394): a pause, not a
   // failure. Clients retry a 503.
+  // A request already past routing may hit the database seal directly.
+  if (err.message?.includes("ENGRAM_MOVE_SEALED")) {
+    c.header("Retry-After", "30");
+    return c.json({ error: "service_unavailable", message: "This account's memory is being moved. Try again in a minute." }, 503);
+  }
   if (err instanceof OrgMovingError) {
     c.header("Retry-After", String(err.retryAfterSeconds));
     return c.json({ error: "service_unavailable", message: err.message }, 503);
@@ -568,7 +574,8 @@ export default {
     const env = resilient(rawEnv);
     // Crons (see wrangler.toml [triggers]):
     //   */2 * * * *  — campaign email started or scheduled from /admin, one batch a tick
-    //   */10 * * * * — Stripe->D1 tier reconcile (self-heals missed webhooks)
+    //   */10 * * * * — D1 latency and size checks, then the Stripe->D1 tier
+    //                  reconcile (self-heals missed webhooks)
     //   03:00 UTC — GDPR purge of soft-deleted orgs
     //   13:00 UTC — daily ops report, emailed via engram-web
     if (event.cron === "*/2 * * * *") {
@@ -614,6 +621,13 @@ export default {
         if (ms > 3000) console.error(`[d1-latency] WARNING: probe took ${ms}ms (>3s) — D1 under pressure`);
       } catch (err) {
         console.error(`[d1-latency] probe FAILED: ${err instanceof Error ? err.message : err}`);
+      }
+      // How full each database is: a reading an hour, and an email when one
+      // passes 90% or 95% of D1's 10 GB (engram#862).
+      try {
+        await watchDatabaseSizes(env);
+      } catch (err) {
+        console.error(`[storage] watch FAILED: ${err instanceof Error ? err.message : err}`);
       }
       try {
         const { checked, changed, errors, unlinked } = await reconcileStripeToD1(env);

@@ -1,4 +1,5 @@
 import type { Env } from "../types.js";
+import { planForPrice } from "./capacity.js";
 import { priceToTier } from "./stripe.js";
 import { clearPaymentPause, pauseForPayment } from "./payment-pause.js";
 import { sendPausedNotice } from "./billing-notice.js";
@@ -163,6 +164,8 @@ export async function syncOrganizationFromStripe(
     )
       .bind(tier, activeSub.id, seatLimit, cancelling ? 1 : 0, cancelling ? 1 : 0, org.id)
       .run();
+    if(mapped && env.CAPACITY_PRICES) await env.DB.prepare("UPDATE organizations SET capacity_plan=? WHERE id=? AND stripe_subscription_id=?")
+      .bind(planForPrice(env,priceId)??null,org.id,activeSub.id).run();
     await clearPaymentPause(env.DB, org.id);
 
     return {

@@ -437,8 +437,10 @@ describe("chunk orphan sweep (engram#557), against real SQLite and R2", () => {
     const t = await sweepAll(makeEnv({ DB: recording }), { deleteOrphans: true, maxDeletes: 200 });
     expect(t).toMatchObject({ live: 2, orphans: 96, orphansRemoved: 96 });
 
-    expect(seen.length).toBe(4); // judge 98 ids (90 + 8), re-check 96 (90 + 6)
-    for (const sql of seen) {
+    const lookups = seen.filter((sql) => !sql.includes("FROM org_databases"));
+    expect(seen.length - lookups.length).toBe(2); // once to judge, once to re-check
+    expect(lookups.length).toBe(4); // judge 98 ids (90 + 8), re-check 96 (90 + 6)
+    for (const sql of lookups) {
       expect(sql.startsWith(`${ORPHAN_LOOKUP} WHERE id IN (`)).toBe(true);
       expect(sql).not.toMatch(/chunk_text/);
       const params = (sql.match(/\?/g) ?? []).map(() => "x");
@@ -503,6 +505,53 @@ describe("chunk orphan sweep (engram#557), against real SQLite and R2", () => {
     const t = await sweepAll(makeEnv({ SHARD_A: shard }), { deleteOrphans: true, maxDeletes: 10 });
     expect(t).toMatchObject({ orphans: 0, orphansRemoved: 0, misfiled: 1 });
     expect(await chunks.head(misfiled)).not.toBeNull();
+  });
+
+  it("refuses when the catalog names a database this worker does not bind: nothing is deleted", async () => {
+    const a = await seed();
+    const b = await seed();
+    await moveRowToShard(a.ids[0]);
+    await dropRow(b.ids[0]); // a real orphan, which has to wait too
+    const before = await snapshot();
+    const org = (await shard.prepare("SELECT organization_id AS o FROM conversation_chunks WHERE id = ?").bind(a.ids[0]).first<{ o: string }>())!.o;
+    const place = (binding: string, movingTo: string | null, movedFrom: string | null = null) =>
+      db
+        .prepare("INSERT OR REPLACE INTO org_databases (organization_id, binding, state, moving_to, moved_from) VALUES (?, ?, 'live', ?, ?)")
+        .bind(org, binding, movingTo, movedFrom)
+        .run();
+    try {
+      // Its current home, destination, or the database holding the rollback copy is missing.
+      for (const [binding, movingTo, movedFrom, over] of [
+        ["SHARD_B", null, null, {}],
+        ["SHARD_B", null, null, { SHARD_A: shard }],
+        ["DB", "SHARD_B", null, { SHARD_A: shard }],
+        ["DB", null, "SHARD_B", { SHARD_A: shard }],
+      ] as const) {
+        await place(binding, movingTo, movedFrom);
+        await expect(sweepAll(makeEnv(over), { deleteOrphans: true, maxDeletes: 10 })).rejects.toThrow(/SHARD_B/);
+        expect(await snapshot()).toEqual(before);
+      }
+      // Bound again: it sweeps, and takes the orphan only.
+      await place("SHARD_A", null);
+      expect(await sweepAll(makeEnv({ SHARD_A: shard }), { deleteOrphans: true, maxDeletes: 10 })).toMatchObject({ orphansRemoved: 1 });
+      expect(await chunks.head(a.keys[0])).not.toBeNull();
+    } finally {
+      await db.prepare("DELETE FROM org_databases").run();
+    }
+  });
+
+  it("keeps every object when the catalog query silently returns no answer", async () => {
+    const a = await seed();
+    await moveRowToShard(a.ids[0]);
+    const before = await snapshot();
+    const blind = {
+      prepare: (sql: string) => sql.includes("FROM org_databases")
+        ? { all: async () => ({ success: true, results: [] }) }
+        : db.prepare(sql),
+    } as unknown as D1Database;
+    await expect(sweepAll(makeEnv({ DB: blind }), { deleteOrphans: true, maxDeletes: 10 }))
+      .rejects.toThrow(/org_databases returned no rows/);
+    expect(await snapshot()).toEqual(before);
   });
 
   it("fails closed when a shard's lookup fails: nothing is deleted", async () => {

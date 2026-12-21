@@ -1,8 +1,9 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { orgFtsToken, reconcileOrgCounters } from "@getengram/db";
 import type { Env } from "../types.js";
 import { loadChunkTexts } from "../services/chunk-store.js";
 import { orgDatabases } from "../services/shards.js";
+import { withOrgWriter } from "../services/move-writers.js";
 
 /**
  * Merge one organization's data into another.
@@ -407,6 +408,18 @@ mergeOrgs.post("/merge-orgs", async (c) => {
   if (!from) return c.json({ error: `no live organization for ${fromEmail}` }, 404);
   if (!to) return c.json({ error: `no live organization for ${toEmail}` }, 404);
 
+  const run = () => mergeRows(c, from, to, body, dryRun);
+  if (dryRun) return run();
+  return withOrgWriter(c.env, from.id, () => withOrgWriter(c.env, to.id, run));
+});
+
+async function mergeRows(
+  c: Context<HonoEnv>,
+  from: OrgRow,
+  to: OrgRow,
+  body: { limit?: number; conversation_ids?: string[] },
+  dryRun: boolean,
+) {
   // A merge moves rows by re-labelling them, which works only inside one
   // database. Two accounts kept in different ones would need a copy and a
   // delete, which this route does not do yet (engram#394).
@@ -539,6 +552,6 @@ mergeOrgs.post("/merge-orgs", async (c) => {
         }
       : {}),
   });
-});
+}
 
 export { mergeOrgs, moveConversation };

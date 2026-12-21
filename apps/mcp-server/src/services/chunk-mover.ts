@@ -20,7 +20,8 @@ import {
 import { rebuildLostChunk } from "./chunk-rebuild.js";
 import { mapConcurrent } from "../utils/map-concurrent.js";
 import type { Env } from "../types.js";
-import { allDatabases } from "./shards.js";
+import { everyDatabase, residenceIn } from "./shards.js";
+import { withPageWriters } from "./move-writers.js";
 
 /**
  * One page of the engram#384 chunk job: copy chunk text to R2, verify the
@@ -44,6 +45,13 @@ import { allDatabases } from "./shards.js";
  * mode that walks rows checks its object is there and reports it as `lost`
  * if not. Counts, chunk ids and object keys only — no text leaves this
  * module.
+ *
+ * Rows whose organization's data is in another database (engram#864) are
+ * stepped over in every mode that walks rows: an old copy a move left
+ * behind, or one still being made. The organization deletes from its own
+ * database and from R2, so such a row can point at text that was deleted:
+ * checked, it would read as lost; copied or repaired, it would bring the
+ * text back.
  */
 
 /** The modes that copy or compare, walking conversation_chunks by rowid. */
@@ -82,6 +90,8 @@ export interface ChunkMoverCounts {
    * rebuild, so not rebuilt.
    * clear: row rewritten or deleted between the read and the clear, so not
    * cleared; or cleared, then rewritten or deleted before a restore.
+   * copy, verify, clear: cleared row without its object, of an account that
+   * is being erased: the purge takes the object first.
    * orphans: orphan whose row came back, or whose object changed, before the
    * delete; kept.
    */
@@ -125,6 +135,8 @@ export interface ChunkMoverCounts {
   unrecognized: number;
   /** orphans: the chunk's row belongs to another conversation. Reported, never touched. */
   misfiled: number;
+  /** copy, verify, clear: row of an organization whose data is in another database. Not looked at. */
+  elsewhere: number;
 }
 
 export interface ChunkMoverBatch extends ChunkMoverCounts {
@@ -135,9 +147,9 @@ export interface ChunkMoverBatch extends ChunkMoverCounts {
   /** Chunk ids with a problem (missing, mismatched, failed, lost). */
   problems: string[];
   /**
-   * clear: the lowest rowid on the page of a row left for a later run
-   * because it was written inside the settle window. Absent when the page
-   * had none.
+   * clear: the lowest rowid on the page of a row left for a later run:
+   * written inside the settle window, or of an organization being moved
+   * (residenceIn). Absent when the page had none.
    */
   firstYoung?: number;
 }
@@ -164,10 +176,17 @@ export function emptyCounts(): ChunkMoverCounts {
     orphans: 0,
     unrecognized: 0,
     misfiled: 0,
+    elsewhere: 0,
   };
 }
 
 const keyOf = (r: { conversation_id: string; id: string }) => chunkObjectKey(r.conversation_id, r.id);
+
+/** A database to walk: its binding name and its handle. */
+export interface WalkedDatabase {
+  binding: string;
+  db: D1Database;
+}
 
 /**
  * engram#394: copy, verify and clear read and write conversation_chunks and
@@ -175,8 +194,33 @@ const keyOf = (r: { conversation_id: string; id: string }) => chunkObjectKey(r.c
  * in place of the main one. Not for the orphan sweep, which asks every
  * database (allDatabases) whether a row still points at an object.
  */
-function onDatabase(env: Env, db: D1Database | undefined): Env {
-  return db && db !== env.DB ? { ...env, DB: db } : env;
+function onDatabase(env: Env, on: WalkedDatabase | undefined): Env {
+  return on && on.db !== env.DB ? { ...env, DB: on.db } : env;
+}
+
+/**
+ * Leaves out of a page the rows whose organization's data is in another
+ * database, counting them. The page has been read by now, so an
+ * organization whose move finished while it was being read counts as moved.
+ */
+async function rowsHere<T extends ChunkCopyRow>(
+  env: Env,
+  binding: string,
+  rows: T[],
+  out: ChunkMoverBatch,
+): Promise<{ here: T[]; moving: T[] }> {
+  const residence = await residenceIn(env, binding);
+  const here: T[] = [];
+  const moving: T[] = [];
+  for (const r of rows) {
+    const at = residence(r.organization_id);
+    if (at === "here") here.push(r);
+    else {
+      out.elsewhere++;
+      if (at === "moving") moving.push(r);
+    }
+  }
+  return { here, moving };
 }
 
 export async function runChunkMoverBatch(
@@ -188,10 +232,11 @@ export async function runChunkMoverBatch(
     repair?: boolean;
     limit?: number;
     /** The database to walk (engram#394); the main one when absent. */
-    db?: D1Database;
+    on?: WalkedDatabase;
   },
 ): Promise<ChunkMoverBatch> {
-  env = onDatabase(env, opts.db);
+  const whole = env;
+  env = onDatabase(env, opts.on);
   const limit = opts.limit ?? MOVER_PAGE;
   const page = await getChunkCopyPage(env.DB, opts.after, limit, opts.org ?? null);
   const rows = page.results ?? [];
@@ -203,8 +248,11 @@ export async function runChunkMoverBatch(
     problems: [],
   };
 
-  await checkClearedRows(env, rows.filter(isTextInR2Only), out, opts.mode === "verify" && opts.repair === true);
-  const inline = rows.filter((r) => !isTextInR2Only(r));
+  const binding = opts.on?.binding ?? "DB";
+  const { here } = await rowsHere(whole, binding, rows, out);
+  const repairOn = opts.mode === "verify" && opts.repair ? binding : undefined;
+  await checkClearedRows(env, whole, here.filter(isTextInR2Only), out, repairOn);
+  const inline = here.filter((r) => !isTextInR2Only(r));
 
   let toWrite: ChunkCopyRow[];
   if (opts.mode === "copy") {
@@ -225,7 +273,8 @@ export async function runChunkMoverBatch(
     });
   }
 
-  if (toWrite.length > 0) {
+  if (toWrite.length === 0) return out;
+  await withPageWriters(whole, binding, toWrite, async () => {
     const failed = await putChunkTexts(
       env,
       toWrite.map((r) => ({ key: keyOf(r), text: r.chunk_text })),
@@ -238,7 +287,7 @@ export async function runChunkMoverBatch(
     if (opts.mode === "copy") out.copied += written.length;
     else out.repaired += written.length;
     await reconcile(env, written, out);
-  }
+  });
 
   return out;
 }
@@ -249,32 +298,40 @@ export async function runChunkMoverBatch(
  * With `rebuild` (verify + repair), each lost row is then rebuilt from its
  * messages, one at a time, and its copy put back as a repair puts one. A
  * row that cannot be rebuilt stays lost, and is logged by chunk id.
+ *
+ * `env` is on the database walked; `whole` has the accounts.
  */
 async function checkClearedRows(
   env: Env,
+  whole: Env,
   cleared: ChunkCopyRow[],
   out: ChunkMoverBatch,
-  rebuild = false,
+  repairOn?: string,
 ): Promise<void> {
   if (cleared.length === 0) return;
   const present = await mapConcurrent(cleared, R2_CONCURRENCY, async (r) =>
     (await env.CHUNKS.head(keyOf(r))) !== null,
   );
-  const lost: ChunkCopyRow[] = [];
-  cleared.forEach((r, i) => {
-    if (present[i]) out.clearedOk++;
-    else {
-      out.lost++;
-      out.problems.push(r.id);
-      lost.push(r);
-    }
-  });
-  if (!rebuild || lost.length === 0) return;
+  const absent = cleared.filter((_, i) => !present[i]);
+  out.clearedOk += cleared.length - absent.length;
+  if (absent.length === 0) return;
 
+  // A purge that failed half-way leaves such rows until the next night, and
+  // the clear that follows it would stop on them for good.
+  const erased = await accountsBeingErased(whole, absent.map((r) => r.organization_id));
+  const lost = absent.filter((r) => !erased.has(r.organization_id));
+  out.raced += absent.length - lost.length;
+  out.lost += lost.length;
+  out.problems.push(...lost.map((r) => r.id));
+  if (!repairOn || lost.length === 0) return;
+  await withPageWriters(whole, repairOn, lost, () => rebuildRows(env, lost, out));
+}
+
+async function rebuildRows(env: Env, lost: ChunkCopyRow[], out: ChunkMoverBatch): Promise<void> {
   const refilled: ChunkCopyRow[] = [];
   for (const r of lost) {
     try {
-      const result = await rebuildLostChunk(env, r.id);
+      const result = await rebuildLostChunk(env, r.id, r.organization_id);
       if (result.status === "rebuilt") {
         out.rebuilt++;
         refilled.push({ ...r, chunk_text: result.text, chunk_encoding: null });
@@ -302,6 +359,17 @@ async function checkClearedRows(
   const failedKeys = new Set(failed.map((f) => f.key));
   out.putFailed += failed.length;
   await reconcile(env, refilled.filter((r) => !failedKeys.has(keyOf(r))), out);
+}
+
+async function accountsBeingErased(env: Env, ids: string[]): Promise<Set<string>> {
+  // Match getExpiredOrganizations. During the 30-day restore window no
+  // purge is allowed to remove a body, so missing text is still a loss.
+  const rows = await env.DB.prepare(
+    "SELECT id FROM organizations WHERE deleted_at < datetime('now', '-30 days') AND id IN (SELECT value FROM json_each(?))",
+  )
+    .bind(JSON.stringify([...new Set(ids)]))
+    .all<{ id: string }>();
+  return new Set((rows.results ?? []).map((r) => r.id));
 }
 
 /**
@@ -372,10 +440,11 @@ export async function runChunkClearBatch(
     limit?: number;
     settleSeconds?: number;
     /** The database to walk (engram#394); the main one when absent. */
-    db?: D1Database;
+    on?: WalkedDatabase;
   },
 ): Promise<ChunkMoverBatch> {
-  env = onDatabase(env, opts.db);
+  const whole = env;
+  env = onDatabase(env, opts.on);
   const limit = Math.min(opts.limit ?? CLEAR_PAGE, CLEAR_PAGE);
   const settleSeconds = opts.settleSeconds ?? CLEAR_SETTLE_SECONDS;
   const page = await getChunkClearPage(env.DB, {
@@ -394,10 +463,14 @@ export async function runChunkClearBatch(
     problems: [],
   };
 
-  await checkClearedRows(env, rows.filter(isTextInR2Only), out);
+  const { here, moving } = await rowsHere(whole, opts.on?.binding ?? "DB", rows, out);
+  // Rows a move is still bringing in will need a clear once it has finished,
+  // and a paused organization's once it is back, if the move is given up.
+  if (moving.length > 0) out.firstYoung = moving[0].rid;
+  await checkClearedRows(env, whole, here.filter(isTextInR2Only), out);
 
   const candidates: ChunkCopyRow[] = [];
-  for (const r of rows) {
+  for (const r of here) {
     if (isTextInR2Only(r)) continue;
     if (r.chunk_encoding !== null) {
       // Text in the column but an encoding set: nothing writes this, so it
@@ -724,13 +797,14 @@ export async function runOrphanSweepBatch(
 /**
  * chunk id → conversation id, for the ids that still have a row in any
  * database (services/shards.ts): an object whose row lives in a shard is
- * not an orphan. A failed lookup anywhere throws, so nothing is judged.
+ * not an orphan. A failed lookup anywhere, or a database this worker does
+ * not bind, throws, so nothing is judged.
  */
 async function chunkOwners(env: Env, chunkIds: string[]): Promise<Map<string, string>> {
   if (chunkIds.length === 0) return new Map();
   const unique = [...new Set(chunkIds)];
   const owners = new Map<string, string>();
-  for (const db of allDatabases(env)) {
+  for (const db of await everyDatabase(env)) {
     for (const r of await getChunkOwnersByIds(db, unique)) {
       if (!owners.has(r.id)) owners.set(r.id, r.conversation_id);
     }

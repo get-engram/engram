@@ -157,6 +157,7 @@ describe("what is sent to Stripe", () => {
     expect(calls).toHaveLength(1);
     const form = calls[0].form;
     expect(form.mode).toBe("payment");
+    expect(form["after_expiration[recovery][enabled]"]).toBeUndefined();
     // Nothing that would create a subscription, so nothing that can renew.
     expect(Object.keys(form).filter((k) => k.startsWith("subscription_data"))).toEqual([]);
     expect(form["payment_method_types[0]"]).toBe("card");

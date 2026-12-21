@@ -73,6 +73,7 @@ export async function loadInternalCustomers(db: D1Database): Promise<Set<string>
  * when Stripe did not answer.
  */
 export interface SubscriptionRead {
+  monthlyByCustomer?: Record<string,number>;
   mrr: Mrr;
   /** The real customers behind `mrr.external_subscriptions`. */
   externalCustomers: ReadonlySet<string>;
@@ -146,6 +147,7 @@ export async function readSubscriptions(env: Env): Promise<SubscriptionRead> {
     return unavailable(`internal-account lookup failed: ${describeError(err)}`);
   }
 
+  const monthlyByCustomer: Record<string,number> = Object.create(null);
   const mrr = zeros();
   const externalCustomers = new Set<string>();
   const committedCustomers = new Set<string>();
@@ -158,6 +160,7 @@ export async function readSubscriptions(env: Env): Promise<SubscriptionRead> {
       const count = item.price?.recurring?.interval_count ?? 1;
       cents += interval === "year" ? (unit * qty) / (12 * count) : (unit * qty) / count;
     }
+    monthlyByCustomer[s.customer] = (monthlyByCustomer[s.customer] ?? 0) + Math.round(cents);
     mrr.total_cents += Math.round(cents);
     mrr.subscriptions += 1;
     if (!internalCustomers.has(s.customer)) {
@@ -176,5 +179,5 @@ export async function readSubscriptions(env: Env): Promise<SubscriptionRead> {
     }
   }
   mrr.available = true;
-  return { mrr, externalCustomers, committedCustomers };
+  return { mrr, externalCustomers, committedCustomers, monthlyByCustomer };
 }

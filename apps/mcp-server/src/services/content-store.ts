@@ -1,4 +1,4 @@
-import { compressContent, decompressContent } from "../utils/compress.js";
+import { compressContent, decompressContent, ENCODING_GZIP } from "../utils/compress.js";
 import type { Env } from "../types.js";
 
 /**
@@ -92,6 +92,36 @@ export async function loadContent(
     return `[Message content unavailable: the stored copy of this message (${msg.id}) is missing. The rest of the conversation is unaffected.]`;
   }
   return text;
+}
+
+/** How gzip starts once it is base64 (the bytes 1f 8b 08). */
+const GZIP_START = "H4sI";
+
+/**
+ * Whether a body is there, and compressed just when its row says so. With
+ * the wrong mark, gzip is served as base64 and plain text fails the request.
+ */
+export async function bodyFitsItsMark(
+  env: Env,
+  msg: { id: string; content: string; content_encoding: string | null },
+): Promise<boolean> {
+  const encoding = msg.content_encoding ?? "raw";
+  const inR2 = encoding.startsWith("r2:");
+  const compression = inR2 ? encoding.slice(3) : encoding;
+  if (compression !== "raw" && compression !== ENCODING_GZIP) return false;
+  const stored = inR2 ? await (await env.CONTENT.get(r2Key(msg.id)))?.text() : msg.content;
+  if (stored === undefined || stored.startsWith(GZIP_START) !== (compression === ENCODING_GZIP)) return false;
+  // The rollback check supplies only a prefix for inline text. With the
+  // complete R2 body, also check that the reader can decode it. A truncated
+  // object can still have a perfectly valid gzip header.
+  if (inR2 && compression === ENCODING_GZIP) {
+    try {
+      await decompressContent(stored, compression);
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**

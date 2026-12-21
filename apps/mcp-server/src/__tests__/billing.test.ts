@@ -1446,6 +1446,17 @@ describe("webhook: billing notices (engram#747)", () => {
   });
 
   describe("customer.subscription.deleted", () => {
+    it("ends the pause when the subscription is canceled, but ignores an older cancellation", async () => {
+      await setOrg({ tier: "free", payment_paused_tier: "pro", stripe_subscription_id: "sub_new" });
+      const app = createWebhookApp();
+      await sendWebhookEvent(app, env, cancelledForNonPayment("evt_pe_old"));
+      expect(await getOrganizationById(db, "org_dun")).toMatchObject({ payment_paused_tier: "pro" });
+      await sendWebhookEvent(app, env, cancelledForNonPayment("evt_pe_new", { id: "sub_new" }));
+      expect(await getOrganizationById(db, "org_dun")).toMatchObject({
+        tier: "free", stripe_subscription_id: null, payment_paused_tier: null,
+      });
+    });
+
     it("moves the org to Free, then emails what that means for what they saved", async () => {
       const res = await sendWebhookEvent(createWebhookApp(), env, cancelledForNonPayment("evt_pe_first"));
       expect(res.status).toBe(200);

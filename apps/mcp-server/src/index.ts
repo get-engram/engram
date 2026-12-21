@@ -7,6 +7,8 @@ import { authMiddleware, timingSafeEqual } from "./middleware/auth.js";
 import { rateLimitMiddleware } from "./middleware/rate-limit.js";
 import { securityHeaders, UNSUBSCRIBE_PAGE_SECURITY_POLICY } from "./middleware/security-headers.js";
 import { createMcpServer } from "./mcp/server.js";
+import { deferFor } from "./services/background.js";
+import { pruneWebhookDeliveries, sendDueWebhookDeliveries } from "./services/webhooks.js";
 import { keys } from "./routes/keys.js";
 import { seats } from "./routes/seats.js";
 import { webhooks } from "./routes/webhooks.js";
@@ -189,7 +191,9 @@ app.delete("/mcp", (c) =>
 );
 app.post("/mcp", authMiddleware, rateLimitMiddleware, meterApiRequest, async (c) => {
   const auth = c.get("auth");
-  const server = createMcpServer(c.env, auth);
+  // The request's waitUntil goes to the tools, so the webhook deliveries a
+  // write starts are still sent after the tool's answer (engram#895).
+  const server = createMcpServer(c.env, auth, deferFor(c));
 
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined, // stateless
@@ -574,6 +578,7 @@ export default {
     const env = resilient(rawEnv);
     // Crons (see wrangler.toml [triggers]):
     //   */2 * * * *  — campaign email started or scheduled from /admin, one batch a tick
+    //                  — webhook deliveries due: retries, and first attempts cut short
     //   */10 * * * * — D1 latency and size checks, then the Stripe->D1 tier
     //                  reconcile (self-heals missed webhooks)
     //   03:00 UTC — GDPR purge of soft-deleted orgs
@@ -588,6 +593,19 @@ export default {
         await runCampaignTick(env);
       } catch (err) {
         console.error(`[campaign] tick FAILED: ${err instanceof Error ? err.message : err}`);
+      }
+      // Webhook deliveries that are due: retries after a failed attempt, and
+      // any first attempt the runtime cut short (engram#895). Isolated, like
+      // the campaign tick, so neither can starve the other.
+      try {
+        const sweep = await sendDueWebhookDeliveries(env);
+        if (sweep.claimed > 0) {
+          console.log(
+            `[webhooks] sweep: ${sweep.delivered} delivered, ${sweep.failed} failed, ${sweep.given_up} given up of ${sweep.claimed}`,
+          );
+        }
+      } catch (err) {
+        console.error(`[webhooks] sweep FAILED: ${err instanceof Error ? err.message : err}`);
       }
       return;
     }
@@ -714,6 +732,8 @@ export default {
     // Stripe webhook idempotency ledger (engram#454): rows past the retry
     // horizon are dead weight; see cron/prune-stripe-events.ts.
     await runJob("prune stripe events", () => pruneStripeWebhookEvents(env));
+    // Finished webhook deliveries past the 30-day log window (engram#895).
+    await runJob("prune webhook deliveries", () => pruneWebhookDeliveries(env));
     // Import-first onboarding (engram#253): one nudge per org that signed up
     // yesterday and hasn't stored anything yet.
     await runJob("import nudges", () => sendImportNudges(env));

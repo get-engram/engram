@@ -2,7 +2,6 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
   appendMessages,
-  getOrCreateDefaultConversation,
   type VaultEntryInput,
 } from "../../services/conversation.js";
 import { isExternalOAuthClient } from "../auth-kind.js";
@@ -17,7 +16,8 @@ import {
   approachingStorageNotice,
 } from "../usage-messaging.js";
 import { reserveAppend, releaseAppendCharges } from "../../services/tier.js";
-import { fireWebhooks } from "../../services/webhooks.js";
+import { defaultConversationFor, emitWebhookEvent } from "../../services/webhooks.js";
+import { deferWith, type Defer } from "../../services/background.js";
 import { checkMilestone } from "../../services/milestones.js";
 import {
   MAX_MESSAGES_PER_APPEND,
@@ -27,12 +27,12 @@ import {
 import { audit } from "../../services/audit.js";
 import { hasScope, scopeError } from "../scopes.js";
 import type { Env, AuthContext } from "../../types.js";
-import { orgDatabaseArgs } from "../../services/shards.js";
 
 export function registerAppendMessages(
   server: McpServer,
   env: Env,
-  auth: AuthContext
+  auth: AuthContext,
+  defer: Defer = deferWith(undefined),
 ) {
   // The connector surface is deliberately narrower than the first-party one
   // (engram#467). OpenAI rejected v2.0.1 because the tool "request[s] input
@@ -210,9 +210,7 @@ export function registerAppendMessages(
         // No conversation_id → append to the org's default memory (find-or-create).
         conversationId =
           params.conversation_id ??
-          (await getOrCreateDefaultConversation(
-            ...(await orgDatabaseArgs(env, auth.organizationId)),
-          ));
+          (await defaultConversationFor(env, auth, defer));
 
         // appendMessages refuses a conversation this caller can't write to
         // (absent, another tenant's, another seat's private one — engram#264)
@@ -251,12 +249,13 @@ export function registerAppendMessages(
         }
       );
 
-      // Fire webhooks (non-blocking)
-      fireWebhooks(env.DB, auth.organizationId, "messages.appended", {
-        conversation_id: conversationId,
-        message_count: messages.length,
-        message_ids: messages.map((m) => m.id),
-      }).catch(() => {});
+      await emitWebhookEvent(
+        env,
+        auth,
+        "messages.appended",
+        { conversation_id: conversationId, message_count: messages.length, message_ids: messages.map((m) => m.id) },
+        defer,
+      );
 
       // Meters — monthly velocity (paid abuse guard) and lifetime storage
       // (the real gate), so clients can show progress and never surprise

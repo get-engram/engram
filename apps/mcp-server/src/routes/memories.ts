@@ -1,10 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { MAX_SEARCH_QUERY_CHARS } from "@getengram/shared";
-import {
-  appendMessages,
-  getOrCreateDefaultConversation,
-} from "../services/conversation.js";
+import { appendMessages } from "../services/conversation.js";
 import {
   checkAndTrackSearch,
   reserveAppend,
@@ -15,12 +12,12 @@ import {
   loadPrivacy,
   PRIVACY_BODIES_NOTICE,
   PRIVACY_CROSS_CONVERSATION_NOTICE, stripBodyFields } from "../services/privacy.js";
-import { fireWebhooks } from "../services/webhooks.js";
+import { defaultConversationFor, emitWebhookEvent } from "../services/webhooks.js";
+import { deferFor } from "../services/background.js";
 import { audit } from "../services/audit.js";
 import { denyUnlessScope } from "./guards.js";
 import { usageMeter, meterBar } from "../mcp/usage-messaging.js";
 import type { Env, AuthContext } from "../types.js";
-import { orgDatabaseArgs } from "../services/shards.js";
 
 type HonoEnv = { Bindings: Env; Variables: { auth: AuthContext } };
 
@@ -77,8 +74,7 @@ memories.post("/", async (c) => {
   let messages;
   try {
     conversationId =
-      conversation_id ??
-      (await getOrCreateDefaultConversation(...(await orgDatabaseArgs(c.env, auth.organizationId))));
+      conversation_id ?? (await defaultConversationFor(c.env, auth, deferFor(c)));
     // `auth` as the viewer: another seat's private conversation is refused
     // as not-found (engram#264).
     messages = await appendMessages(
@@ -101,11 +97,13 @@ memories.post("/", async (c) => {
     source: "dashboard",
   });
 
-  fireWebhooks(c.env.DB, auth.organizationId, "messages.appended", {
-    conversation_id: conversationId,
-    message_count: messages.length,
-    message_ids: messages.map((m) => m.id),
-  }).catch(() => {});
+  await emitWebhookEvent(
+    c.env,
+    auth,
+    "messages.appended",
+    { conversation_id: conversationId, message_count: messages.length, message_ids: messages.map((m) => m.id) },
+    deferFor(c),
+  );
 
   const storageMeter = usageMeter(storageCheck.used, storageCheck.limit);
 

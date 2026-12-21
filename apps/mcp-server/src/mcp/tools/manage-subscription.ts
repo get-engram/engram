@@ -2,14 +2,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { getOrganizationById } from "@getengram/db";
 import { TIER_LIMITS, PURCHASABLE_PLANS } from "@getengram/shared";
-import {
-  createOrGetCustomer,
-  createCheckoutSession,
-  createPortalSession,
-
-  resolvePlanPrice,
-} from "../../services/stripe.js";
-import { bindStripeCustomer, resolveCachedCustomer } from "../../services/stripe-customer.js";
+import { createPortalSession, resolvePlanPrice } from "../../services/stripe.js";
+import { checkoutForOrg } from "../../services/checkout.js";
+import { resolveCachedCustomer } from "../../services/stripe-customer.js";
 import { audit } from "../../services/audit.js";
 import { isSeatMember } from "../auth-kind.js";
 import type { Env, AuthContext } from "../../types.js";
@@ -61,42 +56,10 @@ export function registerManageSubscription(
       openWorldHint: true,
     },
     async (params) => {
-      const org = (await getOrganizationById(env.DB, auth.organizationId)) as {
-        id: string;
-        email: string | null;
-        tier: string;
-        stripe_customer_id: string | null;
-      } | null;
-
-      if (!org) {
-        return {
-          content: [{ type: "text" as const, text: JSON.stringify({ error: "Organization not found" }) }],
-          isError: true,
-        };
-      }
-
-      // --- STATUS ---
-      if (params.action === "status") {
-        const limits = TIER_LIMITS[auth.tier];
-        await audit(env.DB, auth.organizationId, auth.apiKeyId, "subscription.status", "organization", auth.organizationId);
-        return {
-          content: [{
-            type: "text" as const,
-            text: JSON.stringify({
-              tier: auth.tier,
-              messages_per_month: limits.messages_per_month,
-              seats: limits.seats,
-              webhooks: limits.webhooks,
-              upgrade_available: auth.tier === "free" || auth.tier === "pro",
-            }),
-          }],
-        };
-      }
-
       // Billing changes are the owner's alone (engram#441). "status" stays
       // open — a member seeing the plan's limits is not a billing act — but
       // the portal (payment method, invoices, cancel) and checkout are.
-      if (isSeatMember(auth)) {
+      if (params.action !== "status" && isSeatMember(auth)) {
         return {
           content: [{
             type: "text" as const,
@@ -109,8 +72,38 @@ export function registerManageSubscription(
         };
       }
 
-      // --- PORTAL ---
-      if (params.action === "portal") {
+      if (params.action !== "upgrade") {
+        const org = (await getOrganizationById(env.DB, auth.organizationId)) as {
+          id: string;
+          stripe_customer_id: string | null;
+        } | null;
+
+        if (!org) {
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify({ error: "Organization not found" }) }],
+            isError: true,
+          };
+        }
+
+        // --- STATUS ---
+        if (params.action === "status") {
+          const limits = TIER_LIMITS[auth.tier];
+          await audit(env.DB, auth.organizationId, auth.apiKeyId, "subscription.status", "organization", auth.organizationId);
+          return {
+            content: [{
+              type: "text" as const,
+              text: JSON.stringify({
+                tier: auth.tier,
+                messages_per_month: limits.messages_per_month,
+                seats: limits.seats,
+                webhooks: limits.webhooks,
+                upgrade_available: auth.tier === "free" || auth.tier === "pro",
+              }),
+            }],
+          };
+        }
+
+        // --- PORTAL ---
         // Only this org's own customer opens the portal (engram#443); a cached
         // id that is another org's, or gone, is unlinked and refused.
         const cached = await resolveCachedCustomer(env, org);
@@ -146,71 +139,6 @@ export function registerManageSubscription(
       }
 
       // --- UPGRADE ---
-      if (!org.email) {
-        return {
-          content: [{
-            type: "text" as const,
-            text: JSON.stringify({
-              error: "missing_email",
-              message: "Your organization has no email on file. Link an email first before upgrading.",
-            }),
-          }],
-          isError: true,
-        };
-      }
-
-      // The cached customer must still exist AND be this org's own
-      // (engram#443); anything else is unlinked and replaced.
-      const cached = await resolveCachedCustomer(env, org);
-      let customerId: string | null = cached.ok ? cached.customerId : null;
-
-      if (!customerId) {
-        const customer = await createOrGetCustomer(env.STRIPE_SECRET_KEY, org.email, org.id);
-        customerId = customer.id;
-        // Refused when another org already holds this customer (engram#536).
-        if ((await bindStripeCustomer(env.DB, org.id, customerId)) === "conflict") {
-          return {
-            content: [{
-              type: "text" as const,
-              text: JSON.stringify({
-                error: "stripe_customer_conflict",
-                message:
-                  "This billing identity is already attached to another organization. Contact support.",
-              }),
-            }],
-            isError: true,
-          };
-        }
-      }
-
-      // If already subscribed, redirect to portal instead
-      const subsRes = await fetch(
-        `https://api.stripe.com/v1/subscriptions?customer=${encodeURIComponent(customerId)}&status=active&limit=1`,
-        { headers: { Authorization: `Bearer ${env.STRIPE_SECRET_KEY}` } },
-      );
-      if (subsRes.ok) {
-        const subs = (await subsRes.json()) as { data: unknown[] };
-        if (subs.data.length > 0) {
-          const portal = await createPortalSession(env.STRIPE_SECRET_KEY, {
-            customerId,
-            returnUrl: `${env.APP_URL}/dashboard`,
-          });
-
-          await audit(env.DB, auth.organizationId, auth.apiKeyId, "subscription.upgrade_redirect", "organization", auth.organizationId);
-
-          return {
-            content: [{
-              type: "text" as const,
-              text: JSON.stringify({
-                url: portal.url,
-                already_subscribed: true,
-                message: "You already have an active subscription. Open this link to change your plan or manage billing.",
-              }),
-            }],
-          };
-        }
-      }
-
       const plan = params.plan === "team" ? "team" : "pro";
 
       // Same resolver the REST checkout uses. These two paths had drifted:
@@ -234,16 +162,37 @@ export function registerManageSubscription(
 
       const quantity = Math.max(minSeats, params.quantity ?? minSeats);
 
-      const session = await createCheckoutSession(env.STRIPE_SECRET_KEY, {
-        customerId,
+      const outcome = await checkoutForOrg(env, auth.organizationId, {
         priceId,
         quantity,
         adjustableQuantity: plan === "team",
         minQuantity: plan === "team" ? minSeats : undefined,
         successUrl: `${env.APP_URL}/upgrade/success?session_id={CHECKOUT_SESSION_ID}`,
         cancelUrl: `${env.APP_URL}/pricing?upgrade=cancelled`,
-        organizationId: org.id,
       });
+      if (outcome.kind === "error") {
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(outcome.body) }],
+          isError: true,
+        };
+      }
+      if (outcome.kind === "already_subscribed") {
+        const portal = await createPortalSession(env.STRIPE_SECRET_KEY, {
+          customerId: outcome.customerId,
+          returnUrl: `${env.APP_URL}/dashboard`,
+        });
+        await audit(env.DB, auth.organizationId, auth.apiKeyId, "subscription.upgrade_redirect", "organization", auth.organizationId);
+        return {
+          content: [{
+            type: "text" as const,
+            text: JSON.stringify({
+              url: portal.url,
+              already_subscribed: true,
+              message: "You already have a subscription. Open this link to update your card or manage your plan.",
+            }),
+          }],
+        };
+      }
 
       await audit(env.DB, auth.organizationId, auth.apiKeyId, "subscription.checkout", "organization", auth.organizationId, { plan });
 
@@ -251,7 +200,7 @@ export function registerManageSubscription(
         content: [{
           type: "text" as const,
           text: JSON.stringify({
-            url: session.url,
+            url: outcome.url,
             plan,
             // Quote the real amount from the resolved price rather than a
             // hardcoded number that nothing updates when pricing changes.

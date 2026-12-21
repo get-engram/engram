@@ -164,7 +164,10 @@ describe("POST /api/billing/checkout", () => {
     env = createBillingEnv(db);
     auth = { organizationId: "org_test", apiKeyId: "key_test", tier: "free", scopes: ["read", "write", "search", "delete"] };
     await insertOrganizationWithEmail(db, "org_test", "Test Org", "test@example.com");
+    // Check subscriptions locally. A Stripe outage must prevent checkout.
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [] })));
   });
+  afterEach(() => vi.unstubAllGlobals());
 
   it("creates a checkout session for pro plan", async () => {
     const app = createAuthedApp(env, auth);
@@ -931,6 +934,7 @@ describe("cached Stripe customer ownership (engram#443)", () => {
     );
     log = tapStatements(db);
     vi.mocked(getCustomer).mockClear();
+    vi.mocked(createCheckoutSession).mockClear();
     vi.mocked(createPortalSession).mockClear();
     vi.mocked(createOrGetCustomer).mockClear();
     // The raw subscription lookups in checkout/upgrade must not reach the network.
@@ -1035,6 +1039,45 @@ describe("cached Stripe customer ownership (engram#443)", () => {
     if (!handler) throw new Error("tool not registered");
     return handler;
   }
+
+  it.each(["active", "trialing", "past_due", "unpaid"])(
+    "both upgrade paths send %s subscribers to the portal without a second checkout (#834)",
+    async (status) => {
+      vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+        const url = new URL(input);
+        const match = url.searchParams.get("status") === status && url.searchParams.get("customer") === "cus_cached";
+        return Response.json({ data: match ? [{ id: "sub_existing" }] : [] });
+      }));
+      const expected = { already_subscribed: true, url: "https://billing.stripe.com/session/bps_test_session" };
+      const http = await checkout();
+      expect(http.status).toBe(200);
+      expect(await http.json()).toMatchObject(expected);
+      const mcp = await tool()({ action: "upgrade", plan: "pro" });
+      expect(mcp.isError).toBeFalsy();
+      expect(JSON.parse(mcp.content[0].text)).toMatchObject(expected);
+      expect(createPortalSession).toHaveBeenCalledTimes(2);
+      expect(createCheckoutSession).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["rate limited", () => Response.json({ data: [] }, { status: 429 })],
+    ["unavailable", () => Response.json({ error: {} }, { status: 503 })],
+    ["malformed", () => Response.json({ data: {} })],
+    ["unreachable", () => Promise.reject(new Error("network failure"))],
+  ] as const)("neither path starts checkout when a subscription check is %s", async (_, fail) => {
+    vi.stubGlobal("fetch", vi.fn(async (input: string) =>
+      new URL(input).searchParams.get("status") === "past_due" ? fail() : Response.json({ data: [] }),
+    ));
+    const http = await checkout();
+    expect(http.status).toBe(503);
+    expect(await http.json()).toMatchObject({ error: "subscription_check_failed" });
+    const mcp = await tool()({ action: "upgrade", plan: "pro" });
+    expect(mcp.isError).toBe(true);
+    expect(JSON.parse(mcp.content[0].text)).toMatchObject({ error: "subscription_check_failed" });
+    expect(createPortalSession).not.toHaveBeenCalled();
+    expect(createCheckoutSession).not.toHaveBeenCalled();
+  });
 
   it("manage_subscription portal: a foreign customer is unlinked and refused", async () => {
     vi.mocked(getCustomer).mockResolvedValueOnce(customerOf("cus_cached", "org_victim"));

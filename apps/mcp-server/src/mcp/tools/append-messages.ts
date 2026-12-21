@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
-  appendMessages,
+  appendMessagesWithContext,
   type VaultEntryInput,
 } from "../../services/conversation.js";
 import { isExternalOAuthClient } from "../auth-kind.js";
@@ -138,7 +138,7 @@ export function registerAppendMessages(
           .describe("Lifetime memory storage for the org (capped tiers only) — memory never expires; it fills up"),
         tip: z.string().optional(),
         notice: z.string().optional().describe("Heads-up shown when approaching the plan limit"),
-        milestone: z.string().optional().describe("One-time notice when lifetime storage crosses a threshold"),
+        milestone: z.string().optional().describe("One-time notice of the highest storage milestone reached"),
         storage_notice: z.string().optional().describe("Heads-up shown when memory storage is nearly full"),
       },
       annotations: {
@@ -205,17 +205,17 @@ export function registerAppendMessages(
       const { storage: storageCheck, messages: tierCheck } = reserved;
 
       let conversationId: string;
-      let messages;
+      let saved;
       try {
         // No conversation_id → append to the org's default memory (find-or-create).
         conversationId =
           params.conversation_id ??
           (await defaultConversationFor(env, auth, defer));
 
-        // appendMessages refuses a conversation this caller can't write to
+        // The append refuses a conversation this caller can't write to
         // (absent, another tenant's, another seat's private one — engram#264)
         // as not-found, before anything is stored.
-        messages = await appendMessages(
+        saved = await appendMessagesWithContext(
           env,
           auth.organizationId,
           conversationId,
@@ -229,13 +229,14 @@ export function registerAppendMessages(
           auth,
         );
       } catch (err) {
-        // Nothing was stored (appendMessages throws only before it commits),
+        // Nothing was stored (the append throws only before it commits),
         // so every charge goes back: a refused or failed append costs nothing,
         // and a client that retries one can't drain the budgets (engram#591).
         await releaseAppendCharges(env.DB, auth.organizationId, reserved.charges);
         throw err;
       }
 
+      const { messages, conversationMetadata } = saved;
       await audit(
         env.DB,
         auth.organizationId,
@@ -281,9 +282,11 @@ export function registerAppendMessages(
       const tip =
         firstSaveCelebration(auth, usedBefore) ??
         newUserAppendTip(auth, storageCheck.used ?? tierCheck.used);
-      // One-time storage milestones (engram#256) — ambient proof the
-      // memory is growing; fires once per threshold per org.
-      const milestone = await checkMilestone(env, auth.organizationId, storageCheck.used);
+      // The daemon uses an API key and discards notices (#870). An OAuth
+      // app can save to the same conversation and should still see them.
+      const milestone = await checkMilestone(
+        env, auth.organizationId, storageCheck.used, connector ? undefined : conversationMetadata,
+      );
       const payload = {
         conversation_id: conversationId,
         appended: messages.length,

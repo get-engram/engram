@@ -285,14 +285,14 @@ function importMoved(): HTTPException {
  * another seat's private conversation is answered exactly like a missing
  * one. Every append surface passes it.
  */
-export const appendMessages = trackOrgWriter(async function appendMessages(
+export const appendMessagesWithContext = trackOrgWriter(async function appendMessagesWithContext(
   env: Env,
   organizationId: string,
   conversationId: string,
   messageInputs: MessageInput[],
   vaultEntries?: VaultEntryInput[],
   viewer?: AuthContext,
-): Promise<Message[]> {
+): Promise<{ messages: Message[]; conversationMetadata: unknown }> {
   const orgDb = await dbFor(env, organizationId);
   assertWritesEnabled(env);
 
@@ -514,8 +514,14 @@ export const appendMessages = trackOrgWriter(async function appendMessages(
     );
   }
 
-  return messages;
+  // The MCP tool uses the conversation's capture marker for milestones.
+  // Reuse the authorized row above, including when it lives on a shard.
+  return { messages, conversationMetadata: conv.metadata };
 });
+
+export async function appendMessages(...args: Parameters<typeof appendMessagesWithContext>): Promise<Message[]> {
+  return (await appendMessagesWithContext(...args)).messages;
+}
 
 export async function getConversation(
   env: Env,

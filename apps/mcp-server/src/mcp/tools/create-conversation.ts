@@ -3,7 +3,8 @@ import { z } from "zod";
 import { createConversationDedup } from "../../services/conversation.js";
 import { getOrgConversationCount } from "@getengram/db";
 import { checkConversationLimit } from "../../services/tier.js";
-import { fireWebhooks } from "../../services/webhooks.js";
+import { emitWebhookEvent } from "../../services/webhooks.js";
+import { deferWith, type Defer } from "../../services/background.js";
 import { audit } from "../../services/audit.js";
 import { isExternalOAuthClient } from "../auth-kind.js";
 import { credentialError, hasCredentialInNote } from "../connector-credentials.js";
@@ -15,7 +16,8 @@ import { orgDatabases } from "../../services/shards.js";
 export function registerCreateConversation(
   server: McpServer,
   env: Env,
-  auth: AuthContext
+  auth: AuthContext,
+  defer: Defer = deferWith(undefined),
 ) {
   server.registerTool(
     "create_conversation",
@@ -104,11 +106,14 @@ export function registerCreateConversation(
 
       if (!created.existing) {
         await audit(env.DB, auth.organizationId, auth.apiKeyId, "conversation.create", "conversation", id);
-        // Fire webhooks (non-blocking)
-        fireWebhooks(env.DB, auth.organizationId, "conversation.created", {
-          conversation_id: id,
-          title: params.title ?? null,
-        }).catch(() => {});
+        await emitWebhookEvent(
+          env,
+          auth,
+          "conversation.created",
+          { conversation_id: id, title: params.title ?? null },
+          defer,
+          { visibility: params.visibility ?? "shared" },
+        );
       }
 
       // `existing` lets importers skip conversations already imported

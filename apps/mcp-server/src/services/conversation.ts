@@ -152,11 +152,28 @@ export async function getOrCreateDefaultConversation(
   organizationId: string,
   main: D1Database = db,
 ): Promise<string> {
+  return (await findOrCreateDefaultConversation(db, organizationId, main)).id;
+}
+
+/** The default memory conversation's title. */
+export const DEFAULT_CONVERSATION_TITLE = "Memory";
+
+/**
+ * getOrCreateDefaultConversation, also saying whether this call created it:
+ * creating it is a conversation.created webhook event like any other
+ * (engram#895).
+ */
+export async function findOrCreateDefaultConversation(
+  db: D1Database,
+  organizationId: string,
+  main: D1Database = db,
+): Promise<{ id: string; created: boolean }> {
   const existing = await getDefaultConversationId(db, organizationId);
-  if (existing?.id) return existing.id;
-  return createConversation(
-    db, organizationId, "Memory", undefined, [DEFAULT_CONVERSATION_TAG], undefined, undefined, main,
+  if (existing?.id) return { id: existing.id, created: false };
+  const id = await createConversation(
+    db, organizationId, DEFAULT_CONVERSATION_TITLE, undefined, [DEFAULT_CONVERSATION_TAG], undefined, undefined, main,
   );
+  return { id, created: true };
 }
 
 export interface VaultEntryInput {

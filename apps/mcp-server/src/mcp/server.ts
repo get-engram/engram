@@ -18,6 +18,7 @@ import { isExternalOAuthClient } from "./auth-kind.js";
 import { guardToolErrors } from "./tool-guard.js";
 import { MAX_MESSAGES_PER_APPEND } from "@getengram/shared";
 import type { Env, AuthContext } from "../types.js";
+import { deferWith, type Defer } from "../services/background.js";
 
 // Surfaced to clients in the MCP `initialize` response. Directory policy
 // (both Anthropic's and OpenAI's reviewers, Sept 2026): instructions and tool
@@ -65,7 +66,12 @@ The vault tools (vault_set / vault_get / vault_list / resolve_vault) handle encr
 // call with InvalidParams, so an oversized payload never reaches a handler.
 export const MAX_TOOL_INPUT_ELEMENTS = MAX_MESSAGES_PER_APPEND * 500;
 
-export function createMcpServer(env: Env, auth: AuthContext): McpServer {
+/**
+ * `defer` hands work that must outlive the response to the request's
+ * ctx.waitUntil (engram#895): the tools that write send their webhook
+ * deliveries through it. Omitted (tests), the work runs unwatched.
+ */
+export function createMcpServer(env: Env, auth: AuthContext, defer: Defer = deferWith(undefined)): McpServer {
   const instructions =
     SERVER_INSTRUCTIONS +
     (isExternalOAuthClient(auth)
@@ -94,12 +100,12 @@ export function createMcpServer(env: Env, auth: AuthContext): McpServer {
 
   // Core memory tools — available to every client (incl. OAuth-connected
   // apps like ChatGPT).
-  registerCreateConversation(server, env, auth);
-  registerAppendMessages(server, env, auth);
+  registerCreateConversation(server, env, auth, defer);
+  registerAppendMessages(server, env, auth, defer);
   registerSearch(server, env, auth);
   registerGetConversation(server, env, auth);
   registerListConversations(server, env, auth);
-  registerDeleteConversation(server, env, auth);
+  registerDeleteConversation(server, env, auth, defer);
   registerMemoryStatus(server, env, auth);
   registerWhoami(server, env, auth);
 

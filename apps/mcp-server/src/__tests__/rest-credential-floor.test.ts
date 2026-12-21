@@ -200,9 +200,12 @@ describe("/api/webhooks", () => {
     expect(w.writes()).toEqual([]);
   });
 
-  it("a read-only key can list but not change them", async () => {
+  it("a read-only key can neither list nor change them", async () => {
     const w = world();
-    expect((await as(READ_ONLY, w)("/api/webhooks")).status).toBe(200);
+    // Listing needs write too (engram#895): it shows each endpoint's URL, and
+    // a chat or automation hook's URL is itself the credential that posts
+    // into it.
+    await refusedForScope(await as(READ_ONLY, w)("/api/webhooks"), "write");
     await refusedForScope(
       await as(READ_ONLY, w)(
         "/api/webhooks",

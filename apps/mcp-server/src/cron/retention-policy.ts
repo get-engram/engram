@@ -1,5 +1,6 @@
 import { deleteConversation } from "../services/conversation.js";
 import { audit } from "../services/audit.js";
+import { emitWebhookEvent } from "../services/webhooks.js";
 import type { Env } from "../types.js";
 import { dbFor } from "../services/shards.js";
 
@@ -19,9 +20,9 @@ const MAX_DELETES_PER_ORG = 50;
  */
 export async function enforceRetentionPolicies(env: Env): Promise<number> {
   const orgs = await env.DB.prepare(
-    `SELECT id, retention_policy_days FROM organizations
+    `SELECT id, tier, retention_policy_days FROM organizations
      WHERE retention_policy_days IS NOT NULL AND deleted_at IS NULL`,
-  ).all<{ id: string; retention_policy_days: number }>();
+  ).all<{ id: string; tier: string; retention_policy_days: number }>();
 
   let deleted = 0;
   for (const org of orgs.results ?? []) {
@@ -29,14 +30,14 @@ export async function enforceRetentionPolicies(env: Env): Promise<number> {
     if (!Number.isInteger(days) || days < 7) continue; // defensive: never honor a foot-gun value
 
     const stale = await (await dbFor(env, org.id)).prepare(
-      `SELECT id FROM conversations
+      `SELECT id, visibility FROM conversations
        WHERE organization_id = ?
          AND updated_at < datetime('now', '-' || ? || ' days')
        ORDER BY updated_at ASC
        LIMIT ?`,
     )
       .bind(org.id, days, MAX_DELETES_PER_ORG)
-      .all<{ id: string }>();
+      .all<{ id: string; visibility: string | null }>();
 
     for (const conv of stale.results ?? []) {
       const ok = await deleteConversation(env, org.id, conv.id).catch(() => false);
@@ -51,6 +52,17 @@ export async function enforceRetentionPolicies(env: Env): Promise<number> {
           conv.id,
           { policy_days: days },
         ).catch(() => {});
+        // The organization's endpoints hear about it like any other delete,
+        // with the reason (engram#895). No Defer: the next two-minute sweep
+        // sends it, since a cron has no response to outlive.
+        await emitWebhookEvent(
+          env,
+          { organizationId: org.id, tier: org.tier },
+          "conversation.deleted",
+          { conversation_id: conv.id, reason: "retention_policy" },
+          undefined,
+          { visibility: conv.visibility },
+        );
       }
     }
   }

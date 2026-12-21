@@ -2,13 +2,16 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { deleteConversation } from "../../services/conversation.js";
 import { audit } from "../../services/audit.js";
+import { prepareWebhookEvent, queueWebhookEvent } from "../../services/webhooks.js";
+import { deferWith, type Defer } from "../../services/background.js";
 import { hasScope, scopeError } from "../scopes.js";
 import type { Env, AuthContext } from "../../types.js";
 
 export function registerDeleteConversation(
   server: McpServer,
   env: Env,
-  auth: AuthContext
+  auth: AuthContext,
+  defer: Defer = deferWith(undefined),
 ) {
   server.registerTool(
     "delete_conversation",
@@ -30,6 +33,11 @@ export function registerDeleteConversation(
     },
     async (params) => {
       if (!hasScope(auth, "delete")) return scopeError("delete");
+      // Decided while the conversation still exists: a private one sends
+      // nothing (engram#895).
+      const event = await prepareWebhookEvent(env, auth, "conversation.deleted", {
+        conversation_id: params.conversation_id,
+      });
       const deleted = await deleteConversation(
         env,
         auth.organizationId,
@@ -50,6 +58,7 @@ export function registerDeleteConversation(
       }
 
       await audit(env.DB, auth.organizationId, auth.apiKeyId, "conversation.delete", "conversation", params.conversation_id);
+      await queueWebhookEvent(env, event, defer);
 
       return {
         content: [

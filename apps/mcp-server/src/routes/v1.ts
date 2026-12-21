@@ -16,7 +16,6 @@ import {
   appendMessages,
   updateMessage,
   deleteMessage,
-  getOrCreateDefaultConversation,
 } from "../services/conversation.js";
 import {
   checkConversationLimit,
@@ -30,7 +29,8 @@ import {
   loadPrivacy,
   PRIVACY_BODIES_NOTICE,
   PRIVACY_CROSS_CONVERSATION_NOTICE, stripBodyFields } from "../services/privacy.js";
-import { fireWebhooks } from "../services/webhooks.js";
+import { defaultConversationFor, emitWebhookEvent, prepareWebhookEvent, queueWebhookEvent } from "../services/webhooks.js";
+import { deferFor } from "../services/background.js";
 import { audit } from "../services/audit.js";
 import { loadContent } from "../services/content-store.js";
 import { hasScope, type Scope } from "../mcp/scopes.js";
@@ -42,7 +42,7 @@ import {
 } from "@getengram/shared";
 import type { Env, AuthContext } from "../types.js";
 import type { Context } from "hono";
-import { dbFor, orgDatabaseArgs, orgDatabases } from "../services/shards.js";
+import { dbFor, orgDatabases } from "../services/shards.js";
 
 type HonoEnv = { Bindings: Env; Variables: { auth: AuthContext } };
 
@@ -128,10 +128,14 @@ v1.post("/conversations", async (c) => {
   await audit(c.env.DB, auth.organizationId, auth.apiKeyId, "conversation.create", "conversation", created.id, {
     source: "rest",
   });
-  fireWebhooks(c.env.DB, auth.organizationId, "conversation.created", {
-    conversation_id: created.id,
-    title: parsed.data.title ?? null,
-  }).catch(() => {});
+  await emitWebhookEvent(
+    c.env,
+    auth,
+    "conversation.created",
+    { conversation_id: created.id, title: parsed.data.title ?? null },
+    deferFor(c),
+    { visibility: parsed.data.visibility ?? "shared" },
+  );
 
   return c.json({ conversation_id: created.id }, 201);
 });
@@ -250,12 +254,16 @@ v1.delete("/conversations/:id", async (c) => {
   if (!hasScope(auth, "delete")) return scopeError(c, "delete");
 
   const conversationId = c.req.param("id");
+  // Decided while the conversation still exists: a private one sends nothing
+  // (engram#895).
+  const event = await prepareWebhookEvent(c.env, auth, "conversation.deleted", { conversation_id: conversationId });
   const deleted = await deleteConversation(c.env, auth.organizationId, conversationId, auth);
   if (!deleted) return c.json({ error: "conversation_not_found" }, 404);
 
   await audit(c.env.DB, auth.organizationId, auth.apiKeyId, "conversation.delete", "conversation", conversationId, {
     source: "rest",
   });
+  await queueWebhookEvent(c.env, event, deferFor(c));
   return c.json({ deleted: true });
 });
 
@@ -323,8 +331,7 @@ v1.post("/messages", async (c) => {
   let messages;
   try {
     conversationId =
-      parsed.data.conversation_id ??
-      (await getOrCreateDefaultConversation(...(await orgDatabaseArgs(c.env, auth.organizationId))));
+      parsed.data.conversation_id ?? (await defaultConversationFor(c.env, auth, deferFor(c)));
     // `auth` as the viewer: another seat's private conversation is refused
     // as not-found here too, as on the MCP tool (engram#264).
     messages = await appendMessages(
@@ -349,11 +356,13 @@ v1.post("/messages", async (c) => {
     count: messages.length,
     source: "rest",
   });
-  fireWebhooks(c.env.DB, auth.organizationId, "messages.appended", {
-    conversation_id: conversationId,
-    message_count: messages.length,
-    message_ids: messages.map((m) => m.id),
-  }).catch(() => {});
+  await emitWebhookEvent(
+    c.env,
+    auth,
+    "messages.appended",
+    { conversation_id: conversationId, message_count: messages.length, message_ids: messages.map((m) => m.id) },
+    deferFor(c),
+  );
 
   const meter = usageMeter(tierCheck.used, tierCheck.limit);
   const storageMeter = usageMeter(storageCheck.used, storageCheck.limit);
@@ -426,10 +435,13 @@ v1.patch("/conversations/:id/messages/:messageId", async (c) => {
   await audit(c.env.DB, auth.organizationId, auth.apiKeyId, "message.update", "message", messageId, {
     conversation_id: conversationId,
   });
-  fireWebhooks(c.env.DB, auth.organizationId, "message.updated", {
-    conversation_id: conversationId,
-    message_id: messageId,
-  });
+  await emitWebhookEvent(
+    c.env,
+    auth,
+    "message.updated",
+    { conversation_id: conversationId, message_id: messageId },
+    deferFor(c),
+  );
 
   return c.json({
     updated: true,
@@ -547,10 +559,13 @@ v1.delete("/conversations/:id/messages/:messageId", async (c) => {
   await audit(c.env.DB, auth.organizationId, auth.apiKeyId, "message.delete", "message", messageId, {
     conversation_id: conversationId,
   });
-  fireWebhooks(c.env.DB, auth.organizationId, "message.deleted", {
-    conversation_id: conversationId,
-    message_id: messageId,
-  });
+  await emitWebhookEvent(
+    c.env,
+    auth,
+    "message.deleted",
+    { conversation_id: conversationId, message_id: messageId },
+    deferFor(c),
+  );
 
   return c.json({ deleted: true, message_id: messageId });
 });

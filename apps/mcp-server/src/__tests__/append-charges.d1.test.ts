@@ -224,6 +224,46 @@ describe("an append that stores nothing costs nothing (engram#591), against real
     });
   });
 
+  it("leaves the highest storage milestone for the next connected app save after auto-capture (#870)", async () => {
+    const org = await newOrg();
+    const env = makeEnv();
+    const captured = "conv_daemon";
+    await insertConversation(db, captured, org, "Session", "codex", ["codex", "auto-capture"], {
+      capturedBy: "engram-daemon",
+    });
+    // Auto-capture already passed 100. This batch reaches 1,000.
+    await db.prepare("UPDATE organizations SET messages_stored_total = 999 WHERE id = ?").bind(org).run();
+    const announced = () => db.prepare("SELECT milestone_announced FROM organizations WHERE id = ?")
+      .bind(org).first<number>("milestone_announced");
+    const daemon = appendTool(env, authFor(org));
+    const app = appendTool(env, { ...authFor(org), apiKeyId: "oauth:connected" });
+
+    const saved = await daemon.call({ conversation_id: captured, messages: msgs(1) });
+    const body = JSON.parse(saved.content[0].text);
+    expect(body).toMatchObject({ appended: 1, storage: { used: 1_000 } });
+    expect(body).not.toHaveProperty("milestone");
+    expect(await announced()).toBe(0);
+
+    // Even a save to that very conversation is visible when it comes from
+    // a connected app. The notice is then spent for the whole account.
+    const first = await app.call({ conversation_id: captured, messages: msgs(1) });
+    expect(JSON.parse(first.content[0].text).milestone).toContain("1,000");
+    expect(await announced()).toBe(1_000);
+    const again = await app.call({ messages: msgs(1) });
+    expect(again.isError).not.toBe(true);
+    expect(JSON.parse(again.content[0].text)).not.toHaveProperty("milestone");
+    expect(await announced()).toBe(1_000);
+  });
+
+  it("still announces a milestone to an API-key client saving to an ordinary conversation", async () => {
+    const org = await newOrg();
+    const conv = await newConversation(org);
+    await db.prepare("UPDATE organizations SET messages_stored_total = 99 WHERE id = ?").bind(org).run();
+    const { call } = appendTool(makeEnv(), authFor(org));
+    const saved = await call({ conversation_id: conv, messages: msgs(1) });
+    expect(JSON.parse(saved.content[0].text).milestone).toContain("100");
+  });
+
   // ── Refused by appendMessages: nothing stored, nothing kept ─────────────
 
   it("MCP: an append to a conversation that does not exist is refused as conversation_not_found and refunds every charge", async () => {

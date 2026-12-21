@@ -7,18 +7,18 @@ import type { Env } from "../types.js";
 const THRESHOLDS = [100, 1_000, 10_000, 100_000, 1_000_000] as const;
 
 function milestoneMessage(threshold: number): string {
-  return `Milestone: your Engram memory just passed ${threshold.toLocaleString("en-US")} messages — all of it permanent and searchable from every AI you've connected.`;
+  return `Your Engram memory now holds at least ${threshold.toLocaleString("en-US")} messages.`;
 }
 
 /**
- * Returns a one-time milestone notice when this append pushed lifetime
- * storage across a threshold, else undefined. Best-effort: any DB
- * hiccup just skips the notice (never the append).
+ * Announce the highest threshold reached, even if it was crossed during
+ * background capture. A missed notice must never fail the append.
  */
 export async function checkMilestone(
   env: Env,
   organizationId: string,
   storedTotal: number | undefined,
+  apiKeyConversationMetadata?: unknown,
 ): Promise<string | undefined> {
   if (typeof storedTotal !== "number" || storedTotal < THRESHOLDS[0]) return undefined;
 
@@ -26,6 +26,12 @@ export async function checkMilestone(
   if (!crossed) return undefined;
 
   try {
+    // Syncer marks the conversation at creation, not individual messages.
+    if (
+      typeof apiKeyConversationMetadata === "string" &&
+      JSON.parse(apiKeyConversationMetadata)?.capturedBy === "engram-daemon"
+    ) return undefined;
+
     // Atomic claim: only one concurrent append wins the announcement.
     const updated = await env.DB.prepare(
       `UPDATE organizations SET milestone_announced = ?

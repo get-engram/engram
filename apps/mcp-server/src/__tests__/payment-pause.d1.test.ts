@@ -110,10 +110,12 @@ describe("payment pause (engram#831), against real SQLite", () => {
     const INVOICE_PAGE = "https://invoice.stripe.com/i/acct_test/test_p";
     let env: Env;
     let emails: Array<Record<string, unknown>>;
+    let subscriptionStatus: string;
     let invoice: Record<string, unknown>;
 
     beforeEach(() => {
       env = { ...createMockEnv(db), APP_URL: "https://app.example.com", ADMIN_SECRET: "admin_test" } as unknown as Env;
+      subscriptionStatus = "past_due";
       emails = [];
       invoice = {
         id: "in_p",
@@ -142,7 +144,7 @@ describe("payment pause (engram#831), against real SQLite", () => {
             data: [
               {
                 id: "sub_p",
-                status: "past_due",
+                status: subscriptionStatus,
                 latest_invoice: "in_p",
                 items: { data: [{ quantity: 3, price: { id: "price_team" } }] },
                 cancel_at_period_end: false,
@@ -158,6 +160,21 @@ describe("payment pause (engram#831), against real SQLite", () => {
 
     const sync = () =>
       syncOrganizationFromStripe(env, { id: "org_p", tier: "team", stripe_customer_id: "cus_p", grace_ends_at: null });
+
+    it.each(["canceled", "unpaid"])("clears stale pause data after recovery ends (%s)", async status => {
+      await sync();
+      expect((await org())?.payment_paused_tier).toBe("team");
+      // Simulate a previous downgrade that left the dashboard stuck in recovery.
+      await set("stripe_subscription_id = NULL, churned_at = '2026-11-01 00:00:00'");
+      subscriptionStatus = status;
+      await sync();
+      const row = await db.prepare("SELECT * FROM organizations WHERE id = 'org_p'").first();
+      expect(row).toMatchObject({
+        tier: "free", stripe_subscription_id: null, payment_paused_tier: null,
+        payment_paused_at: null, payment_pause_notified_at: null, churned_at: "2026-11-01 00:00:00",
+      });
+      expect(emails).toHaveLength(1);
+    });
 
     it("pauses the plan and sends the paused email once, however many ticks run", async () => {
       await sync();

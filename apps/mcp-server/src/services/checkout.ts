@@ -1,21 +1,20 @@
 import { getOrganizationById } from "@getengram/db";
-import { createCheckoutSession, createOrGetCustomer } from "./stripe.js";
+import { createCheckoutSession, createOrGetCustomer, stripeFetch } from "./stripe.js";
 import { bindStripeCustomer, resolveCachedCustomer } from "./stripe-customer.js";
 import type { Env } from "../types.js";
 
 /** What starting a checkout for an org came to. */
 export type CheckoutOutcome =
-  | { kind: "error"; status: 400 | 404 | 409; body: { error: string; message?: string } }
+  | { kind: "error"; status: 400 | 404 | 409 | 503; body: { error: string; message?: string } }
   /** The customer already holds a live subscription; no session was created. */
   | { kind: "already_subscribed"; customerId: string }
   | { kind: "session"; url: string; sessionId: string };
 
 /**
  * Start a Stripe Checkout for an org: its Stripe customer, the
- * one-subscription guard, then the session. Shared by the signed-in
- * checkout (POST /api/billing/checkout) and the emailed offer link
- * (POST /offers/black-friday/checkout), so the customer checks of
- * engram#443 and engram#536 cannot be skipped by either.
+ * one-subscription guard, then the session. HTTP checkouts and the
+ * manage_subscription tool must both check the customer's ownership
+ * (#443, #536) and any existing subscription (#834).
  *
  * The caller decides who may ask and at what price; nothing here trusts a
  * request body.
@@ -75,21 +74,26 @@ export async function checkoutForOrg(
     }
   }
 
-  // One subscription per customer. Without the trialing check, a user who
-  // starts a free trial and comes back the next day would bypass this guard
-  // and create a duplicate. A past_due or unpaid one counts too (engram#834):
-  // its plan is paused, so the dashboard offers an upgrade, and a second
-  // subscription would be charged while Stripe keeps retrying the first.
-  // The portal is where its card is updated.
-  for (const status of ["active", "trialing", "past_due", "unpaid"] as const) {
-    const subsRes = await fetch(
-      `https://api.stripe.com/v1/subscriptions?customer=${encodeURIComponent(customerId)}&status=${status}&limit=1`,
-      { headers: { Authorization: `Bearer ${env.STRIPE_SECRET_KEY}` } },
-    );
-    if (subsRes.ok) {
-      const subs = (await subsRes.json()) as { data: unknown[] };
+  // A paused plan can appear Free while Stripe still has a subscription
+  // (#834). Only a confirmed empty result for every status permits checkout.
+  try {
+    for (const status of ["active", "trialing", "past_due", "unpaid"]) {
+      const subs = await stripeFetch<{ data: unknown[] }>(
+        env.STRIPE_SECRET_KEY,
+        `/subscriptions?customer=${encodeURIComponent(customerId)}&status=${status}&limit=1`,
+      );
+      if (!Array.isArray(subs.data)) throw new Error("Invalid Stripe subscription list");
       if (subs.data.length > 0) return { kind: "already_subscribed", customerId };
     }
+  } catch {
+    return {
+      kind: "error",
+      status: 503,
+      body: {
+        error: "subscription_check_failed",
+        message: "We couldn't verify your current subscription. Please try again in a moment.",
+      },
+    };
   }
 
   const session = await createCheckoutSession(env.STRIPE_SECRET_KEY, {

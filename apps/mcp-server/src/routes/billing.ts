@@ -38,13 +38,13 @@ const BILLING_OWNER_ONLY = "Only the organization owner can manage billing.";
 
 /**
  * Stamp churned_at when a PAYING org loses its subscription (migration
- * 0030). Guarded on tier so free orgs bouncing through cancel events don't
+ * 0030). A paused plan already reads Free. Other Free accounts don't
  * get marked; the flag clears again if they later resubscribe.
  */
 async function markChurned(db: Env["DB"], orgId: string): Promise<void> {
   await db
     .prepare(
-      "UPDATE organizations SET churned_at = datetime('now'), cancel_at_period_end = 0 WHERE id = ? AND tier != 'free'",
+      "UPDATE organizations SET churned_at = datetime('now'), cancel_at_period_end = 0 WHERE id = ? AND (tier != 'free' OR payment_paused_tier IS NOT NULL)",
     )
     .bind(orgId)
     .run();
@@ -79,7 +79,13 @@ async function churnIfCurrentSub(
     return false;
   }
   await markChurned(db, orgId);
-  await setOrganizationTier(db, orgId, "free", null, 1);
+  // Remove the recovery banner with the subscription. Leaving a pause on a
+  // canceled account hides the upgrade button even after Stripe stops retrying.
+  await db.prepare(
+    `UPDATE organizations SET tier = ?, stripe_subscription_id = ?, seat_limit = ?,
+       payment_paused_tier = ?, payment_paused_at = ?, payment_pause_notified_at = ?
+     WHERE id = ?`,
+  ).bind("free", null, 1, null, null, null, orgId).run();
   return true;
 }
 

@@ -221,7 +221,8 @@ export async function syncOrganizationFromStripe(
     `UPDATE organizations SET
        churned_at = COALESCE(churned_at, COALESCE(?, datetime('now'))),
        cancel_at_period_end = 0,
-       tier = 'free', stripe_subscription_id = NULL, seat_limit = 1
+       tier = 'free', stripe_subscription_id = NULL, seat_limit = 1,
+       payment_paused_tier = NULL, payment_paused_at = NULL, payment_pause_notified_at = NULL
      WHERE id = ?`,
   )
     .bind(churnedAt, org.id)

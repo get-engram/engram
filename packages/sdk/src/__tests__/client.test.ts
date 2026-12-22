@@ -207,6 +207,19 @@ describe("Engram SDK", () => {
       await expect(engram.vault.environment({ TOKEN: "TOKEN" })).rejects.toMatchObject({ code: "vault_binding" });
     });
 
+    it("answers for a name longer than any stored one without a request: get null, delete false", async () => {
+      const long = "N".repeat(256);
+      expect(await engram.vault.get(long)).toBeNull();
+      expect(await engram.vault.delete(long)).toBe(false);
+      expect(mockFetch).not.toHaveBeenCalled();
+
+      // 255 is a name a secret can have: asked as before.
+      const name = "N".repeat(255);
+      mockFetch.mockResolvedValueOnce(sseResponse({ deleted: true, name }));
+      expect(await engram.vault.delete(name)).toBe(true);
+      expect(JSON.parse(mockFetch.mock.calls[0][1].body).params).toEqual({ name: "vault_delete", arguments: { name } });
+    });
+
     it.each([{}, { stored: false }, { stored: true, name: "OTHER" }])(
       "requires confirmation for the requested name",
       async (receipt) => {

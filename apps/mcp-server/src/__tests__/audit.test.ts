@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { MAX_SEARCH_QUERY_CHARS } from "@getengram/shared";
-import { audit, AUDIT_STRING_MAX, clipAuditString } from "../services/audit.js";
+import { audit, AUDIT_STRING_MAX, AUDIT_VALUE_JSON_MAX, clipAuditString } from "../services/audit.js";
 import { createMcpServer } from "../mcp/server.js";
 import { createMockEnv } from "./helpers.js";
 import type { AuthContext, Env } from "../types.js";
@@ -119,6 +119,62 @@ describe("what an audit row keeps", () => {
       found: false,
       seat_id: null,
     });
+  });
+
+  it("bounds arrays and objects too: one over AUDIT_VALUE_JSON_MAX as JSON becomes a note of its type and size", async () => {
+    expect(AUDIT_VALUE_JSON_MAX).toBe(32_768);
+    const { db, rows } = recordingDb();
+    // What POST /api/keys took as a key name: about 1.9 MB as JSON.
+    const bytes = new Array(950_000).fill(0);
+    const wide = Object.fromEntries(Array.from({ length: 5_000 }, (_, i) => [`k${i}`, i]));
+    // As many generated chunk ids as one reindex window can keep.
+    const kept = Array.from({ length: 520 }, (_, i) => `chk_conv_${"x".repeat(16)}_${i}_${i}_0`);
+    expect(JSON.stringify(kept).length).toBeLessThan(AUDIT_VALUE_JSON_MAX);
+
+    await audit(db, "org_1", "key_1", "key.create", "api_key", "key_2", {
+      name: bytes,
+      settings: wide,
+      kept_chunks: kept,
+      scopes: ["read"],
+    });
+    expect(rows[0].metadata).toEqual({
+      name: { clipped: true, type: "array", chars: JSON.stringify(bytes).length },
+      settings: { clipped: true, type: "object", chars: JSON.stringify(wide).length },
+      kept_chunks: kept,
+      scopes: ["read"],
+    });
+    expect(JSON.stringify(rows[0].metadata).length).toBeLessThan(AUDIT_VALUE_JSON_MAX);
+  });
+
+  it("keeps an array whose JSON is exactly AUDIT_VALUE_JSON_MAX, and notes one a character longer", async () => {
+    const { db, rows } = recordingDb();
+    const at = ["a".repeat(AUDIT_VALUE_JSON_MAX - 4)];
+    const over = ["a".repeat(AUDIT_VALUE_JSON_MAX - 3)];
+    expect(JSON.stringify(at)).toHaveLength(AUDIT_VALUE_JSON_MAX);
+    await audit(db, "org_1", null, "search", undefined, undefined, { at, over });
+    expect(rows[0].metadata).toEqual({ at, over: { clipped: true, type: "array", chars: AUDIT_VALUE_JSON_MAX + 1 } });
+  });
+
+  it("never throws on a value JSON can't write, and notes it", async () => {
+    const { db, rows } = recordingDb();
+    const loop: Record<string, unknown> = {};
+    loop.self = loop;
+    await expect(
+      audit(db, "org_1", null, "search", undefined, undefined, { loop, big: [10n] }),
+    ).resolves.toBeUndefined();
+    expect(rows[0].metadata).toEqual({
+      loop: { clipped: true, type: "object", chars: null },
+      big: { clipped: true, type: "array", chars: null },
+    });
+  });
+
+  it("stores a resource_id that isn't a string as bounded text, never as a blob", async () => {
+    const { db, rows } = recordingDb();
+    const bytes = new Array(10_000).fill(0);
+    await audit(db, "org_1", null, "conversation.read", "conversation", bytes as unknown as string);
+    await audit(db, "org_1", null, "conversation.read", "conversation", 42 as unknown as string);
+    await audit(db, "org_1", null, "conversation.read", "conversation");
+    expect(rows.map((r) => r.resourceId)).toEqual([JSON.stringify(bytes).slice(0, AUDIT_STRING_MAX), "42", null]);
   });
 
   it("keeps a search query of the longest accepted length whole", async () => {

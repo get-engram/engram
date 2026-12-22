@@ -13,6 +13,12 @@ import { EngramError, NotFoundError, VaultBindingError } from "./errors.js";
 import type { VaultConfig } from "./vault.js";
 import type { NamedSecretMetadata } from "./types.js";
 
+/**
+ * The longest name a named secret can have: the vault tools' `name` schema
+ * is .max(255) in apps/mcp-server (VAULT_NAME_MAX in mcp/vault-limits.ts).
+ */
+const VAULT_NAME_MAX = 255;
+
 // Import the crypto helpers from vault.ts
 // We need encrypt/decrypt but they're not exported — inline them here
 // to keep vault.ts unchanged.
@@ -135,6 +141,9 @@ export class VaultManager {
    * @returns The plaintext secret value, or null if not found
    */
   async get(name: string): Promise<string | null> {
+    // No stored name is longer (vault_set refuses one), so the server would
+    // only refuse the request.
+    if (name.length > VAULT_NAME_MAX) return null;
     const raw = await this.transport.callTool("vault_get", { name });
     const data = JSON.parse(raw);
 
@@ -217,6 +226,7 @@ export class VaultManager {
    * @returns true if deleted, false if not found
    */
   async delete(name: string): Promise<boolean> {
+    if (name.length > VAULT_NAME_MAX) return false;
     const raw = await this.transport.callTool("vault_delete", { name });
     const data = JSON.parse(raw);
 

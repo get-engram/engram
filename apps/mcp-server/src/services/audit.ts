@@ -117,18 +117,55 @@ export function clipAuditString(value: string): string {
 }
 
 /**
- * Top-level strings clipped; every other value as it was. No caller nests
- * caller-sized data: the arrays written today are key.create's scopes (a
- * subset of the four scope names) and index.reindex_kept's message and chunk
- * ids (generated ids, as many as one reindex window holds).
+ * The most characters an array or object in an audit row's metadata may take
+ * as JSON. Above it, the value is replaced by a note of its type and size.
+ * Arrays the server builds stay well under it: index.reindex_kept's message
+ * and chunk ids, as many as one reindex window holds, come to about 15,000.
  */
+export const AUDIT_VALUE_JSON_MAX = 32_768;
+
+/**
+ * One metadata value, bounded. A string is clipped to AUDIT_STRING_MAX. An
+ * array or object whose JSON is over AUDIT_VALUE_JSON_MAX, or can't be
+ * written as JSON at all, becomes `{clipped: true, type, chars}`. Numbers,
+ * booleans and null are kept.
+ *
+ * Values that aren't strings need this too. Without it, a key minted with
+ * the name `[0, 0, …]`, an array of a million numbers, wrote a row of about
+ * 2 MB. D1 also accepts such an array as a BLOB for the key row itself.
+ */
+function clipAuditValue(value: unknown): unknown {
+  if (typeof value === "string") return clipAuditString(value);
+  if (value === null || typeof value !== "object") return value;
+  const type = Array.isArray(value) ? "array" : "object";
+  let chars: number;
+  try {
+    chars = JSON.stringify(value)?.length ?? 0;
+  } catch {
+    return { clipped: true, type, chars: null };
+  }
+  return chars <= AUDIT_VALUE_JSON_MAX ? value : { clipped: true, type, chars };
+}
+
 function clipMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(metadata).map(([key, value]) => [
-      key,
-      typeof value === "string" ? clipAuditString(value) : value,
-    ]),
-  );
+  return Object.fromEntries(Object.entries(metadata).map(([key, value]) => [key, clipAuditValue(value)]));
+}
+
+/**
+ * resource_id as text of at most AUDIT_STRING_MAX, or null. Callers pass a
+ * string. Anything else is a value nobody checked, and is kept as bounded
+ * text: a number as its digits, anything else as its JSON. It never reaches
+ * D1 as a BLOB.
+ */
+function auditResourceId(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string") return clipAuditString(value);
+  try {
+    const text = typeof value === "object" ? JSON.stringify(value) : String(value);
+    return typeof text === "string" ? clipAuditString(text) : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -158,7 +195,7 @@ export async function audit(
     apiKeyId,
     action,
     resourceType: resourceType ?? null,
-    resourceId: typeof resourceId === "string" ? clipAuditString(resourceId) : (resourceId ?? null),
+    resourceId: auditResourceId(resourceId),
     metadata: clipMetadata(metadata ?? {}),
   }).catch((err) => {
     console.error(`[audit] Failed to log ${action}:`, err);

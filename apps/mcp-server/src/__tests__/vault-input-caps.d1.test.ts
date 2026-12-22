@@ -169,8 +169,11 @@ describe("Vault tool inputs have ceilings, against real SQLite", () => {
       await expectRefusedBeforeAnyQuery("vault_delete", { name }, "name", VAULT_NAME_MAX);
     });
 
-    it("vault_set refuses an iv over VAULT_IV_MAX and a secret_type over VAULT_SECRET_TYPE_MAX", async () => {
+    it("vault_set refuses a name over VAULT_NAME_MAX, an iv over VAULT_IV_MAX and a secret_type over VAULT_SECRET_TYPE_MAX", async () => {
       const valid = { name: "DEPLOY_TOKEN", encrypted_value: ENTRY.encrypted_value, iv: ENTRY.iv, secret_type: "token" };
+      // vault_get and vault_delete refuse such a name because none can be
+      // stored: this is what makes that true.
+      await expectRefusedBeforeAnyQuery("vault_set", { ...valid, name: "N".repeat(VAULT_NAME_MAX + 1) }, "name", VAULT_NAME_MAX);
       await expectRefusedBeforeAnyQuery("vault_set", { ...valid, iv: "i".repeat(VAULT_IV_MAX + 1) }, "iv", VAULT_IV_MAX);
       await expectRefusedBeforeAnyQuery(
         "vault_set",
@@ -251,22 +254,25 @@ describe("Vault tool inputs have ceilings, against real SQLite", () => {
     it("returns the real entry beside a 65-character id, with no error, and counts the id it left out", async () => {
       const real = `vlt_${"r".repeat(21)}`;
       await storeEntry(real);
+      // Well formed, with no entry: looked up, and not counted as ignored.
+      const absent = `vlt_${"q".repeat(21)}`;
       const long = `vlt_${"x".repeat(VAULT_ENTRY_FIELD_MAX - 3)}`;
       expect(long).toHaveLength(65);
 
-      const answer = await tool("resolve_vault", { vault_ids: [long, real] });
+      const answer = await tool("resolve_vault", { vault_ids: [long, real, absent] });
       expect(answer.isError).toBe(false);
       const body = JSON.parse(answer.text) as { entries: Array<{ id: string }>; total: number };
       expect(body.total).toBe(1);
       expect(body.entries.map((e) => e.id)).toEqual([real]);
-      // Only the real id is looked up.
+      // Only the ids of a length an entry can have are looked up.
       const lookups = answer.queries.filter((sql) => /FROM secrets_vault/i.test(sql));
       expect(lookups).toHaveLength(1);
-      expect(lookups[0]).toMatch(/\bid IN \(\?\)/);
+      expect(lookups[0]).toMatch(/\bid IN \(\?, \?\)/);
 
       const row = await lastAudit("vault.resolve");
-      expect(row?.resource_id).toBe(real);
-      expect(JSON.parse(row!.metadata)).toEqual({ requested: 2, returned: 1, ignored: 1 });
+      expect(row?.resource_id).toBe(`${real},${absent}`);
+      // ignored counts the id left out for its length, never one not found.
+      expect(JSON.parse(row!.metadata)).toEqual({ requested: 3, returned: 1, ignored: 1 });
     });
 
     it("still looks up an id of exactly VAULT_ENTRY_FIELD_MAX", async () => {

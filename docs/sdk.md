@@ -139,6 +139,8 @@ const decrypted = await engram.resolveSecrets(messages)
 // Tokens are replaced with the original plaintext secrets
 ```
 
+The SDK requests the entries 50 at a time, so you can pass any number of messages. A token stays in the text when its entry is missing or doesn't decrypt with your key, such as an entry another person on a Team account saved with their own key. A failed request rejects instead of returning partly resolved messages.
+
 ### Engram.generateVaultKey (static)
 
 Generate a new AES-256 vault encryption key.

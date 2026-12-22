@@ -11,6 +11,7 @@ import {
   chunkId,
   summarizeChunk,
   redactMessages,
+  CONVERSATION_MODIFY_REFUSAL,
   type MessageInput,
   type Message,
   type Conversation,
@@ -21,6 +22,7 @@ import {
   getConversationById,
   getConversationByFingerprint,
   getDefaultConversationId,
+  getUnindexedDefaultConversationId,
   DEFAULT_CONVERSATION_TAG,
   listConversations as dbListConversations,
   deleteConversationById,
@@ -63,7 +65,7 @@ import {
 } from "./chunk-store.js";
 import { deleteVectorsByIds } from "./vectorize.js";
 import type { Env, AuthContext } from "../types.js";
-import { canAccessConversation } from "./spaces.js";
+import { canAccessConversation, canModifyConversation } from "./spaces.js";
 import {
   deleteConversationAttachments,
   deleteMessageAttachments,
@@ -162,18 +164,48 @@ export const DEFAULT_CONVERSATION_TITLE = "Memory";
  * getOrCreateDefaultConversation, also saying whether this call created it:
  * creating it is a conversation.created webhook event like any other
  * (engram#895).
+ *
+ * There is one default per organization, whoever saves: the organization's
+ * Memory, started by no seat and shared, which only the owner can delete. A
+ * Team member's save that names no conversation lands there too. It is
+ * found through the tag index (getDefaultConversationId), a seek of a few
+ * rows. Only when that finds nothing is the tags column read
+ * (getUnindexedDefaultConversationId), so a Memory that lacks its index row
+ * is reused rather than joined by a second one; that read walks the
+ * organization's conversations, which happens once, before its first
+ * default save, or while an index row is missing.
  */
 export async function findOrCreateDefaultConversation(
   db: D1Database,
   organizationId: string,
   main: D1Database = db,
 ): Promise<{ id: string; created: boolean }> {
-  const existing = await getDefaultConversationId(db, organizationId);
+  const existing =
+    (await getDefaultConversationId(db, organizationId)) ??
+    (await getUnindexedDefaultConversationId(db, organizationId));
   if (existing?.id) return { id: existing.id, created: false };
   const id = await createConversation(
-    db, organizationId, DEFAULT_CONVERSATION_TITLE, undefined, [DEFAULT_CONVERSATION_TAG], undefined, undefined, main,
+    db,
+    organizationId,
+    DEFAULT_CONVERSATION_TITLE,
+    undefined,
+    [DEFAULT_CONVERSATION_TAG],
+    undefined,
+    { seatId: null, visibility: "shared" },
+    main,
   );
   return { id, created: true };
+}
+
+/**
+ * The tags a caller asked a new conversation to carry, without the one that
+ * marks the organization's default Memory. Only
+ * findOrCreateDefaultConversation sets that tag: a conversation a caller
+ * tagged with it could otherwise be taken for the Memory, and every default
+ * save then written into a conversation its starter can delete.
+ */
+export function callerTags(tags: string[] | undefined): string[] | undefined {
+  return tags?.filter((tag) => tag !== DEFAULT_CONVERSATION_TAG);
 }
 
 export interface VaultEntryInput {
@@ -249,6 +281,21 @@ function conversationNotFound(): HTTPException {
       { error: "conversation_not_found", message: CONVERSATION_NOT_FOUND },
       { status: 404 },
     ),
+  });
+}
+
+/**
+ * The answer for a conversation the caller can see but did not start, to a
+ * delete or an edit (canModifyConversation). Thrown before anything is
+ * written, so the conversation, its messages, files, vault entries and
+ * index are as they were, and the caller's audit and webhook steps never
+ * run. Both layers pass it on as they do conversationNotFound: app.onError
+ * as this 403, the MCP tool guard as this JSON body.
+ */
+function conversationModifyRefused(): HTTPException {
+  return new HTTPException(403, {
+    message: CONVERSATION_MODIFY_REFUSAL.message,
+    res: Response.json(CONVERSATION_MODIFY_REFUSAL, { status: 403 }),
   });
 }
 
@@ -529,13 +576,15 @@ export async function getConversation(
   conversationId: string,
   messageLimit: number,
   messageOffset: number
-): Promise<{ conversation: Conversation; messages: Message[] } | null> {
+): Promise<{ conversation: Conversation; messages: Message[]; canModify: boolean } | null> {
   const { organizationId } = viewer;
   const orgDb = await dbFor(env, organizationId);
   const conv = await getConversationById(orgDb, conversationId, organizationId);
   // Check the stored seat and visibility before projecting the public fields
   // or loading message bodies. Both MCP and REST treat a denial as absent.
   if (!conv || !canAccessConversation(viewer, conv)) return null;
+  // Read from the stored seat, which the projection below leaves out.
+  const canModify = canModifyConversation(viewer, conv);
 
   const raw = conv as Record<string, unknown>;
   const conversation: Conversation = {
@@ -572,7 +621,7 @@ export async function getConversation(
     }))
   ) as Message[];
 
-  return { conversation, messages };
+  return { conversation, messages, canModify };
 }
 
 /**
@@ -586,7 +635,10 @@ export async function getConversation(
  * catches up on the next successful index.
  *
  * Returns the updated message, or null if the conversation/message doesn't
- * exist (or the viewer can't access a private conversation).
+ * exist (or the viewer can't access a private conversation). Throws
+ * conversationModifyRefused, before anything is planned, charged or
+ * written, when the viewer can see the conversation but did not start it
+ * and is not the owner.
  */
 export const updateMessage = trackOrgWriter(async function updateMessage(
   env: Env,
@@ -608,6 +660,9 @@ export const updateMessage = trackOrgWriter(async function updateMessage(
   ) {
     return null;
   }
+  // The creator rule. Ahead of the reindex plan, which can write a rebuilt
+  // body back (engram#572), and the indexing charge.
+  if (viewer && !canModifyConversation(viewer, conv)) throw conversationModifyRefused();
 
   const existing = (await getMessageById(orgDb, messageId, organizationId)) as
     | (Record<string, unknown> & { conversation_id: string; sequence: number })
@@ -1187,7 +1242,9 @@ async function applyReindex(
  *
  * Returns false if the conversation/message doesn't exist (or the viewer
  * can't access a private conversation) — indistinguishable from absent,
- * like the other delete paths.
+ * like the other delete paths. Throws conversationModifyRefused, before
+ * anything is written, when the viewer can see the conversation but did not
+ * start it and is not the owner.
  */
 export const deleteMessage = trackOrgWriter(async function deleteMessage(
   env: Env,
@@ -1208,6 +1265,9 @@ export const deleteMessage = trackOrgWriter(async function deleteMessage(
   ) {
     return false;
   }
+  // The creator rule. Ahead of the reindex plan, which can write a rebuilt
+  // body back (engram#572), and every delete.
+  if (viewer && !canModifyConversation(viewer, conv)) throw conversationModifyRefused();
 
   const existing = (await getMessageById(orgDb, messageId, organizationId)) as
     | (Record<string, unknown> & { conversation_id: string; sequence: number })
@@ -1306,6 +1366,13 @@ export const deleteMessage = trackOrgWriter(async function deleteMessage(
   return true;
 });
 
+/**
+ * Permanently delete a conversation: its chunk copies, files, bodies,
+ * vectors and rows. Returns false when it doesn't exist or `viewer` can't
+ * see it. Throws conversationModifyRefused, before anything is deleted,
+ * when `viewer` can see it but did not start it and is not the owner.
+ * Without a viewer (retention, purges) there is no creator rule.
+ */
 export const deleteConversation = trackOrgWriter(async function deleteConversation(
   env: Env,
   organizationId: string,
@@ -1320,6 +1387,8 @@ export const deleteConversation = trackOrgWriter(async function deleteConversati
   if (viewer && !canAccessConversation(viewer, conv as { visibility?: string | null; seat_id?: string | null })) {
     return false;
   }
+  // The creator rule: a Team member deletes only what their seat started.
+  if (viewer && !canModifyConversation(viewer, conv)) throw conversationModifyRefused();
 
   // Get vectorize IDs to delete from Vectorize
   const chunksResult = await getVectorizeIdsByConversation(

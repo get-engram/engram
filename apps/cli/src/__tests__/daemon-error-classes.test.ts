@@ -1,6 +1,15 @@
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { AuthenticationError, EngramError, NotFoundError, TimeoutError } from "@getengram/sdk";
-import { classifyError, isNotFound, syncErrorSummary } from "../daemon/status.js";
+import {
+  classifyError,
+  isConversationGone,
+  isNotFound,
+  isRefusal,
+  isScopeRefusal,
+  syncErrorSummary,
+} from "../daemon/status.js";
 
 // engram#587: the daemon read every failure by searching the error's text
 // for "401", "429", "rate"…, and the SDK's errors don't read like that.
@@ -195,5 +204,42 @@ describe("isNotFound trusts only Engram's own answer", () => {
     expect(isNotFound(refusal({ error: "Message not found" }))).toBe(false);
     expect(isNotFound(refusal({ error: { code: "not_found" } }))).toBe(false);
     expect(isNotFound(new EngramError("Conversation not found; also the database is gone"))).toBe(false);
+  });
+});
+
+// A Team member who tries to change a conversation someone else started is
+// refused with not_conversation_creator (CONVERSATION_MODIFY_REFUSAL in
+// packages/shared; the server's own test keeps it equal to this file). The
+// daemon deletes conversations when a session opts out, so the refusal can
+// reach it, including daemons already installed: 0.7 and later read it with
+// this classifier. Its words must be none it pauses for: "forbidden"
+// anywhere in the text stops all syncing for up to an hour as a rejected key.
+const NOT_CREATOR = readFileSync(resolve(__dirname, "fixtures/not-conversation-creator.json"), "utf-8").trim();
+
+describe("a conversation someone else started (not_conversation_creator)", () => {
+  it("is the server's refusal, exactly", () => {
+    expect(NOT_CREATOR).toBe(
+      '{"error":"not_conversation_creator","message":"You can\'t change or delete a conversation someone ' +
+        'else started. Ask the person who started it or the account owner."}',
+    );
+  });
+
+  it("is nothing the daemon pauses for: not auth, billing, a rate limit or a pause", () => {
+    // What the SDK throws for a tool's refusal: the body as the message.
+    const err = new EngramError(NOT_CREATOR);
+    expect(["auth", "billing", "rate_limit", "paused"]).not.toContain(classifyError(err));
+    // Tried again later, like a failure in transit.
+    expect(classifyError(err)).toBe("network");
+    expect(isRefusal(err)).toBe(false);
+    expect(isScopeRefusal(err)).toBe(false);
+    // Nor done: the conversation is still there.
+    expect(isNotFound(err)).toBe(false);
+    expect(isConversationGone(err)).toBe(false);
+  });
+
+  it("the control: a refusal that says forbidden is read as a rejected key", () => {
+    const body = JSON.parse(NOT_CREATOR) as { error: string; message: string };
+    expect(classifyError(refusal({ ...body, error: "forbidden" }))).toBe("auth");
+    expect(classifyError(refusal({ ...body, message: `Forbidden. ${body.message}` }))).toBe("auth");
   });
 });

@@ -28,6 +28,31 @@ export const MAX_MESSAGE_METADATA_CHARS = 16_000;
 // surface against the shared FTS index.
 export const MAX_SEARCH_QUERY_CHARS = 4_096;
 
+/**
+ * The answer a Team member gets for deleting a conversation someone else
+ * started, or editing or deleting its messages or files: HTTP 403 with this
+ * body on REST, and this body as the text of an MCP tool error. The seat
+ * that started a conversation and the account owner may change it; another
+ * person's private conversation is answered as not found instead.
+ *
+ * Neither the code nor the sentence may contain anything an installed CLI
+ * daemon reads as a rejected key, a plan limit or a rate limit. CLI 0.7 and
+ * later read errors with classifyError (apps/cli/src/daemon/status.ts):
+ * forbidden, unauthorized, authentication failed, invalid api key, billing,
+ * rate limit, too many requests, storage_full, a code ending in
+ * limit_exceeded or quota_exceeded, or a 401, 402, 403, 413 or 429 outside
+ * the JSON. CLI 0.6 and earlier match substrings of the whole text: 401,
+ * 402, 403, 429, a 5xx number, Authentication, billing, limit_exceeded,
+ * storage_full, and "rate" anywhere, even inside a word like "generate". A
+ * daemon whose opt-out delete is refused would otherwise read this as a
+ * rejected key and pause all capture. The CLI's tests pin this exact JSON.
+ */
+export const CONVERSATION_MODIFY_REFUSAL = Object.freeze({
+  error: "not_conversation_creator",
+  message:
+    "You can't change or delete a conversation someone else started. Ask the person who started it or the account owner.",
+} as const);
+
 // Tier definitions
 // "student" is Pro entitlements at a student price — a billing distinction,
 // not a capability one. Keeping it a real tier (rather than a coupon on pro)

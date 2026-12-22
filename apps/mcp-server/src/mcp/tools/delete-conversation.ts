@@ -34,10 +34,12 @@ export function registerDeleteConversation(
     async (params) => {
       if (!hasScope(auth, "delete")) return scopeError("delete");
       // Decided while the conversation still exists: a private one sends
-      // nothing (engram#895).
+      // nothing (engram#895). Only read: a refused delete leaves no trace.
       const event = await prepareWebhookEvent(env, auth, "conversation.deleted", {
         conversation_id: params.conversation_id,
       });
+      // A conversation another seat started throws not_conversation_creator
+      // before anything is deleted; the tool guard answers with its JSON.
       const deleted = await deleteConversation(
         env,
         auth.organizationId,

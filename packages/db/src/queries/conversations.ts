@@ -105,6 +105,12 @@ export const DEFAULT_CONVERSATION_TAG = "__engram_default__";
  * instead (engram#559): every conversation older than the default, each
  * one's tags parsed. That was how this ran, which held D1 for every account
  * while it did.
+ *
+ * Ties keep the old pick. Two Memories made in the same second (two first
+ * saves at once) share a created_at; production has no planner statistics,
+ * so the old lookup walked idx_conversations_created backwards and met the
+ * later-inserted one first. rowid DESC says so explicitly, here and in the
+ * fallback, so saves keep landing where they did (found by the P06 review).
  */
 export function getDefaultConversationId(db: D1Database, organizationId: string) {
   return db
@@ -114,7 +120,7 @@ export function getDefaultConversationId(db: D1Database, organizationId: string)
        WHERE ct.organization_id = ? AND ct.tag = ?
          AND c.id = ct.conversation_id AND c.organization_id = ct.organization_id
          AND c.seat_id IS NULL AND c.visibility = 'shared'
-       ORDER BY c.created_at LIMIT 1`,
+       ORDER BY c.created_at, c.rowid DESC LIMIT 1`,
     )
     .bind(organizationId, DEFAULT_CONVERSATION_TAG)
     .first<{ id: string }>();
@@ -135,7 +141,7 @@ export function getUnindexedDefaultConversationId(db: D1Database, organizationId
        WHERE organization_id = ?
          AND seat_id IS NULL AND visibility = 'shared'
          AND EXISTS (SELECT 1 FROM json_each(tags) WHERE json_each.value = ?)
-       ORDER BY created_at LIMIT 1`,
+       ORDER BY created_at, rowid DESC LIMIT 1`,
     )
     .bind(organizationId, DEFAULT_CONVERSATION_TAG)
     .first<{ id: string }>();

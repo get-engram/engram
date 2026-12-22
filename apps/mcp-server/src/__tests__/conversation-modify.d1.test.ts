@@ -497,6 +497,44 @@ describe("Team members change only the conversations they started, against real 
     );
   });
 
+  /** Deletes one message's body from R2, as engram#572 found some: its words survive only in the chunks. */
+  async function loseBody(messageId: string) {
+    const keys = Object.keys(await objects(content)).filter((k) => k.endsWith(messageId));
+    expect(keys).toHaveLength(1);
+    await content.delete(keys[0]);
+  }
+
+  // An edit or a message delete rebuilds a window's missing bodies before it
+  // writes. A refusal has to come first, or a refused request would still
+  // restore a body and audit it in someone else's conversation (found by
+  // the P06 review).
+  for (const [what, method, body] of [
+    ["edit", "PATCH", { content: "x" }],
+    ["message delete", "DELETE", undefined],
+  ] as const) {
+    it(`a refused ${what} rebuilds and writes nothing, even with a body missing from its window`, async () => {
+      const t = await team();
+      const c = await fullConversation(t.org, t.owner, "Launch plan");
+      await loseBody(c.messageIds[0]);
+      const before = await state(t.org);
+      const res = await call(method, `/api/v1/conversations/${c.id}/messages/${c.messageIds[1]}`, t.memberA, body);
+      expect(res.status).toBe(403);
+      expect(res.text).toBe(REFUSAL_TEXT);
+      expect(await state(t.org)).toEqual(before);
+    });
+  }
+
+  it("the owner's own edit of that window does rebuild the missing body, so the refusals above could have seen one", async () => {
+    const t = await team();
+    const c = await fullConversation(t.org, t.owner, "Launch plan");
+    await loseBody(c.messageIds[0]);
+    const lost = Object.keys((await state(t.org)).content).filter((k) => k.endsWith(c.messageIds[0]));
+    expect(lost).toHaveLength(0);
+    const res = await call("PATCH", `/api/v1/conversations/${c.id}/messages/${c.messageIds[1]}`, t.owner, { content: "The floor plan changed." });
+    expect(res.status, res.text).toBe(200);
+    expect(Object.keys((await state(t.org)).content).filter((k) => k.endsWith(c.messageIds[0]))).toHaveLength(1);
+  });
+
   it("a member can't change another member's shared conversation either", async () => {
     const t = await team();
     const c = await fullConversation(t.org, t.memberB, "B's notes");
@@ -576,6 +614,10 @@ describe("Team members change only the conversations they started, against real 
       (await call("PATCH", `/api/v1/conversations/${c.id}/messages/${c.messageIds[0]}`, t.owner, { content: "Edited." })).status,
     ).toBe(200);
     expect((await call("DELETE", `/api/attachments/${c.fileId}`, t.owner)).status).toBe(200);
+    // The owner may remove one message too, say a pasted secret (found by the P06 review).
+    const messages = await count("messages", "conversation_id = ?", c.id);
+    expect((await call("DELETE", `/api/v1/conversations/${c.id}/messages/${c.messageIds[2]}`, t.owner)).status).toBe(200);
+    expect(await count("messages", "conversation_id = ?", c.id)).toBe(messages - 1);
     expect(await call("DELETE", `/api/v1/conversations/${c.id}`, t.owner)).toMatchObject({
       status: 200,
       json: { deleted: true },
@@ -726,6 +768,51 @@ describe("Team members change only the conversations they started, against real 
     expect(await count("messages", "conversation_id = ?", memory)).toBe(3);
   });
 
+  it("with two Memories, default saves land in the oldest, through the tag index and through the fallback alike", async () => {
+    const t = await team();
+    // Inserted newest first, so only the order by created_at picks the oldest.
+    await legacy(t.org, `conv_memnew_${t.org}`, { createdAt: "2026-03-01 00:00:00" });
+    await legacy(t.org, `conv_memold_${t.org}`, { createdAt: "2026-01-01 00:00:00" });
+    expect(await defaultSave(t.owner, "First")).toBe(`conv_memold_${t.org}`);
+    expect(await defaultSave(t.memberA, "Second")).toBe(`conv_memold_${t.org}`);
+    await db
+      .prepare("DELETE FROM conversation_tags WHERE organization_id = ? AND tag = ?")
+      .bind(t.org, DEFAULT_CONVERSATION_TAG)
+      .run();
+    expect(await getDefaultConversationId(db, t.org)).toBeNull();
+    expect(await defaultSave(t.owner, "Third")).toBe(`conv_memold_${t.org}`);
+  });
+
+  it("with two Memories made in the same second, every lookup picks the one inserted last, as production's old lookup did", async () => {
+    // Production has no planner statistics, so the old lookup walked
+    // idx_conversations_created backwards and met the later-inserted row
+    // first. Ids are random, so both id orders are tried.
+    const OLD_LOOKUP = `SELECT id FROM conversations
+       WHERE organization_id = ?
+         AND EXISTS (SELECT 1 FROM json_each(tags) WHERE json_each.value = ?)
+       ORDER BY created_at LIMIT 1`;
+    for (const [i, [planner, plannerDb]] of planners.entries()) {
+      for (const [first, second] of [["conv_zzz", "conv_aaa"], ["conv_aaa", "conv_zzz"]]) {
+        const org = `org_tie_${i}_${first}`;
+        await plannerDb.prepare("INSERT INTO organizations (id, name, tier) VALUES (?, 'Tie', 'team')").bind(org).run();
+        for (const id of [first, second]) {
+          await insertConversation(plannerDb, `${id}_${org}`, org, "Memory", null, [DEFAULT_CONVERSATION_TAG], {});
+        }
+        await plannerDb
+          .prepare("UPDATE conversations SET created_at = '2026-01-01 00:00:00', updated_at = '2026-01-01 00:00:00' WHERE organization_id = ?")
+          .bind(org)
+          .run();
+        const want = `${second}_${org}`;
+        const picks = {
+          old: (await plannerDb.prepare(OLD_LOOKUP).bind(org, DEFAULT_CONVERSATION_TAG).first<{ id: string }>())?.id,
+          indexed: (await getDefaultConversationId(plannerDb, org))?.id,
+          fallback: (await getUnindexedDefaultConversationId(plannerDb, org))?.id,
+        };
+        expect({ planner, first, picks }).toEqual({ planner, first, picks: { old: want, indexed: want, fallback: want } });
+      }
+    }
+  });
+
   it("the reserved tag is stripped from what callers ask for, over REST and MCP", async () => {
     const t = await team();
     const rest = await call("POST", "/api/v1/conversations", t.memberA, {
@@ -773,6 +860,20 @@ describe("Team members change only the conversations they started, against real 
         ],
       });
       expect(plan.join(" | ")).not.toMatch(/idx_conversations_created|SCAN/);
+    }
+  });
+
+  it("the fallback walks conversations by date and stops at the Memory: no sort, never the visibility index", async () => {
+    const rec = recording(db);
+    await getUnindexedDefaultConversationId(rec.db, "org_plan");
+    expect(rec.sql).toHaveLength(1);
+    for (const [planner, plannerDb] of planners) {
+      const plan = await planOf(plannerDb, rec.sql[0]);
+      expect({ planner, first: plan[0] }).toEqual({
+        planner,
+        first: "SEARCH conversations USING INDEX idx_conversations_created (organization_id=?)",
+      });
+      expect(plan.join(" | "), planner).not.toMatch(/idx_conversations_org_visibility|TEMP B-TREE|SCAN conversations/);
     }
   });
 

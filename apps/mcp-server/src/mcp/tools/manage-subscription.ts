@@ -6,8 +6,26 @@ import { createPortalSession, resolvePlanPrice } from "../../services/stripe.js"
 import { checkoutForOrg } from "../../services/checkout.js";
 import { resolveCachedCustomer } from "../../services/stripe-customer.js";
 import { audit } from "../../services/audit.js";
-import { isSeatMember } from "../auth-kind.js";
+import {
+  INVALID_QUANTITY,
+  MAX_CHECKOUT_QUANTITY,
+  checkoutQuantity,
+} from "../../services/billing-request.js";
+import { BILLING_CONNECTOR_REFUSAL, BILLING_MEMBER_REFUSAL } from "../../routes/guards.js";
+import { isExternalOAuthClient, isSeatMember } from "../auth-kind.js";
+import { hasScope, scopeError } from "../scopes.js";
 import type { Env, AuthContext } from "../../types.js";
+
+/** A refusal, as the tool's error result. */
+function forbidden(message: string) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify({ error: "forbidden", message }) }],
+    isError: true as const,
+  };
+}
+
+/** "pro" → "Pro", for the paused-plan sentence. */
+const planName = (tier: string) => tier.charAt(0).toUpperCase() + tier.slice(1);
 
 /** Active academic verification — grants the Education price on Team seats. */
 async function academicallyVerified(db: D1Database, orgId: string): Promise<boolean> {
@@ -43,8 +61,13 @@ export function registerManageSubscription(
         .describe('Target plan for upgrade. Defaults to "pro". Only used with action "upgrade".'),
       quantity: z
         .number()
+        .int()
+        .min(1)
+        .max(MAX_CHECKOUT_QUANTITY)
         .optional()
-        .describe("Number of seats for team plan. Only used with action \"upgrade\" and plan \"team\"."),
+        .describe(
+          `Number of Team seats, a whole number from 1 to ${MAX_CHECKOUT_QUANTITY}; Team's two-seat minimum raises 1 to 2. Only used with action "upgrade" and plan "team". Pro is one seat, so the value is ignored there.`,
+        ),
     },
     {
       title: "Manage subscription",
@@ -56,26 +79,24 @@ export function registerManageSubscription(
       openWorldHint: true,
     },
     async (params) => {
-      // Billing changes are the owner's alone (engram#441). "status" stays
-      // open — a member seeing the plan's limits is not a billing act — but
-      // the portal (payment method, invoices, cancel) and checkout are.
-      if (params.action !== "status" && isSeatMember(auth)) {
-        return {
-          content: [{
-            type: "text" as const,
-            text: JSON.stringify({
-              error: "forbidden",
-              message: "Only the organization owner can manage billing.",
-            }),
-          }],
-          isError: true,
-        };
+      // Billing changes are the owner's alone (engram#441), made first-party
+      // with a key that can write: the floor POST /api/billing/* applies
+      // (routes/guards.ts denyUnlessBillingAuthority). "status" stays open —
+      // seeing the plan's limits is not a billing act — but the portal
+      // (payment method, invoices, cancel) and checkout are.
+      if (params.action !== "status") {
+        // server.ts never registers this tool for a connected app; refused
+        // here too, so that is not the only thing keeping one out.
+        if (isExternalOAuthClient(auth)) return forbidden(BILLING_CONNECTOR_REFUSAL);
+        if (isSeatMember(auth)) return forbidden(BILLING_MEMBER_REFUSAL);
+        if (!hasScope(auth, "write")) return scopeError("write");
       }
 
       if (params.action !== "upgrade") {
         const org = (await getOrganizationById(env.DB, auth.organizationId)) as {
           id: string;
           stripe_customer_id: string | null;
+          payment_paused_tier: string | null;
         } | null;
 
         if (!org) {
@@ -88,6 +109,10 @@ export function registerManageSubscription(
         // --- STATUS ---
         if (params.action === "status") {
           const limits = TIER_LIMITS[auth.tier];
+          // A plan whose renewal failed reads Free until it is paid
+          // (engram#831), but the subscription is still there: checkout would
+          // only lead back to the portal, so this is not an upgrade.
+          const paused = org.payment_paused_tier ?? null;
           await audit(env.DB, auth.organizationId, auth.apiKeyId, "subscription.status", "organization", auth.organizationId);
           return {
             content: [{
@@ -97,7 +122,13 @@ export function registerManageSubscription(
                 messages_per_month: limits.messages_per_month,
                 seats: limits.seats,
                 webhooks: limits.webhooks,
-                upgrade_available: auth.tier === "free" || auth.tier === "pro",
+                upgrade_available: !paused && (auth.tier === "free" || auth.tier === "pro"),
+                payment_paused_tier: paused,
+                ...(paused
+                  ? {
+                      message: `The ${planName(paused)} plan is paused until its renewal is paid. Action "portal" opens the billing portal, where the card can be updated.`,
+                    }
+                  : {}),
               }),
             }],
           };
@@ -160,7 +191,16 @@ export function registerManageSubscription(
         };
       }
 
-      const quantity = Math.max(minSeats, params.quantity ?? minSeats);
+      // The same seat rule as REST: a whole number of Team seats, raised to
+      // the minimum; Pro is one seat whatever was asked.
+      const seats = checkoutQuantity(plan, params.quantity, minSeats);
+      if (!seats.ok) {
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(INVALID_QUANTITY) }],
+          isError: true,
+        };
+      }
+      const quantity = seats.quantity;
 
       const outcome = await checkoutForOrg(env, auth.organizationId, {
         priceId,

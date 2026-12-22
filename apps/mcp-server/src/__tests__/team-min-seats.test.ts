@@ -1,16 +1,16 @@
 import { describe, it, expect } from "vitest";
 import { TEAM_MIN_SEATS, resolvePlanPrice } from "../services/stripe.js";
 import { createCheckoutSession } from "../services/stripe.js";
+import { checkoutQuantity } from "../services/billing-request.js";
 import { vi, beforeEach, afterEach } from "vitest";
 
 /**
  * Team's two-seat minimum.
  *
- * Both Team subscriptions ever sold bought ONE seat — $27 for what Pro gave
- * at $9 plus webhooks — and one cancelled after four days. At $9/seat a
- * single-seat team would also undercut Pro outright. The floor has to hold in
- * BOTH places: the quantity we send, and the picker Stripe shows, because a
- * customer can otherwise turn it back down to 1 inside Checkout.
+ * A single-seat Team is Pro with extra steps, and priced per seat it would
+ * undercut Pro outright. The floor has to hold in BOTH places: the quantity
+ * we send, and the picker Stripe shows, because a customer can otherwise turn
+ * it back down to 1 inside Checkout.
  */
 const fetchMock = vi.fn();
 beforeEach(() => {
@@ -31,6 +31,12 @@ const sentBody = () =>
 describe("team seat minimum", () => {
   it("is 2 — one seat is Pro with extra steps", () => {
     expect(TEAM_MIN_SEATS).toBe(2);
+  });
+
+  it("raises a request for one seat to the minimum, and never lowers one above it", () => {
+    expect(checkoutQuantity("team", 1, TEAM_MIN_SEATS)).toEqual({ ok: true, quantity: TEAM_MIN_SEATS });
+    expect(checkoutQuantity("team", undefined, TEAM_MIN_SEATS)).toEqual({ ok: true, quantity: TEAM_MIN_SEATS });
+    expect(checkoutQuantity("team", 7, TEAM_MIN_SEATS)).toEqual({ ok: true, quantity: 7 });
   });
 
   it("floors the Stripe quantity PICKER so it cannot be turned down to 1", async () => {

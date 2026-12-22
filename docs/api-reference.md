@@ -476,7 +476,7 @@ View the current plan, or get a link to upgrade or manage it. Available on API-k
 |------|------|----------|-------------|
 | `action` | string | No | `"status"` (default) shows the current tier and limits. `"upgrade"` returns a Stripe Checkout link. `"portal"` returns a billing-portal link for an existing subscription |
 | `plan` | string | No | Plan for `"upgrade"`: `"pro"` (default) or `"team"` |
-| `quantity` | number | No | Number of seats, for `"upgrade"` with `"team"`. Raised to the plan's minimum if lower |
+| `quantity` | integer | No | Team seats, for `"upgrade"` with `"team"`: a whole number from 1 to 999, raised to Team's two-seat minimum. Pro is one seat, so it is ignored there. Any other value is refused as invalid input |
 
 ### Response
 
@@ -488,13 +488,21 @@ For `"status"`:
   "messages_per_month": -1,
   "seats": 1,
   "webhooks": false,
-  "upgrade_available": true
+  "upgrade_available": true,
+  "payment_paused_tier": null
 }
 ```
 
+`payment_paused_tier` names the plan when its renewal payment failed. Until the renewal is paid the account reads Free, `upgrade_available` is `false` (the subscription still exists, so checkout would only lead back to it), and a `message` says the card can be updated through `"portal"`. It is `null` otherwise.
+
 `"upgrade"` returns a Stripe Checkout link as `{ "url": "…", "plan": "…", "message": "…" }`. If the account already has an active subscription, it returns a billing-portal link with `"already_subscribed": true` instead. `"portal"` returns `{ "url": "…", "message": "…" }`.
 
-Anyone on the account can check `"status"`, but only the organization owner can upgrade or open the portal; for a team member those return `{ "error": "forbidden", "message": "Only the organization owner can manage billing." }`. Other errors: `"missing_email"` (upgrading needs an email on the account) and `"no_subscription"` (`"portal"` with nothing to manage).
+Anyone on the account can check `"status"`, with any key. `"upgrade"` and `"portal"` need the organization owner's key with the `write` permission:
+
+- for a team member they return `{ "error": "forbidden", "message": "Only the organization owner can manage billing." }`;
+- for a key without `write` they return `{ "error": "insufficient_scope", "required": "write", "message": "…" }`.
+
+Other errors: `"missing_email"` (upgrading needs an email on the account) and `"no_subscription"` (`"portal"` with nothing to manage).
 
 ---
 

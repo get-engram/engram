@@ -11,6 +11,7 @@ import {
   type StripeCustomer,
 } from "../services/stripe.js";
 import { bindStripeCustomer } from "../services/stripe-customer.js";
+import { BILLING_CONNECTOR_REFUSAL } from "../routes/guards.js";
 import { getOrganizationById, insertOrganizationWithEmail } from "@getengram/db";
 import { createMockD1, createMockEnv } from "./helpers.js";
 
@@ -185,6 +186,7 @@ describe("POST /api/billing/checkout", () => {
   });
 
   it("creates a checkout session for team plan", async () => {
+    vi.mocked(createCheckoutSession).mockClear();
     const app = createAuthedApp(env, auth);
     const res = await app.request("/api/billing/checkout", {
       method: "POST",
@@ -193,8 +195,59 @@ describe("POST /api/billing/checkout", () => {
     }, env);
 
     expect(res.status).toBe(200);
-    const data = await res.json() as { plan: string };
+    const data = await res.json() as { plan: string; quantity: number };
     expect(data.plan).toBe("team");
+    expect(data.quantity).toBe(5);
+    expect(vi.mocked(createCheckoutSession).mock.calls[0][1]).toMatchObject({
+      priceId: TEST_PRICE_TEAM,
+      quantity: 5,
+      adjustableQuantity: true,
+      minQuantity: 2,
+    });
+  });
+
+  it("keeps Team's two-seat floor: one seat asked is two sold", async () => {
+    vi.mocked(createCheckoutSession).mockClear();
+    const res = await createAuthedApp(env, auth).request("/api/billing/checkout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan: "team", quantity: 1 }),
+    }, env);
+    expect(res.status).toBe(200);
+    expect(vi.mocked(createCheckoutSession).mock.calls[0][1]).toMatchObject({ quantity: 2, minQuantity: 2 });
+  });
+
+  it("ignores a Pro quantity: Pro is one seat, with no seat picker", async () => {
+    vi.mocked(createCheckoutSession).mockClear();
+    const res = await createAuthedApp(env, auth).request("/api/billing/checkout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan: "pro", quantity: 3 }),
+    }, env);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { quantity: number }).quantity).toBe(1);
+    expect(vi.mocked(createCheckoutSession).mock.calls[0][1]).toMatchObject({
+      priceId: TEST_PRICE_PRO,
+      quantity: 1,
+      adjustableQuantity: false,
+      minQuantity: undefined,
+    });
+  });
+
+  it("refuses a Team quantity that is not a whole number of seats with 400, before Stripe", async () => {
+    vi.mocked(createCheckoutSession).mockClear();
+    vi.mocked(createOrGetCustomer).mockClear();
+    for (const quantity of [2.5, "5", 0, -1, 1000]) {
+      const res = await createAuthedApp(env, auth).request("/api/billing/checkout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: "team", quantity }),
+      }, env);
+      expect(res.status, String(quantity)).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe("invalid_quantity");
+    }
+    expect(createOrGetCustomer).not.toHaveBeenCalled();
+    expect(createCheckoutSession).not.toHaveBeenCalled();
   });
 
   it("defaults to pro plan when no plan specified", async () => {
@@ -1245,6 +1298,93 @@ describe("one organization per Stripe customer (engram#536)", () => {
     await expect(
       bindStripeCustomer(failing("D1_ERROR: database is locked"), "org_x", "cus_x"),
     ).rejects.toThrow(/locked/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// manage_subscription applies the floor POST /api/billing/* applies: the
+// owner, first-party, with write. server.ts already keeps the tool from
+// connected apps; the tool refuses one too, so that is not the only line.
+// ---------------------------------------------------------------------------
+
+describe("manage_subscription: the billing floor inside the tool", () => {
+  type Handler = (
+    params: Record<string, unknown>,
+  ) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
+  const OWNER: AuthContext = {
+    organizationId: "org_test",
+    apiKeyId: "key_test",
+    tier: "free",
+    scopes: ["read", "write", "search", "delete"],
+    seatId: null,
+  };
+  let env: Env;
+
+  function toolAs(auth: AuthContext): Handler {
+    let handler: Handler | undefined;
+    const server = {
+      tool: (...args: unknown[]) => {
+        handler = args[args.length - 1] as Handler;
+      },
+    } as unknown as McpServer;
+    registerManageSubscription(server, env, auth);
+    if (!handler) throw new Error("tool not registered");
+    return handler;
+  }
+
+  beforeEach(async () => {
+    const db = createMockD1();
+    env = createBillingEnv(db);
+    await db.exec(
+      "INSERT INTO organizations (id, name, email, stripe_customer_id) VALUES ('org_test', 'Test Org', 'test@example.com', 'cus_cached')",
+    );
+    vi.mocked(getCustomer).mockClear();
+    vi.mocked(createOrGetCustomer).mockClear();
+    vi.mocked(createCheckoutSession).mockClear();
+    vi.mocked(createPortalSession).mockClear();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [] })));
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const stripeUntouched = () => {
+    expect(getCustomer).not.toHaveBeenCalled();
+    expect(createOrGetCustomer).not.toHaveBeenCalled();
+    expect(createCheckoutSession).not.toHaveBeenCalled();
+    expect(createPortalSession).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  };
+
+  it("refuses a connected app's upgrade and portal, even one holding write", async () => {
+    const tool = toolAs({ ...OWNER, apiKeyId: "oauth:client_app", scopes: ["read", "search", "write"] });
+    for (const action of ["upgrade", "portal"]) {
+      const res = await tool({ action, plan: "pro" });
+      expect(res.isError, action).toBe(true);
+      expect(JSON.parse(res.content[0].text)).toEqual({ error: "forbidden", message: BILLING_CONNECTOR_REFUSAL });
+    }
+    stripeUntouched();
+  });
+
+  it("refuses a read-only key's upgrade and portal for lacking write; status still answers", async () => {
+    const tool = toolAs({ ...OWNER, apiKeyId: "key_ro", scopes: ["read", "search"] });
+    for (const action of ["upgrade", "portal"]) {
+      const res = await tool({ action, plan: "pro" });
+      expect(res.isError, action).toBe(true);
+      expect(JSON.parse(res.content[0].text)).toMatchObject({ error: "insufficient_scope", required: "write" });
+    }
+    stripeUntouched();
+    const status = await tool({ action: "status" });
+    expect(status.isError).toBeFalsy();
+    expect(JSON.parse(status.content[0].text)).toMatchObject({ tier: "free", upgrade_available: true });
+  });
+
+  it("sells Pro as one seat whatever quantity is asked", async () => {
+    const res = await toolAs(OWNER)({ action: "upgrade", plan: "pro", quantity: 3 });
+    expect(res.isError).toBeFalsy();
+    expect(vi.mocked(createCheckoutSession).mock.calls[0][1]).toMatchObject({
+      priceId: TEST_PRICE_PRO,
+      quantity: 1,
+      adjustableQuantity: false,
+    });
   });
 });
 

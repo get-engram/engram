@@ -23,6 +23,8 @@ type HonoEnv = { Bindings: Env; Variables: { auth: AuthContext } };
 
 const webhooks = new Hono<HonoEnv>();
 
+const CONNECTOR_REFUSAL = "Webhooks are managed with an Engram API key, not from a connected app.";
+
 // Owner-only within the org (the #441 floor). A webhook is org-wide
 // integration config: it is told about every seat's activity, and its URL
 // routinely carries the receiver's own secret.
@@ -34,12 +36,12 @@ const webhooks = new Hono<HonoEnv>();
 // each endpoint's URL, and a chat or automation hook's URL is itself the
 // credential that posts into it. A read-only key is for reading memory.
 webhooks.use("*", async (c, next) => {
+  // denyUnlessOwner refuses a connected app before a member, so it is given
+  // this route's own sentence for one; the explicit check after it stays as
+  // a second line.
   const denied =
-    denyUnlessOwner(c, "Only the organization owner can manage webhooks.") ??
-    denyExternalOAuthClient(
-      c,
-      "Webhooks are managed with an Engram API key, not from a connected app.",
-    ) ??
+    denyUnlessOwner(c, "Only the organization owner can manage webhooks.", CONNECTOR_REFUSAL) ??
+    denyExternalOAuthClient(c, CONNECTOR_REFUSAL) ??
     denyUnlessScope(c, "write");
   if (denied) return denied;
   await next();

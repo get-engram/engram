@@ -36,8 +36,6 @@ export function createOAuthD1(): D1Database {
       connected,
       consumedNull: /consumed_at\s+IS\s+NULL/i.test(whereSql),
       revokedNull: !connected && /revoked_at\s+IS\s+NULL/i.test(whereSql),
-      graceNull: /grace_used_at\s+IS\s+NULL/i.test(whereSql),
-      rotatedNotNull: !connected && /rotated_to\s+IS\s+NOT\s+NULL/i.test(whereSql),
       unexpired: /expires_at\s*>\s*datetime\('now'\)/i.test(whereSql),
     };
   }
@@ -49,10 +47,32 @@ export function createOAuthD1(): D1Database {
     if (w.connected && row.revoked_at != null && row.rotated_to == null) return false;
     if (w.consumedNull && row.consumed_at != null) return false;
     if (w.revokedNull && row.revoked_at != null) return false;
-    if (w.graceNull && row.grace_used_at != null) return false;
-    if (w.rotatedNotNull && row.rotated_to == null) return false;
     if (w.unexpired && !(String(row.expires_at) > nowStr())) return false;
     return true;
+  }
+
+  /** Split on the commas between expressions, not the ones inside COALESCE(). */
+  function list(sql: string): string[] {
+    const items = [""];
+    let depth = 0;
+    for (const ch of sql) {
+      if (ch === "(") depth++;
+      if (ch === ")") depth--;
+      if (ch === "," && depth === 0) items.push("");
+      else items[items.length - 1] += ch;
+    }
+    return items.map((item) => item.trim());
+  }
+
+  /** What an expression that takes no argument gives for this row. */
+  function evaluate(expr: string, row: Row): unknown {
+    const coalesce = expr.match(/^COALESCE\((\w+),\s*(.+)\)$/i);
+    if (coalesce) return row[coalesce[1]] ?? evaluate(coalesce[2], row);
+    if (/^datetime\('now'\)$/i.test(expr)) return nowStr();
+    if (/^NULL$/i.test(expr)) return null;
+    if (/^\d+$/.test(expr)) return Number(expr);
+    if (/^'.*'$/.test(expr)) return expr.slice(1, -1);
+    return row[expr] ?? null;
   }
 
   // Real D1 reports the number of rows a write touched in meta.changes; the
@@ -76,15 +96,15 @@ export function createOAuthD1(): D1Database {
       );
       if (copy) {
         const [, into, colList, exprList, from] = copy;
-        const cols = colList.split(",").map((c) => c.trim());
-        const exprs = exprList.split(",").map((e) => e.trim());
+        const cols = list(colList);
+        const exprs = list(exprList);
         // SELECT's `?` come first; WHERE consumes the rest.
         const given = args.slice(0, exprs.filter((e) => e === "?").length);
         const sources = table(from).filter((r) => matches(r, parseWhere(sql, args.slice(given.length))));
         for (const source of sources) {
           const left = [...given];
           const row: Row = {};
-          cols.forEach((c, i) => (row[c] = exprs[i] === "?" ? left.shift() : (source[exprs[i]] ?? null)));
+          cols.forEach((c, i) => (row[c] = exprs[i] === "?" ? left.shift() : evaluate(exprs[i], source)));
           table(into).push(row);
         }
         return written(sources.length);
@@ -92,26 +112,17 @@ export function createOAuthD1(): D1Database {
       const update = sql.match(/UPDATE\s+(\w+)\s+SET\s+(.+?)\s+WHERE\s/is);
       if (update) {
         const [, name, setClause] = update;
-        const w = parseWhere(sql, args);
         // SET assignments consume leading `?` args; WHERE consumes the rest.
-        const assigns = setClause.split(",").map((s) => s.trim());
-        let argPtr = 0;
-        const setters: Array<[string, unknown]> = [];
-        for (const a of assigns) {
-          const [col, expr] = a.split("=").map((s) => s.trim());
-          if (expr === "?") setters.push([col, args[argPtr++]]);
-          else if (/datetime\('now'\)/i.test(expr)) setters.push([col, nowStr()]);
-          else setters.push([col, expr.replace(/^'|'$/g, "")]);
-        }
-        // Re-parse WHERE using only the args after the SET placeholders.
-        const w2 = parseWhere(sql, args.slice(argPtr));
-        void w;
+        const assigns = list(setClause).map((a) => a.split(/\s*=\s*(.*)/s) as [string, string]);
+        const given = args.slice(0, assigns.filter(([, expr]) => expr === "?").length);
+        const w = parseWhere(sql, args.slice(given.length));
         let changes = 0;
         for (const row of table(name)) {
-          if (matches(row, w2)) {
-            for (const [c, v] of setters) row[c] = v;
-            changes++;
-          }
+          if (!matches(row, w)) continue;
+          const left = [...given];
+          const set = assigns.map(([col, expr]) => [col, expr === "?" ? left.shift() : evaluate(expr, row)] as const);
+          for (const [col, value] of set) row[col] = value;
+          changes++;
         }
         return written(changes);
       }
@@ -134,7 +145,8 @@ export function createOAuthD1(): D1Database {
       // Access-token lookup joins organizations for the tier column.
       if (/JOIN\s+organizations/i.test(sql)) {
         const org = table("organizations").find((o) => o.id === found.organization_id);
-        return { ...found, tier: org?.tier ?? "free" };
+        const pair = table("oauth_refresh_tokens").find((r) => r.token_hash === found.refresh_hash);
+        return { ...found, tier: org?.tier ?? "free", pair_used: pair?.used ?? null };
       }
       return found;
     }),

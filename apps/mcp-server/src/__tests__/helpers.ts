@@ -67,6 +67,30 @@ export function createMockD1(): D1Database {
     return {
       bind: (...args: unknown[]) => mockStatement(sql, args),
       run: vi.fn(async (): Promise<D1Result> => {
+        // An append's message INSERT (engram#905): SQLite gives the message
+        // the conversation's highest sequence plus one as the statement runs,
+        // and RETURNING hands it back. The value in the sequence column's
+        // place is the conversation id its subquery reads.
+        const appended = sql.match(
+          /^\s*INSERT\s+INTO\s+messages\s*\(([^)]+)\)\s*VALUES[\s\S]*SELECT MAX\(sequence\) FROM messages WHERE conversation_id = \?[\s\S]*RETURNING\s+sequence\s*$/i
+        );
+        if (appended) {
+          const cols = appended[1].split(",").map((c) => c.trim());
+          const row: Record<string, unknown> = {};
+          cols.forEach((col, i) => {
+            if (col !== "sequence") {
+              row[col] = bindings[i] ?? null;
+              return;
+            }
+            const sequences = getTable("messages")
+              .filter((r) => r.conversation_id === bindings[i])
+              .map((r) => Number(r.sequence) || 0);
+            row.sequence = (sequences.length > 0 ? Math.max(...sequences) : 0) + 1;
+          });
+          addRow("messages", row);
+          return { results: [{ sequence: row.sequence }], success: true, meta: { changes: 1 } };
+        }
+
         // Simple INSERT handler
         const insertMatch = sql.match(/INSERT\s+(?:OR\s+(IGNORE|REPLACE)\s+)?INTO\s+(\w+)/i);
         if (insertMatch) {

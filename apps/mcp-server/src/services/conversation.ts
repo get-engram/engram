@@ -368,7 +368,9 @@ export const appendMessagesWithContext = trackOrgWriter(async function appendMes
   const importFrom = importCursor ? importCursor.next - messageInputs.length : 0;
   if (importCursor && !importStartsAt(conv, importFrom)) throw importMoved();
 
-  // Get current max sequence
+  // The sequences these messages expect. The batch below assigns the real
+  // ones as it commits, and they replace these. The two differ only when
+  // another append to this conversation committed in between (engram#905).
   const seqResult = await getMaxSequence(orgDb, conversationId);
   let nextSeq = (seqResult?.max_seq ?? 0) + 1;
 
@@ -426,8 +428,9 @@ export const appendMessagesWithContext = trackOrgWriter(async function appendMes
   // never drift from the actual rows, no message can be kept while the
   // secrets it points at are lost, and an import's marker is recorded
   // exactly when the messages it counts are.
+  let committed: Array<number | null>;
   try {
-    await insertMessagesWithCount(
+    committed = await insertMessagesWithCount(
       orgDb,
       redacted.map((m, i) => ({
         id: m.id,
@@ -465,6 +468,15 @@ export const appendMessagesWithContext = trackOrgWriter(async function appendMes
 
   // Committed. Nothing below may throw (see the doc comment).
   //
+  // The sequences the messages got as they committed. A search chunk's id is
+  // derived from its sequences, so chunking with a stale number would replace
+  // another append's chunk (engram#905).
+  committed.forEach((sequence, i) => {
+    if (sequence === null) return;
+    messages[i].sequence = sequence;
+    redacted[i].sequence = sequence;
+  });
+
   // Files these messages name (engram#829) now belong to them. Read from the
   // text as sent, so a redaction can't hide an id. An unlinked upload is
   // kept a day before the sweep, so a failure here loses nothing at once.

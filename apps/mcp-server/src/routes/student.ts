@@ -64,6 +64,17 @@ const SEND_FAILED = {
     "or write to hello@getengram.app.",
 } as const;
 
+/**
+ * The website gave no answer, so the email may still arrive. Its link works if
+ * it does, and the attempt counts against the daily cap.
+ */
+const SEND_UNCONFIRMED = {
+  error: "send_unconfirmed",
+  message:
+    "We couldn't confirm the email was sent, and it may still arrive. Check your inbox and spam " +
+    "folder for a few minutes before trying again.",
+} as const;
+
 /** The worker cannot ask engram-web for mail at all: no website or bearer configured. */
 const EMAIL_UNAVAILABLE = {
   error: "email_unavailable",
@@ -71,14 +82,22 @@ const EMAIL_UNAVAILABLE = {
     "Verification emails can't be sent right now. Try again later, or write to hello@getengram.app.",
 } as const;
 
-type SendOutcome = "sent" | "invalid_to" | "failed";
+type SendOutcome = "sent" | "invalid_to" | "failed" | "unknown";
 
 /**
- * Ask engram-web to mail the verification link. Only a 2xx means it was sent.
- * A 400 naming the recipient ({error: "invalid_to"}) means the website refused
- * the address itself. Any other answer, a network error, or no answer within
- * VERIFY_SEND_TIMEOUT_MS is a failure to send: the website also answers 400
- * for its own configuration faults, which are not the address's.
+ * Ask engram-web to mail the verification link.
+ *
+ * - A 2xx means it was sent.
+ * - A 400 naming the recipient ({error: "invalid_to"}) means the website
+ *   refused the address itself.
+ * - Any other answer from the website means it sent nothing ("failed"). Its
+ *   route answers only after the mail server has taken the email, and answers
+ *   500 when that fails. It also answers 400 for its own configuration
+ *   faults, which are not the address's.
+ * - No answer from the website is "unknown": VERIFY_SEND_TIMEOUT_MS passed,
+ *   the connection failed, or the platform answered in its place (502, 504).
+ *   The website may still deliver the email after the worker has stopped
+ *   waiting for it.
  */
 async function sendVerifyEmail(
   env: Env,
@@ -86,27 +105,32 @@ async function sendVerifyEmail(
   orgId: string,
   payload: { to: string; verify_url: string; expires_minutes: number },
 ): Promise<SendOutcome> {
+  let res: Response;
   try {
-    const res = await fetch(`${env.APP_URL}/api/email/student-verify`, {
+    res = await fetch(`${env.APP_URL}/api/email/student-verify`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(VERIFY_SEND_TIMEOUT_MS),
     });
-    if (res.ok) return "sent";
-    let refusedRecipient = false;
-    if (res.status === 400) {
-      const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
-      refusedRecipient = body?.error === "invalid_to";
-    }
-    console.error(`[student] verify email not sent for org ${orgId}: HTTP ${res.status}`);
-    return refusedRecipient ? "invalid_to" : "failed";
   } catch (err) {
     console.error(
-      `[student] verify email not sent for org ${orgId}: ${err instanceof Error ? err.message : err}`,
+      `[student] verify email unconfirmed for org ${orgId}: ${err instanceof Error ? err.message : err}`,
     );
-    return "failed";
+    return "unknown";
   }
+  if (res.ok) return "sent";
+  if (res.status === 502 || res.status === 504) {
+    console.error(`[student] verify email unconfirmed for org ${orgId}: HTTP ${res.status}`);
+    return "unknown";
+  }
+  let refusedRecipient = false;
+  if (res.status === 400) {
+    const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+    refusedRecipient = body?.error === "invalid_to";
+  }
+  console.error(`[student] verify email not sent for org ${orgId}: HTTP ${res.status}`);
+  return refusedRecipient ? "invalid_to" : "failed";
 }
 
 // The org's billing status is account administration, not memory: a
@@ -178,15 +202,28 @@ student.post("/verify", async (c) => {
     return c.json(EMAIL_UNAVAILABLE, 503);
   }
 
-  // Rate limit per org per day. The token itself is unguessable, so this
-  // guards against using us to send mail at someone, not against brute force.
-  const recent = await c.env.DB.prepare(
-    `SELECT COUNT(*) AS n FROM student_verifications
-     WHERE organization_id = ? AND created_at > datetime('now', '-1 day')`,
+  // Reuses the API-key generator purely for its CSPRNG output shape; only
+  // the hash is persisted, and the raw value is emailed once and forgotten.
+  const { raw: token } = generateApiKeyRaw();
+  const tokenHash = await hashApiKey(token);
+  const id = generateId("stv");
+
+  // Written before the send, so the link works the moment it arrives, and
+  // only while the org has sent fewer than MAX_SENDS_PER_DAY in a day. The
+  // token is unguessable, so the cap guards against using us to send mail at
+  // someone, not against brute force. The count and the insert are one
+  // statement, and D1 runs one statement at a time. When they were separate,
+  // requests sent together all counted before any of them inserted, and all
+  // of them sent.
+  const claimed = await c.env.DB.prepare(
+    `INSERT INTO student_verifications (id, organization_id, email, token_hash)
+     SELECT ?, ?, ?, ?
+      WHERE (SELECT COUNT(*) FROM student_verifications
+              WHERE organization_id = ? AND created_at > datetime('now', '-1 day')) < ?`,
   )
-    .bind(auth.organizationId)
-    .first<{ n: number }>();
-  if ((recent?.n ?? 0) >= MAX_SENDS_PER_DAY) {
+    .bind(id, auth.organizationId, email, tokenHash, auth.organizationId, MAX_SENDS_PER_DAY)
+    .run();
+  if (!(claimed.meta.changes > 0)) {
     return c.json(
       {
         error: "rate_limited",
@@ -196,30 +233,17 @@ student.post("/verify", async (c) => {
     );
   }
 
-  // Reuses the API-key generator purely for its CSPRNG output shape; only
-  // the hash is persisted, and the raw value is emailed once and forgotten.
-  const { raw: token } = generateApiKeyRaw();
-  const tokenHash = await hashApiKey(token);
-  const id = generateId("stv");
-
-  // Written before the send, so the link works the moment it arrives.
-  await c.env.DB.prepare(
-    `INSERT INTO student_verifications (id, organization_id, email, token_hash)
-     VALUES (?, ?, ?, ?)`,
-  )
-    .bind(id, auth.organizationId, email, tokenHash)
-    .run();
-
   const outcome = await sendVerifyEmail(c.env, bearer, auth.organizationId, {
     to: email,
     verify_url: `${c.env.APP_URL}/student/confirm?token=${encodeURIComponent(token)}`,
     expires_minutes: TOKEN_TTL_MINUTES,
   });
-  const delivered = outcome === "sent";
 
-  // A link that never reached an inbox cannot be redeemed, and its row would
-  // use up one of the day's attempts on nothing (the claim flow does the same).
-  if (!delivered) {
+  // When the website said it sent nothing, the row goes: the attempt uses
+  // none of the day's five, and no link is left that no inbox holds (the
+  // claim flow does the same). Without an answer the email may still arrive,
+  // so the row stays: its link works if it does, and the attempt counts.
+  if (outcome === "failed" || outcome === "invalid_to") {
     await c.env.DB.prepare(`DELETE FROM student_verifications WHERE id = ?`).bind(id).run();
   }
 
@@ -230,12 +254,14 @@ student.post("/verify", async (c) => {
     "student.verify_sent",
     "organization",
     auth.organizationId,
-    { domain: emailDomain(email), delivered },
+    // null: no answer, so nobody knows.
+    { domain: emailDomain(email), delivered: outcome === "sent" ? true : outcome === "unknown" ? null : false },
   );
 
   // Only an email engram-web accepted is reported as sent.
   if (outcome === "invalid_to") return c.json(INVALID_EMAIL, 400);
   if (outcome === "failed") return c.json(SEND_FAILED, 503);
+  if (outcome === "unknown") return c.json(SEND_UNCONFIRMED, 503);
   return c.json({
     sent: true,
     email,

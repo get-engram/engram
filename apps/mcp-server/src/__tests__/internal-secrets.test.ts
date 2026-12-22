@@ -446,6 +446,22 @@ describe("route sends to engram-web", () => {
       await next();
     });
     a.route("/api/student", student);
+    // The route writes its row and checks the daily cap in one INSERT …
+    // SELECT, which this mock cannot evaluate. It reports the one row SQLite
+    // would write; education-verification.d1 runs the real statement.
+    const db = createMockD1();
+    const prepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      const stmt = prepare(sql);
+      if (!/^\s*INSERT INTO student_verifications/.test(sql)) return stmt;
+      return {
+        ...stmt,
+        bind: (...args: unknown[]) => ({
+          ...stmt.bind(...args),
+          run: async () => ({ results: [], success: true, meta: { changes: 1 } }),
+        }),
+      };
+    }) as typeof db.prepare;
     const res = await a.request(
       "/api/student/verify",
       {
@@ -453,7 +469,7 @@ describe("route sends to engram-web", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ email: "ada@university.edu" }),
       },
-      { ...createMockEnv(createMockD1()), APP_URL, ...ALL },
+      { ...createMockEnv(db), APP_URL, ...ALL },
     );
     expect(res.status).toBe(200);
     expect(posts.map((p) => [p.url, p.auth])).toEqual([

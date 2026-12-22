@@ -19,10 +19,16 @@ import type { Env } from "../types.js";
  *   pass as a university address and was mailed whole, so the link went to
  *   eve@example.com.
  * - The address is stored and mailed in canonical form.
- * - Only an email engram-web accepted is reported as sent. Any other outcome
- *   is 503 send_failed and deletes the row, so a failure uses none of the
- *   day's five attempts. Only a website 400 naming the recipient
- *   ({error: "invalid_to"}) blames the address: 400 invalid_email.
+ * - Only an email engram-web accepted is reported as sent.
+ *   - When the website answers that it sent nothing, the row is deleted and
+ *     the answer is 503 send_failed, so a failure uses none of the day's five
+ *     attempts. Only a website 400 naming the recipient
+ *     ({error: "invalid_to"}) blames the address: 400 invalid_email.
+ *   - With no answer (the time limit, a failed connection, a platform 502 or
+ *     504) the email may still arrive. The row stays, so its link works and
+ *     the attempt counts: 503 send_unconfirmed.
+ * - The daily cap is checked in the statement that writes the row, so
+ *   requests sent together cannot pass it.
  * - /confirm checks the stored address again, so a crafted row written
  *   before this change never becomes the org's university address.
  * - The reminder cron mails only a plain address, with a time limit.
@@ -43,6 +49,12 @@ const SEND_FAILED = {
   message:
     "We couldn't send the email to that address. Check it and try again in a few minutes, " +
     "or write to hello@getengram.app.",
+};
+const SEND_UNCONFIRMED = {
+  error: "send_unconfirmed",
+  message:
+    "We couldn't confirm the email was sent, and it may still arrive. Check your inbox and spam " +
+    "folder for a few minutes before trying again.",
 };
 const EMAIL_UNAVAILABLE = {
   error: "email_unavailable",
@@ -338,6 +350,55 @@ describe("university-address verification, against real SQLite", () => {
       expect(web).toHaveLength(5);
     });
 
+    it("never passes the daily cap, even for requests sent together", async () => {
+      const answers = await Promise.all(Array.from({ length: 12 }, () => verify(`ada@${UNI}`)));
+      expect(answers.map((a) => a.status).sort()).toEqual([...Array(5).fill(200), ...Array(7).fill(429)]);
+      expect(await rows()).toHaveLength(5);
+      expect(web).toHaveLength(5);
+    });
+
+    it("a failed attempt removes only its own row: the links already sent still work and still count", async () => {
+      for (let i = 1; i <= 4; i++) expect((await verify(`ada@${UNI}`)).status, `send ${i}`).toBe(200);
+      const firstToken = tokenOf(web[0].body.verify_url);
+      answer = () => json({ error: "internal" }, 500);
+      expect(await verify(`ada@${UNI}`)).toEqual({ status: 503, body: SEND_FAILED });
+      expect(await rows()).toHaveLength(4);
+      answer = () => json({ sent: true }, 200);
+      expect((await verify(`ada@${UNI}`)).status).toBe(200);
+      expect(await verify(`ada@${UNI}`)).toMatchObject({ status: 429, body: { error: "rate_limited" } });
+      expect(await confirm(firstToken)).toMatchObject({ status: 200, body: { verified: true } });
+    });
+
+    it("counts an attempt the website never answered, and its link works if the email arrives late", async () => {
+      shortLimits();
+      const unanswered: Array<(c: WebCall) => Response | Promise<Response>> = [
+        (c) => noAnswer(c.signal),
+        () => {
+          throw new TypeError("fetch failed");
+        },
+        () => new Response("Bad Gateway", { status: 502 }),
+        () => new Response("An error occurred with your deployment", { status: 504 }),
+        (c) => noAnswer(c.signal),
+      ];
+      for (const [i, reply] of unanswered.entries()) {
+        answer = reply;
+        expect(await verify(`ada@${UNI}`), `attempt ${i + 1}`).toEqual({ status: 503, body: SEND_UNCONFIRMED });
+      }
+      expect(await rows()).toHaveLength(5);
+      expect((await audits()).map((a) => a.delivered)).toEqual([null, null, null, null, null]);
+
+      // The five count: a sixth is refused before the website is asked.
+      answer = () => json({ sent: true }, 200);
+      expect(await verify(`ada@${UNI}`)).toMatchObject({ status: 429, body: { error: "rate_limited" } });
+      expect(web).toHaveLength(5);
+
+      // The first email arrives after all, and its link works.
+      expect(await confirm(tokenOf(web[0].body.verify_url))).toEqual({
+        status: 200,
+        body: { verified: true, email: `ada@${UNI}`, expires_in_months: 12 },
+      });
+    });
+
     it("blames the address only for a website 400 that names the recipient", async () => {
       answer = () => json({ error: "invalid_to" }, 400);
       expect(await verify(`ada@${UNI}`)).toEqual({ status: 400, body: INVALID_EMAIL });
@@ -360,20 +421,15 @@ describe("university-address verification, against real SQLite", () => {
       expect((await audits()).every((a) => a.delivered === false)).toBe(true);
     });
 
-    it("gives up on a website that never answers, after VERIFY_SEND_TIMEOUT_MS", async () => {
+    it("stops waiting for a website that never answers after VERIFY_SEND_TIMEOUT_MS, and keeps the row", async () => {
       shortLimits();
       answer = (c) => noAnswer(c.signal);
-      expect(await verify(`ada@${UNI}`)).toEqual({ status: 503, body: SEND_FAILED });
+      expect(await verify(`ada@${UNI}`)).toEqual({ status: 503, body: SEND_UNCONFIRMED });
       expect(VERIFY_SEND_TIMEOUT_MS).toBe(15_000);
       expect(AbortSignal.timeout).toHaveBeenCalledWith(VERIFY_SEND_TIMEOUT_MS);
       expect(web[0].signal?.aborted).toBe(true);
-      expect(await rows()).toEqual([]);
-
-      answer = () => {
-        throw new TypeError("fetch failed");
-      };
-      expect(await verify(`ada@${UNI}`)).toEqual({ status: 503, body: SEND_FAILED });
-      expect(await rows()).toEqual([]);
+      expect(await rows()).toEqual([{ email: `ada@${UNI}`, consumed_at: null }]);
+      expect(await audits()).toEqual([{ action: "student.verify_sent", domain: UNI, delivered: null }]);
     });
 
     it("says email is unavailable, before writing anything, when the website or its bearer is missing", async () => {
@@ -387,11 +443,23 @@ describe("university-address verification, against real SQLite", () => {
       expect(await audits()).toEqual([]);
     });
 
-    it("logs the org, never the address", async () => {
-      answer = () => json({ error: "internal" }, 500);
-      await verify(`ada@${UNI}`);
+    it("logs the org, never the address, on every path that logs", async () => {
+      shortLimits();
+      const replies: Array<(c: WebCall) => Response | Promise<Response>> = [
+        () => json({ error: "internal" }, 500),
+        () => json({ error: "invalid_to" }, 400),
+        (c) => noAnswer(c.signal),
+        () => {
+          throw new TypeError("fetch failed");
+        },
+        () => new Response("Bad Gateway", { status: 502 }),
+      ];
+      for (const reply of replies) {
+        answer = reply;
+        expect((await verify(`ada@${UNI}`)).status).not.toBe(200);
+      }
       await verify(`ada@${UNI}`, env({ INTERNAL_CRON_SECRET: undefined }));
-      expect(logged.length).toBeGreaterThanOrEqual(2);
+      expect(logged.length).toBeGreaterThanOrEqual(replies.length + 1);
       for (const line of logged) {
         expect(line).toContain(org);
         expect(line).not.toContain("@");
@@ -486,6 +554,25 @@ describe("university-address verification, against real SQLite", () => {
       expect(AbortSignal.timeout).toHaveBeenCalledWith(REVERIFY_SEND_TIMEOUT_MS);
       expect(logged.some((l) => l.includes("org_due_a"))).toBe(true);
     });
+
+    it("names only the org when a reminder fails, whichever way it fails", async () => {
+      shortLimits();
+      await dueStudent("org_due_x", "owner-x@example.com", `ada@${UNI}`);
+      await dueStudent("org_due_y", "owner-y@example.com", `bea@${UNI}`);
+      await dueStudent("org_due_z", "owner-z@example.com", `cy@${UNI}`);
+      answer = (c) => {
+        if (c.body.to === `ada@${UNI}`) return noAnswer(c.signal);
+        if (c.body.to === `bea@${UNI}`) return json({ error: "internal" }, 500);
+        throw new TypeError("fetch failed");
+      };
+
+      expect(await sendStudentReverifyReminders(env())).toBe(0);
+      expect(web).toHaveLength(3);
+      for (const id of ["org_due_x", "org_due_y", "org_due_z"]) {
+        expect(logged.filter((l) => l.includes(id)), id).toHaveLength(1);
+      }
+      for (const line of logged) expect(line).not.toContain("@");
+    });
   });
 
   it("every statement these paths issue seeks an index, with and without planner statistics", async () => {
@@ -501,6 +588,9 @@ describe("university-address verification, against real SQLite", () => {
     const statements = [...new Set(rec.sql)].filter((q) => /student_verifications|student_email|student_expires_at/.test(q));
     expect(statements.some((q) => /^\s*DELETE FROM student_verifications/.test(q))).toBe(true);
     expect(statements.some((q) => /AND deleted_at IS NULL/.test(q) && /UPDATE organizations/.test(q))).toBe(true);
+    // The cap and the row are one statement, and it counts through the org index.
+    expect(statements.some((q) => /INSERT INTO student_verifications[\s\S]*SELECT COUNT\(\*\)/.test(q))).toBe(true);
+    expect(statements.some((q) => /^\s*SELECT COUNT\(\*\)/.test(q))).toBe(false);
     for (const [name, planner] of [
       ["without statistics", db],
       ["with statistics", busy],
@@ -509,8 +599,12 @@ describe("university-address verification, against real SQLite", () => {
         const plan = await planOf(planner, sql);
         const label = `${name}: ${sql.replace(/\s+/g, " ").trim()}\n${plan.join("\n")}`;
         expect(plan.filter((line) => /^SCAN (organizations|student_verifications)\b/.test(line)), label).toEqual([]);
-        if (!/^\s*INSERT\b/i.test(sql)) {
+        // Only an INSERT … VALUES reads nothing.
+        if (!/^\s*INSERT\b[\s\S]*\bVALUES\b/i.test(sql)) {
           expect(plan.some((line) => /^SEARCH (organizations|student_verifications) USING /.test(line)), label).toBe(true);
+        }
+        if (/^\s*INSERT INTO student_verifications/.test(sql)) {
+          expect(plan, label).toContainEqual(expect.stringMatching(/USING (COVERING )?INDEX idx_student_verifications_org \(organization_id=\? AND created_at>\?\)/));
         }
       }
     }

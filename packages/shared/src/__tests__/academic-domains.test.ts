@@ -1,17 +1,54 @@
 import { describe, it, expect } from "vitest";
 import { isAcademicEmail, emailDomain } from "../academic-domains.js";
+import { NOT_PLAIN_ADDRESSES, PLAIN_ADDRESSES } from "./email-address-vectors.js";
 
 describe("emailDomain", () => {
   it("extracts and lowercases", () => {
     expect(emailDomain("First.Last@LeoMail.TAMUC.edu")).toBe("leomail.tamuc.edu");
+    expect(emailDomain("  ada@University.Example.EDU ")).toBe("university.example.edu");
   });
   it("rejects malformed addresses", () => {
     for (const bad of ["", "nope", "@x.edu", "a@", "a@b", "a b@c.edu"]) {
       expect(emailDomain(bad), bad).toBeNull();
     }
   });
-  it("uses the LAST @ so quoted locals don't fool it", () => {
-    expect(emailDomain("weird@name@ox.ac.uk")).toBe("ox.ac.uk");
+  it("rejects a second @ instead of reading the domain after the last one", () => {
+    // It used to answer "university.example.edu" here, and the whole string
+    // was then stored and mailed.
+    expect(emailDomain("weird@name@university.example.edu")).toBeNull();
+    expect(isAcademicEmail("weird@name@university.example.edu")).toBe(false);
+  });
+  it("reads the domain of every plain address", () => {
+    for (const [typed, canonical] of PLAIN_ADDRESSES) {
+      expect(emailDomain(typed), typed).toBe(canonical.slice(canonical.indexOf("@") + 1));
+    }
+  });
+});
+
+describe("emailDomain and isAcademicEmail refuse every input that is not one plain address", () => {
+  it.each(NOT_PLAIN_ADDRESSES)("%s", (_what, input) => {
+    expect(emailDomain(input)).toBeNull();
+    expect(isAcademicEmail(input)).toBe(false);
+  });
+
+  it("include the shapes the old rule read as a university address", () => {
+    // emailDomain used to answer with whatever followed the last "@".
+    const afterLastAt = (s: string) => s.slice(s.lastIndexOf("@") + 1);
+    const readAsUniversity = NOT_PLAIN_ADDRESSES.filter(
+      ([, input]) => typeof input === "string" && afterLastAt(input) === "university.example.edu",
+    ).map(([what]) => what);
+    expect(readAsUniversity).toEqual(
+      expect.arrayContaining([
+        "another address in angle brackets first",
+        "a list joined by a comma",
+        "a list joined by a semicolon",
+        "a quoted @",
+        "a comment",
+        "a second @",
+        "non-ASCII in the local part",
+        "255 characters",
+      ]),
+    );
   });
 });
 

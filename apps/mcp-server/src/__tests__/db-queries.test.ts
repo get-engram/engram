@@ -4,7 +4,6 @@ import {
   insertOrganization,
   getOrganizationById,
   insertApiKey,
-  getApiKeyByHash,
   updateApiKeyLastUsed,
   insertConversation,
   getConversationById,
@@ -44,27 +43,29 @@ describe("Organization queries", () => {
 });
 
 describe("API key queries", () => {
-  it("inserts and retrieves by hash", async () => {
+  // The auth lookup itself (getApiKeyWithOrg, with its seats join) is tested
+  // against real SQLite in seat-key-guard.d1.test.ts.
+  it("writes an owner key with no seat, and none recorded", async () => {
     await insertOrganization(db, "org_keys", "Key Org");
-    await insertApiKey(
-      db,
-      "key_1",
-      "org_keys",
-      "hash_abc",
-      "engram_sk_live_xxxx",
-      "test key"
-    );
-    const key = (await getApiKeyByHash(db, "hash_abc")) as Record<
+    await insertApiKey(db, "key_1", "org_keys", "hash_abc", "engram_sk_live_xxxx", "test key");
+    const key = (await db.prepare("SELECT * FROM api_keys WHERE key_hash = ?").bind("hash_abc").first()) as Record<
       string,
       unknown
     >;
     expect(key).not.toBeNull();
     expect(key.organization_id).toBe("org_keys");
+    expect(key.seat_id).toBeNull();
+    expect(key.minted_seat_id).toBeNull();
   });
 
-  it("returns null for non-existent hash", async () => {
-    const key = await getApiKeyByHash(db, "nonexistent");
-    expect(key).toBeNull();
+  it("records the seat a member's key was made for (engram#898)", async () => {
+    await insertApiKey(db, "key_2", "org_keys", "hash_def", "engram_sk_live_yyyy", "member key", "read", "seat_1");
+    const key = (await db.prepare("SELECT * FROM api_keys WHERE key_hash = ?").bind("hash_def").first()) as Record<
+      string,
+      unknown
+    >;
+    expect(key.seat_id).toBe("seat_1");
+    expect(key.minted_seat_id).toBe("seat_1");
   });
 });
 

@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { generateId, generateApiKeyRaw, hashApiKey, TIER_LIMITS } from "@getengram/shared";
-import { insertApiKey, getApiKeysByOrg, getApiKeyById, getApiKeyCount, revokeApiKey } from "@getengram/db";
+import { getApiKeysByOrg, getApiKeyById, getApiKeyCount, revokeApiKey, mintApiKeyStatement, rowsChanged } from "@getengram/db";
 import { ALL_SCOPES, hasScope, mintableScopes } from "../mcp/scopes.js";
 import { isExternalOAuthClient, isSeatMember } from "../mcp/auth-kind.js";
 import { audit } from "../services/audit.js";
@@ -75,8 +75,22 @@ keys.post("/", async (c) => {
   // A key inherits the minter's seat (engram#441). Before this, a Team
   // member's seat key minted a NULL-seat key — which authenticates as the
   // organization owner — so any member could escalate to owner in one call.
+  //
+  // The new key is made from the caller's own key row, so nothing is minted
+  // if that key was revoked, or its seat removed, after it authenticated
+  // this request (engram#898). Answer as the next request with it will be.
   const seatId = isSeatMember(auth) ? auth.seatId : null;
-  await insertApiKey(c.env.DB, id, auth.organizationId, keyHash, prefix, name, scopes.join(","), seatId);
+  const minted = await mintApiKeyStatement(c.env.DB, {
+    callerKeyId: auth.apiKeyId,
+    organizationId: auth.organizationId,
+    seatId,
+    id,
+    keyHash,
+    keyPrefix: prefix,
+    name,
+    scopes: scopes.join(","),
+  }).run();
+  if (!rowsChanged(minted)) return c.json({ error: "Invalid API key" }, 401);
   await audit(c.env.DB, auth.organizationId, auth.apiKeyId, "key.create", "api_key", id, {
     name,
     scopes,

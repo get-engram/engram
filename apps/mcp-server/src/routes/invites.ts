@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { generateId, generateApiKeyRaw, hashApiKey } from "@getengram/shared";
-import { insertApiKey, acceptSeat, getOrganizationById } from "@getengram/db";
+import { acceptInviteStatements, getOrganizationById, rowsChanged } from "@getengram/db";
 import { verifySupabaseJwt } from "../utils/jwt.js";
 import { audit } from "../services/audit.js";
 import type { Env } from "../types.js";
@@ -47,6 +47,10 @@ function isExpired(seat: SeatRow): boolean {
 invites.get("/:token", async (c) => {
   const seat = await findSeatByToken(c.env.DB, c.req.param("token"));
   if (!seat) return c.json({ error: "invite_not_found" }, 404);
+  // A used link keeps resolving, so the invite page can say it was used
+  // (engram#898). It may since have been forwarded or left in a chat, so it
+  // says only that: not the team, the address or the role.
+  if (seat.accepted_at) return c.json({ accepted: true, expired: false });
 
   const org = (await getOrganizationById(c.env.DB, seat.organization_id)) as
     | { name: string; tier: string }
@@ -127,31 +131,58 @@ invites.post("/accept", async (c) => {
     | null;
   if (!org || org.deleted_at) return c.json({ error: "organization_gone" }, 410);
 
-  // Accept + mint a seat-bound API key on the team org. The token hash is
-  // cleared so the invite link is single-use.
-  await acceptSeat(c.env.DB, seat.id);
-  // Clearing the hash makes the link single-use. The email is rewritten only
-  // to normalise case now that it is known to match the invited address.
-  await c.env.DB.prepare(
-    "UPDATE seats SET invite_token_hash = NULL, email = ? WHERE id = ?",
-  )
-    .bind(email, seat.id)
-    .run();
-
+  // Accept and mint the member's key in one transaction (engram#898), and
+  // only while the invite is still open under this exact token and inside
+  // its 14 days. As separate writes, an owner cancelling the invite at the
+  // same moment could leave a key whose seat the delete then blanked, which
+  // reads as the owner's, and two accepts of one link could both mint. The
+  // key is inserted from the seat row with the seat bound (engram#441), so it
+  // is never an owner-level credential. The invite's email is left as it was
+  // invited: the match above ignores case. The token hash is kept, so the
+  // used link answers "already used" rather than "not valid".
+  const tokenHash = await hashApiKey(body.token);
   const { raw, prefix } = generateApiKeyRaw();
   const keyId = generateId("key");
-  // Seat binding is part of the INSERT (engram#441): there is no window in
-  // which this key exists as an owner-level (null-seat) credential.
-  await insertApiKey(
-    c.env.DB,
+  const statements = acceptInviteStatements(c.env.DB, {
+    seatId: seat.id,
+    organizationId: seat.organization_id,
+    tokenHash,
     keyId,
-    seat.organization_id,
-    await hashApiKey(raw),
-    prefix,
-    `Seat — ${email}`,
-    "read,write,search,delete",
-    seat.id,
-  );
+    keyHash: await hashApiKey(raw),
+    keyPrefix: prefix,
+    keyName: `Seat — ${email}`,
+    scopes: "read,write,search,delete",
+  });
+  let accepted: boolean;
+  try {
+    const [minted, marked] = await c.env.DB.batch(statements);
+    accepted = rowsChanged(minted) && rowsChanged(marked);
+  } catch (err) {
+    // The batch can commit and still lose its reply. If the key is there, the
+    // invite was accepted and the key held here is the member's.
+    const landed = await c.env.DB.prepare("SELECT 1 AS ok FROM api_keys WHERE id = ? AND seat_id = ?")
+      .bind(keyId, seat.id)
+      .first();
+    if (!landed) throw err;
+    accepted = true;
+  }
+  if (!accepted) {
+    // Accepted, re-sent, cancelled or expired since it was read above, or the
+    // organization was deleted: answer as a fresh read would, so the invite
+    // page shows the right words.
+    const now = await c.env.DB.prepare(
+      "SELECT accepted_at, invited_at, invite_token_hash FROM seats WHERE id = ? AND +organization_id = ?",
+    )
+      .bind(seat.id, seat.organization_id)
+      .first<{ accepted_at: string | null; invited_at: string; invite_token_hash: string | null }>();
+    if (now?.accepted_at) return c.json({ error: "already_accepted" }, 409);
+    const orgNow = (await getOrganizationById(c.env.DB, seat.organization_id)) as { deleted_at?: string | null } | null;
+    if (!orgNow || orgNow.deleted_at) return c.json({ error: "organization_gone" }, 410);
+    if (now && now.invite_token_hash === tokenHash && isExpired({ ...seat, ...now })) {
+      return c.json({ error: "invite_expired" }, 410);
+    }
+    return c.json({ error: "invite_not_found" }, 404);
+  }
 
   await audit(c.env.DB, seat.organization_id, keyId, "seat.accepted", "seat", seat.id, {
     email,

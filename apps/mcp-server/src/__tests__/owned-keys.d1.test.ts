@@ -29,6 +29,8 @@ const MEMBER_REVOKED = hash("member-revoked");
 const OTHER_MEMBER = hash("other-member");
 const OTHER_ORG = hash("other-org");
 const UNKNOWN = hash("never-minted");
+/** A key of a member who is then removed from the team (engram#898). */
+const REMOVED_MEMBER = hash("removed-member");
 const ALL = [
   OWNER_ACTIVE,
   OWNER_REVOKED,
@@ -59,6 +61,7 @@ describe("owned key hashes (engram#594), against real SQLite", () => {
     for (const [id, email] of [
       ["seat_member", "member@example.test"],
       ["seat_colleague", "colleague@example.test"],
+      ["seat_gone", "gone@example.test"],
     ]) {
       await db
         .prepare("INSERT INTO seats (id, organization_id, email) VALUES (?, 'org_team', ?)")
@@ -89,6 +92,7 @@ describe("owned key hashes (engram#594), against real SQLite", () => {
     await key("k5", "org_team", MEMBER_REVOKED, "seat_member", "revoked");
     await key("k6", "org_team", OTHER_MEMBER, "seat_colleague");
     await key("k7", "org_other", OTHER_ORG, null);
+    await key("k8", "org_team", REMOVED_MEMBER, "seat_gone");
   }, 60_000);
 
   afterAll(async () => {
@@ -109,6 +113,15 @@ describe("owned key hashes (engram#594), against real SQLite", () => {
     it("claims nothing for another organization", async () => {
       expect(await getOwnedKeyHashes(db, "org_other", null, [OWNER_ACTIVE, MEMBER_ACTIVE])).toEqual([]);
       expect(await getOwnedKeyHashes(db, "org_other", null, [OTHER_ORG])).toEqual([OTHER_ORG]);
+    });
+
+    it("gives a removed member's keys to nobody: not to the owner (engram#898)", async () => {
+      expect(await getOwnedKeyHashes(db, "org_team", "seat_gone", [REMOVED_MEMBER])).toEqual([REMOVED_MEMBER]);
+      // Removing the seat revokes its keys and blanks their seat_id; the key
+      // still records the seat it was made for, so it never reads as the owner's.
+      await db.prepare("DELETE FROM seats WHERE id = 'seat_gone'").run();
+      expect(await getOwnedKeyHashes(db, "org_team", null, [REMOVED_MEMBER, OWNER_ACTIVE])).toEqual([OWNER_ACTIVE]);
+      expect(await getOwnedKeyHashes(db, "org_team", "seat_member", [REMOVED_MEMBER])).toEqual([]);
     });
 
     it(`takes ${MAX_OWNED_KEY_HASHES} hashes in one query, and refuses more`, async () => {

@@ -65,7 +65,9 @@ function stubDb(seatEmail: string | null) {
       };
       return stmt;
     },
-    batch: async () => [],
+    // Accepting is one batch (the key insert and the seat update together):
+    // record each statement as a write, as run() does.
+    batch: async (stmts: Array<{ run: () => Promise<unknown> }>) => Promise.all(stmts.map((st) => st.run())),
   } as unknown as D1Database;
   return { db, writes };
 }

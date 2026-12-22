@@ -1,6 +1,16 @@
 import { Hono } from "hono";
 import { generateId, hashApiKey } from "@getengram/shared";
-import { insertSeat, getSeatsByOrg, getSeatCount, getSeatByEmail, deleteSeat, getOrganizationById, revokeApiKeysBySeat } from "@getengram/db";
+import {
+  insertSeat,
+  getSeatsByOrg,
+  getSeatCount,
+  getSeatByEmail,
+  getOrganizationById,
+  removeSeatStatements,
+  resendInviteStatement,
+  rowsChanged,
+} from "@getengram/db";
+import { audit } from "../services/audit.js";
 import {
   denyExternalOAuthClient,
   denyUnlessFirstPartyWrite,
@@ -117,6 +127,7 @@ seats.post("/", async (c) => {
   await c.env.DB.prepare("UPDATE seats SET invite_token_hash = ? WHERE id = ?")
     .bind(await hashApiKey(inviteToken), id)
     .run();
+  await audit(c.env.DB, auth.organizationId, auth.apiKeyId, "seat.invited", "seat", id, { role });
 
   return c.json(
     { id, email: body.email, role, status: "invited", invite_token: inviteToken },
@@ -142,12 +153,22 @@ seats.patch("/:id", async (c) => {
   if (body.role !== "admin" && body.role !== "member") {
     return c.json({ error: "invalid_role", allowed: ["admin", "member"] }, 400);
   }
+  const seat = await c.env.DB.prepare("SELECT role FROM seats WHERE id = ? AND +organization_id = ?")
+    .bind(seatId, auth.organizationId)
+    .first<{ role: string }>();
+  if (!seat) return c.json({ error: "seat_not_found" }, 404);
   const result = await c.env.DB.prepare(
-    "UPDATE seats SET role = ? WHERE id = ? AND organization_id = ?",
+    "UPDATE seats SET role = ? WHERE id = ? AND +organization_id = ?",
   )
     .bind(body.role, seatId, auth.organizationId)
     .run();
-  if (result.meta?.changes === 0) return c.json({ error: "seat_not_found" }, 404);
+  if (!rowsChanged(result)) return c.json({ error: "seat_not_found" }, 404);
+  if (seat.role !== body.role) {
+    await audit(c.env.DB, auth.organizationId, auth.apiKeyId, "seat.role_changed", "seat", seatId, {
+      from: seat.role,
+      to: body.role,
+    });
+  }
   return c.json({ id: seatId, role: body.role });
 });
 
@@ -159,7 +180,7 @@ seats.post("/:id/resend", async (c) => {
   if (denied) return denied;
   const seatId = c.req.param("id");
   const seat = await c.env.DB.prepare(
-    "SELECT id, email, accepted_at FROM seats WHERE id = ? AND organization_id = ?",
+    "SELECT id, email, accepted_at FROM seats WHERE id = ? AND +organization_id = ?",
   )
     .bind(seatId, auth.organizationId)
     .first<{ id: string; email: string; accepted_at: string | null }>();
@@ -170,32 +191,38 @@ seats.post("/:id/resend", async (c) => {
   crypto.getRandomValues(tokenBytes);
   const inviteToken =
     "inv_" + Array.from(tokenBytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  await c.env.DB.prepare(
-    "UPDATE seats SET invite_token_hash = ?, invited_at = datetime('now') WHERE id = ?",
-  )
-    .bind(await hashApiKey(inviteToken), seatId)
-    .run();
+  // Only while the seat is still pending: an accept that lands between the
+  // read above and this write keeps its seat as accepted.
+  const resent = await resendInviteStatement(
+    c.env.DB,
+    seatId,
+    auth.organizationId,
+    await hashApiKey(inviteToken),
+  ).run();
+  if (!rowsChanged(resent)) {
+    const still = await c.env.DB.prepare("SELECT accepted_at FROM seats WHERE id = ? AND +organization_id = ?")
+      .bind(seatId, auth.organizationId)
+      .first<{ accepted_at: string | null }>();
+    return still ? c.json({ error: "already_accepted" }, 409) : c.json({ error: "seat_not_found" }, 404);
+  }
+  await audit(c.env.DB, auth.organizationId, auth.apiKeyId, "seat.invite_resent", "seat", seatId);
 
   return c.json({ id: seatId, email: seat.email, invite_token: inviteToken });
 });
 
-// Remove a seat (and revoke its API keys)
+// Remove a seat and revoke its API keys, in one transaction (engram#898).
+// As two requests, a key the member minted between them outlived the revoke,
+// and the delete then blanked its seat, which reads as the owner's. Both
+// statements are scoped to this org: seat ids are globally unique, and a bare
+// id would let one owner remove another tenant's seat and revoke its keys.
 seats.delete("/:id", async (c) => {
   const auth = c.get("auth");
   const denied = denySeatChange(c);
   if (denied) return denied;
   const seatId = c.req.param("id");
-  // Verify the seat belongs to the caller's org BEFORE deleting. Seat ids are
-  // globally unique, so deleteSeat/revokeApiKeysBySeat by bare id would let an
-  // owner remove another tenant's seat and revoke its keys — a cross-tenant
-  // write. Scope the lookup to this org and 404 otherwise.
-  const seat = await c.env.DB
-    .prepare("SELECT id FROM seats WHERE id = ? AND organization_id = ?")
-    .bind(seatId, auth.organizationId)
-    .first<{ id: string }>();
-  if (!seat) return c.json({ error: "seat_not_found" }, 404);
-  await revokeApiKeysBySeat(c.env.DB, seatId);
-  await deleteSeat(c.env.DB, seatId);
+  const [, deleted] = await c.env.DB.batch(removeSeatStatements(c.env.DB, seatId, auth.organizationId));
+  if (!rowsChanged(deleted)) return c.json({ error: "seat_not_found" }, 404);
+  await audit(c.env.DB, auth.organizationId, auth.apiKeyId, "seat.removed", "seat", seatId);
   return c.json({ removed: true });
 });
 

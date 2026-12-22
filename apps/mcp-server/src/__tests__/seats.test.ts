@@ -246,32 +246,10 @@ describe("POST /api/seats/:id/accept", () => {
 // Tests: DELETE /api/seats/:id — Remove a seat
 // ---------------------------------------------------------------------------
 
-describe("DELETE /api/seats/:id", () => {
-  it("removes a seat", async () => {
-    const db = createMockD1();
-    const env = createSeatsEnv(db);
-    const auth: AuthContext = { organizationId: "org_1", apiKeyId: "key_1", tier: "team", scopes: ["read", "write", "search", "delete"] };
-    await insertOrgWithSeatLimit(db, "org_1", "Test Org", "test@example.com", "team", 5);
-
-    const app = createSeatsApp(env, auth);
-
-    // Invite
-    const inviteRes = await app.request("/api/seats", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: "remove@example.com" }),
-    }, env);
-    const { id } = await inviteRes.json() as { id: string };
-
-    // Delete
-    const res = await app.request(`/api/seats/${id}`, {
-      method: "DELETE",
-    }, env);
-    expect(res.status).toBe(200);
-    const data = await res.json() as { removed: boolean };
-    expect(data.removed).toBe(true);
-  });
-});
+// DELETE /api/seats/:id revokes and deletes in one batch, judged by how many
+// rows the delete changed (engram#898), which the mock D1 does not report.
+// It is tested against real SQLite, with concurrent requests, in
+// seat-removal-race.d1.test.ts.
 
 // ---------------------------------------------------------------------------
 // Tests: Webhook quantity sync (via billing webhook)

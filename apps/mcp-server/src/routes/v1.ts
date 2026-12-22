@@ -10,6 +10,7 @@ import {
   getConversationById,
 } from "@getengram/db";
 import {
+  callerTags,
   createConversationDedup,
   getConversation,
   deleteConversation,
@@ -17,6 +18,7 @@ import {
   updateMessage,
   deleteMessage,
 } from "../services/conversation.js";
+import { canModifyConversation } from "../services/spaces.js";
 import {
   checkConversationLimit,
   checkAndTrackSearch,
@@ -112,7 +114,8 @@ v1.post("/conversations", async (c) => {
     auth.organizationId,
     parsed.data.title,
     parsed.data.agent_id,
-    parsed.data.tags,
+    // Never the tag that marks the default Memory: only the server sets it.
+    callerTags(parsed.data.tags),
     parsed.data.metadata as Record<string, unknown>,
     { seatId: auth.seatId, visibility: parsed.data.visibility },
     where.main,
@@ -186,6 +189,9 @@ v1.get("/conversations", async (c) => {
       ...conv,
       tags: JSON.parse((conv.tags as string) || "[]"),
       metadata: JSON.parse((conv.metadata as string) || "{}"),
+      // Whether this caller may delete it or change its messages and files:
+      // a Team member only what their seat started (canModifyConversation).
+      can_modify: canModifyConversation(auth, conv),
     }),
   );
 
@@ -221,8 +227,9 @@ v1.get("/conversations/:id", async (c) => {
   if (!result) return c.json({ error: "conversation_not_found" }, 404);
 
   // Strip internal fields and honor the org's privacy setting, exactly
-  // like the MCP tool.
-  const { organization_id: _o, ...conversation } = result.conversation;
+  // like the MCP tool. can_modify is what the list says of it too.
+  const { organization_id: _o, ...projected } = result.conversation;
+  const conversation = { ...projected, can_modify: result.canModify };
   const privacy = await loadPrivacy(c.env.DB, auth.organizationId);
   const messages = result.messages.map((m) => {
     const {
@@ -255,8 +262,10 @@ v1.delete("/conversations/:id", async (c) => {
 
   const conversationId = c.req.param("id");
   // Decided while the conversation still exists: a private one sends nothing
-  // (engram#895).
+  // (engram#895). Only read: a refused delete leaves no trace.
   const event = await prepareWebhookEvent(c.env, auth, "conversation.deleted", { conversation_id: conversationId });
+  // A conversation another seat started throws the 403
+  // not_conversation_creator before anything is deleted.
   const deleted = await deleteConversation(c.env, auth.organizationId, conversationId, auth);
   if (!deleted) return c.json({ error: "conversation_not_found" }, 404);
 

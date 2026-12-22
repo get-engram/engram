@@ -92,14 +92,56 @@ export const DEFAULT_CONVERSATION_TAG = "__engram_default__";
 /**
  * Find the org's default memory conversation (the one append_messages writes
  * to when no conversation_id is supplied). Returns its id or null.
+ *
+ * The default is the organization's own: started by no seat (seat_id NULL)
+ * and shared. A conversation a Team member started, or a private one, is
+ * never taken for it, whatever its tags say.
+ *
+ * Read through the tag index, the conversation_tags rows insertConversation
+ * writes in the same batch as the conversation: a seek of the
+ * organization's few tagged rows, then each one's conversation by primary
+ * key. INDEXED BY and CROSS JOIN fix that order. Left to choose, the
+ * planner walks the organization's conversations by idx_conversations_created
+ * instead (engram#559): every conversation older than the default, each
+ * one's tags parsed. That was how this ran, which held D1 for every account
+ * while it did.
+ *
+ * Ties keep the old pick. Two Memories made in the same second (two first
+ * saves at once) share a created_at; production has no planner statistics,
+ * so the old lookup walked idx_conversations_created backwards and met the
+ * later-inserted one first. rowid DESC says so explicitly, here and in the
+ * fallback, so saves keep landing where they did (found by the P06 review).
  */
 export function getDefaultConversationId(db: D1Database, organizationId: string) {
   return db
     .prepare(
+      `SELECT c.id FROM conversation_tags ct INDEXED BY idx_conversation_tags_org_tag
+       CROSS JOIN conversations c
+       WHERE ct.organization_id = ? AND ct.tag = ?
+         AND c.id = ct.conversation_id AND c.organization_id = ct.organization_id
+         AND c.seat_id IS NULL AND c.visibility = 'shared'
+       ORDER BY c.created_at, c.rowid DESC LIMIT 1`,
+    )
+    .bind(organizationId, DEFAULT_CONVERSATION_TAG)
+    .first<{ id: string }>();
+}
+
+/**
+ * The same default, read from the conversations.tags column: only for when
+ * getDefaultConversationId finds none, so a default whose tag-index row is
+ * missing is reused rather than joined by a second one. This walks the
+ * organization's conversations oldest first, parsing each one's tags, until
+ * it finds one; it runs once before an organization's first default save,
+ * and again only while an index row is missing.
+ */
+export function getUnindexedDefaultConversationId(db: D1Database, organizationId: string) {
+  return db
+    .prepare(
       `SELECT id FROM conversations
        WHERE organization_id = ?
+         AND seat_id IS NULL AND visibility = 'shared'
          AND EXISTS (SELECT 1 FROM json_each(tags) WHERE json_each.value = ?)
-       ORDER BY created_at LIMIT 1`,
+       ORDER BY created_at, rowid DESC LIMIT 1`,
     )
     .bind(organizationId, DEFAULT_CONVERSATION_TAG)
     .first<{ id: string }>();

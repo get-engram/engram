@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { ATTACHMENT_MAX_FILE_BYTES } from "@getengram/shared";
+import { ATTACHMENT_MAX_FILE_BYTES, CONVERSATION_MODIFY_REFUSAL } from "@getengram/shared";
 import { getConversationById, getOrganizationById } from "@getengram/db";
 import { dbFor } from "../services/shards.js";
 import {
@@ -15,7 +15,7 @@ import {
   type AttachmentRow,
 } from "../services/attachments.js";
 import { assertWritesEnabled } from "../services/conversation.js";
-import { canAccessConversation } from "../services/spaces.js";
+import { canAccessConversation, canModifyConversation } from "../services/spaces.js";
 import { audit } from "../services/audit.js";
 import { denyUnlessScope } from "./guards.js";
 import type { Env, AuthContext } from "../types.js";
@@ -47,11 +47,16 @@ async function visibleConversation(c: { env: Env }, auth: AuthContext, conversat
   return conv;
 }
 
-/** The file, if this caller may see its conversation. */
-async function visibleAttachment(c: { env: Env }, auth: AuthContext, id: string): Promise<AttachmentRow | null> {
+/** The file and its conversation, if this caller may see that conversation. */
+async function visibleAttachment(
+  c: { env: Env },
+  auth: AuthContext,
+  id: string,
+): Promise<{ row: AttachmentRow; conversation: Record<string, unknown> } | null> {
   const row = await getAttachment(c.env.DB, auth.organizationId, id);
   if (!row) return null;
-  return (await visibleConversation(c, auth, row.conversation_id)) ? row : null;
+  const conversation = await visibleConversation(c, auth, row.conversation_id);
+  return conversation ? { row, conversation } : null;
 }
 
 const notFound = { error: "not_found", message: "No such file." };
@@ -142,8 +147,9 @@ attachments.get("/:id", async (c) => {
   const auth = c.get("auth");
   const denied = denyUnlessScope(c, "read");
   if (denied) return denied;
-  const row = await visibleAttachment(c, auth, c.req.param("id"));
-  if (!row) return c.json(notFound, 404);
+  const found = await visibleAttachment(c, auth, c.req.param("id"));
+  if (!found) return c.json(notFound, 404);
+  const { row } = found;
   const obj = await c.env.CONTENT.get(attachmentKey(row.id));
   if (!obj) return c.json({ error: "missing", message: "This file's bytes are missing." }, 410);
   return fileResponse(obj, row);
@@ -153,9 +159,9 @@ attachments.get("/:id/url", async (c) => {
   const auth = c.get("auth");
   const denied = denyUnlessScope(c, "read");
   if (denied) return denied;
-  const row = await visibleAttachment(c, auth, c.req.param("id"));
-  if (!row) return c.json(notFound, 404);
-  const link = await signedAttachmentUrl(c.env, new URL(c.req.url).origin, row.id);
+  const found = await visibleAttachment(c, auth, c.req.param("id"));
+  if (!found) return c.json(notFound, 404);
+  const link = await signedAttachmentUrl(c.env, new URL(c.req.url).origin, found.row.id);
   if (!link) return c.json({ error: "unavailable", message: "Links are not set up on this server." }, 503);
   return c.json(link);
 });
@@ -164,8 +170,12 @@ attachments.delete("/:id", async (c) => {
   const auth = c.get("auth");
   const denied = denyUnlessScope(c, "delete");
   if (denied) return denied;
-  const row = await visibleAttachment(c, auth, c.req.param("id"));
-  if (!row) return c.json(notFound, 404);
+  const found = await visibleAttachment(c, auth, c.req.param("id"));
+  if (!found) return c.json(notFound, 404);
+  // The creator rule, as for the conversation's messages: a file in a
+  // conversation another seat started stays, and nothing is written.
+  if (!canModifyConversation(auth, found.conversation)) return c.json(CONVERSATION_MODIFY_REFUSAL, 403);
+  const { row } = found;
   await deleteAttachment(c.env, auth.organizationId, row.id);
   await audit(c.env.DB, auth.organizationId, auth.apiKeyId, "attachment.delete", "attachment", row.id, {
     conversation_id: row.conversation_id,

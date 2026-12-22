@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { createConversationDedup } from "../../services/conversation.js";
+import { callerTags, createConversationDedup } from "../../services/conversation.js";
 import { getOrgConversationCount } from "@getengram/db";
 import { checkConversationLimit } from "../../services/tier.js";
 import { emitWebhookEvent } from "../../services/webhooks.js";
@@ -97,7 +97,8 @@ export function registerCreateConversation(
         auth.organizationId,
         params.title,
         params.agent_id,
-        params.tags,
+        // Never the tag that marks the default Memory: only the server sets it.
+        callerTags(params.tags),
         params.metadata as Record<string, unknown>,
         { seatId: auth.seatId, visibility: params.visibility },
         where.main,

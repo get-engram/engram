@@ -57,13 +57,6 @@ const json = (body: unknown) => ({
   headers: { "content-type": "application/json" },
 });
 
-async function keyRow(db: D1Database, id: string) {
-  return db
-    .prepare("SELECT id, seat_id, revoked_at FROM api_keys WHERE id = ? AND organization_id = ?")
-    .bind(id, "org_test")
-    .first<{ id: string; seat_id: string | null }>();
-}
-
 // ── isSeatMember ──────────────────────────────────────────────────────────
 
 describe("isSeatMember", () => {
@@ -77,27 +70,11 @@ describe("isSeatMember", () => {
 });
 
 // ── keys: seat-bound minting ──────────────────────────────────────────────
-
-describe("POST /api/keys stamps the minter's seat (the escalation)", () => {
-  it("a Team member's key is bound to their seat, never a null-seat owner key", async () => {
-    const { db, env } = world();
-    const a = appAs(MEMBER, (x) => x.route("/api/keys", keys));
-    const res = await a.request("/api/keys", { method: "POST", ...json({ name: "laptop" }) }, env);
-    expect(res.status).toBe(201);
-    const { id } = (await res.json()) as { id: string };
-    const row = await keyRow(db, id);
-    expect(row?.seat_id).toBe("seat_member");
-  });
-
-  it("the owner's key carries no seat", async () => {
-    const { db, env } = world();
-    const a = appAs(OWNER, (x) => x.route("/api/keys", keys));
-    const res = await a.request("/api/keys", { method: "POST", body: "{}" }, env);
-    expect(res.status).toBe(201);
-    const { id } = (await res.json()) as { id: string };
-    expect((await keyRow(db, id))?.seat_id).toBeNull();
-  });
-});
+//
+// POST /api/keys makes the new key from the caller's own key row (engram#898),
+// which the mock D1 here cannot model. That a member's key is bound to their
+// seat and the owner's to none is tested against real SQLite, through the
+// whole app, in seat-removal-race.d1.test.ts.
 
 describe("GET /api/keys is seat-filtered", () => {
   it("a member lists only their own keys; the owner sees every key", async () => {

@@ -508,7 +508,7 @@ async function loadKeys() {
     '<tr><td><code>' + esc(k.prefix || '') + '…</code></td>' +
     '<td>' + esc(k.name || '') + '</td>' +
     '<td>' + esc(k.scopes || '') + '</td>' +
-    '<td>' + (k.seat_id ? esc(k.seat_id) : '<span class="muted">owner</span>') + '</td>' +
+    '<td>' + (k.seat_id ? esc(k.seat_id) : k.minted_seat_id ? '<span class="muted">removed seat ' + esc(k.minted_seat_id) + '</span>' : '<span class="muted">owner</span>') + '</td>' +
     '<td>' + (k.last_used_at ? shortTime(k.last_used_at) : '<span class="muted">never</span>') + '</td>' +
     '<td>' + shortTime(k.created_at) + '</td>' +
     '<td>' + (k.revoked_at ? '<span class="muted">revoked ' + shortTime(k.revoked_at) + '</span>' : '<span class="green">active</span>') + '</td>' +

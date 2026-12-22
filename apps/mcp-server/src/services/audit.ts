@@ -34,6 +34,12 @@ export type AuditAction =
   // An invite link presented by someone other than the invited address —
   // the signature of a forwarded or leaked invite.
   | "seat.accept_rejected"
+  // The owner's side of a seat's life (engram#898): ids and role only,
+  // never the invited address.
+  | "seat.invited"
+  | "seat.invite_resent"
+  | "seat.role_changed"
+  | "seat.removed"
   // Identity-layer actions (engram#475 audit). The entire api_keys lifecycle
   // and every org-email change were previously unaudited — the Oct 2026
   // lockout had to be reconstructed from timestamps.

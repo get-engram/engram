@@ -81,7 +81,55 @@ export type AuditAction =
   // old chunks are the last copy of that message's words, so they were
   // kept. Metadata names the messages and chunks — never the text. Each one
   // is a window whose search is stale until the body is restored.
-  | "index.reindex_kept";
+  | "index.reindex_kept"
+  // Declared ahead of the changes that write them, so none of those changes
+  // has to edit this union.
+  | "key.rename"
+  | "message.revisions.read"
+  | "conversation.visibility.update"
+  | "subscription.capacity"
+  | "billing.team_change"
+  | "billing.team_change_pending"
+  | "billing.seat_anomaly"
+  | "admin.user.education_set"
+  | "admin.user.education_cleared";
+
+/**
+ * The longest string an audit row keeps: resource_id, and each top-level
+ * string value in metadata, are clipped to it. Several are chosen by the
+ * caller (get_conversation's conversation_id, vault_get's name, a REST path
+ * segment) and were written whole, so one call could put a 100,000-character
+ * value in a row the audit log keeps for 90 days. At least
+ * MAX_SEARCH_QUERY_CHARS, so a search row still holds its whole query.
+ */
+export const AUDIT_STRING_MAX = 4_096;
+
+/**
+ * `value` cut to at most AUDIT_STRING_MAX UTF-16 code units. A cut that
+ * would separate the halves of a surrogate pair moves back one unit, so the
+ * kept text never ends in half a character.
+ */
+export function clipAuditString(value: string): string {
+  if (value.length <= AUDIT_STRING_MAX) return value;
+  const last = value.charCodeAt(AUDIT_STRING_MAX - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? AUDIT_STRING_MAX - 1 : AUDIT_STRING_MAX;
+  return value.slice(0, end);
+}
+
+/**
+ * Top-level strings clipped; every other value as it was. No caller nests
+ * caller-sized data: the arrays written today are key.create's scopes (a
+ * subset of the four scope names) and index.reindex_kept's message and chunk
+ * ids (generated ids, as many as one reindex window holds).
+ */
+function clipMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(metadata).map(([key, value]) => [
+      key,
+      typeof value === "string" ? clipAuditString(value) : value,
+    ]),
+  );
+}
 
 /**
  * Audit log entry. Never throws — audit logging should not break the
@@ -110,8 +158,8 @@ export async function audit(
     apiKeyId,
     action,
     resourceType: resourceType ?? null,
-    resourceId: resourceId ?? null,
-    metadata: metadata ?? {},
+    resourceId: typeof resourceId === "string" ? clipAuditString(resourceId) : (resourceId ?? null),
+    metadata: clipMetadata(metadata ?? {}),
   }).catch((err) => {
     console.error(`[audit] Failed to log ${action}:`, err);
   });

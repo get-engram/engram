@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getVaultEntriesByIds } from "@getengram/db";
 import { audit } from "../../services/audit.js";
 import { hasScope, scopeError } from "../scopes.js";
+import { VAULT_ENTRY_FIELD_MAX } from "../vault-limits.js";
 import type { Env, AuthContext } from "../../types.js";
 import { dbFor } from "../../services/shards.js";
 
@@ -31,9 +32,15 @@ export function registerResolveVault(
     async (params) => {
       const orgDb = await dbFor(env, auth.organizationId);
       if (!hasScope(auth, "read")) return scopeError("read");
+      // An id longer than append_messages accepts names no entry, so it is
+      // left out of the lookup and counted, never refused: the SDK asks for
+      // every [VAULT:…] token in a message's text, and one a person typed
+      // must not stop the real ones beside it from resolving.
+      const ids = params.vault_ids.filter((id) => id.length <= VAULT_ENTRY_FIELD_MAX);
+      const ignored = params.vault_ids.length - ids.length;
       const result = await getVaultEntriesByIds(
         orgDb,
-        params.vault_ids,
+        ids,
         auth.organizationId
       );
 
@@ -52,8 +59,8 @@ export function registerResolveVault(
         auth.apiKeyId,
         "vault.resolve",
         "vault",
-        params.vault_ids.join(","),
-        { requested: params.vault_ids.length, returned: entries.length }
+        ids.length > 0 ? ids.join(",") : undefined,
+        { requested: params.vault_ids.length, returned: entries.length, ignored }
       );
 
       return {

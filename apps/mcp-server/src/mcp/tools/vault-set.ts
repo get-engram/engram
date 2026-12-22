@@ -4,6 +4,7 @@ import { generateId } from "@getengram/shared";
 import { upsertNamedSecret } from "@getengram/db";
 import { audit } from "../../services/audit.js";
 import { hasScope, scopeError } from "../scopes.js";
+import { VAULT_IV_MAX, VAULT_NAME_MAX, VAULT_SECRET_TYPE_MAX } from "../vault-limits.js";
 import type { Env, AuthContext } from "../../types.js";
 
 export function registerVaultSet(
@@ -18,7 +19,7 @@ export function registerVaultSet(
       name: z
         .string()
         .min(1)
-        .max(255)
+        .max(VAULT_NAME_MAX)
         .regex(/^[A-Za-z_][A-Za-z0-9_.-]*$/, "Name must be alphanumeric with underscores, dots, or hyphens")
         .describe("Secret name (e.g. DATABASE_URL, STRIPE_SECRET_KEY)"),
       encrypted_value: z
@@ -32,9 +33,11 @@ export function registerVaultSet(
       iv: z
         .string()
         .min(1)
+        .max(VAULT_IV_MAX)
         .describe("Base64-encoded initialization vector"),
       secret_type: z
         .string()
+        .max(VAULT_SECRET_TYPE_MAX)
         .default("unknown")
         .describe("Type of secret (e.g. api_key, connection_string, token)"),
     },

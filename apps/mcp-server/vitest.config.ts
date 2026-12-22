@@ -28,6 +28,11 @@ export default defineConfig({
           include: [MINIFLARE_TESTS],
           fileParallelism: false,
           sequence: { groupOrder: 1 },
+          // A test here drives a real workerd and SQLite, often through
+          // several batches. On a shared CI runner the slowest ones take 2.5
+          // to 5 s against vitest's 5 s default, so a slow runner failed one
+          // at 5.07 s. 20 s still catches a hang.
+          testTimeout: 20_000,
         },
       },
     ],

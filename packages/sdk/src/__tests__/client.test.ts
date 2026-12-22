@@ -391,5 +391,47 @@ describe("Engram SDK", () => {
         "Network error",
       );
     });
+
+    it("carries the server's code, words and status when the per-minute limit refuses a call", async () => {
+      const refusal = {
+        error: "rate_limit_exceeded",
+        message: "Rate limit exceeded. 30 requests per minute allowed for free tier.",
+        retry_after: 60,
+      };
+      mockFetch.mockResolvedValueOnce({
+        status: 429,
+        headers: new Headers(),
+        text: () => Promise.resolve(JSON.stringify(refusal)),
+      });
+
+      const err = await engram.search({ query: "test" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(EngramError);
+      expect(err).toMatchObject({ message: refusal.message, code: "rate_limit_exceeded", status: 429 });
+    });
+
+    it("names the code when a plain refusal has no message", async () => {
+      mockFetch.mockResolvedValueOnce({
+        status: 500,
+        headers: new Headers(),
+        text: () => Promise.resolve(JSON.stringify({ error: "internal_error" })),
+      });
+
+      const err = await engram.search({ query: "test" }).catch((e: unknown) => e);
+      expect(err).toMatchObject({ message: "internal_error", code: "internal_error", status: 500 });
+    });
+
+    it("still reads a JSON-RPC error's code and message", async () => {
+      mockFetch.mockResolvedValueOnce({
+        status: 400,
+        headers: new Headers(),
+        text: () =>
+          Promise.resolve(
+            JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "Invalid params" } }),
+          ),
+      });
+
+      const err = await engram.search({ query: "test" }).catch((e: unknown) => e);
+      expect(err).toMatchObject({ message: "Invalid params", code: "-32602", status: 400 });
+    });
   });
 });

@@ -2,7 +2,9 @@ import { McpTransport } from "./transport.js";
 import { EngramError } from "./errors.js";
 import {
   processContent,
-  resolveContent,
+  decryptVaultEntries,
+  replaceVaultTokens,
+  vaultIdsIn,
   generateVaultKey,
   type VaultConfig,
   type VaultEntry,
@@ -28,6 +30,49 @@ import type {
 
 const DEFAULT_BASE_URL = "https://mcp.getengram.app";
 const DEFAULT_TIMEOUT = 30_000;
+
+/**
+ * The most ids one resolve_vault call takes. Its `vault_ids` schema is
+ * `.min(1).max(50)` (apps/mcp-server/src/mcp/tools/resolve-vault.ts), and
+ * the server refuses a call with a 51st id outright.
+ */
+const RESOLVE_VAULT_MAX_IDS = 50;
+
+type EncryptedEntry = { id: string; encrypted_value: string; iv: string };
+
+function isEncryptedEntry(value: unknown): value is EncryptedEntry {
+  if (typeof value !== "object" || value === null) return false;
+  const entry = value as Record<string, unknown>;
+  return (
+    typeof entry.id === "string" &&
+    typeof entry.encrypted_value === "string" &&
+    typeof entry.iv === "string"
+  );
+}
+
+/**
+ * The entries in one resolve_vault answer. An answer without a list of
+ * {id, encrypted_value, iv} strings is a failed call, not an empty one:
+ * reading it as "no entries" would return every token unresolved.
+ */
+function readResolvedEntries(raw: string): EncryptedEntry[] {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new EngramError("Unexpected resolve_vault response: not JSON");
+  }
+  const entries = (data as { entries?: unknown } | null)?.entries;
+  if (!Array.isArray(entries)) {
+    throw new EngramError("Unexpected resolve_vault response: no entries list");
+  }
+  if (!entries.every(isEncryptedEntry)) {
+    throw new EngramError(
+      "Unexpected resolve_vault response: an entry lacks id, encrypted_value or iv"
+    );
+  }
+  return entries.map(({ id, encrypted_value, iv }) => ({ id, encrypted_value, iv }));
+}
 
 /**
  * Engram SDK client. Provides typed access to Engram's persistent memory API.
@@ -180,6 +225,17 @@ export class Engram {
    * Resolve vault tokens in message content back to plaintext secrets.
    * Fetches encrypted blobs from the server and decrypts client-side.
    * Requires vault to be configured.
+   *
+   * Each distinct id is requested once, 50 per resolve_vault call, one
+   * call after another. Each call counts toward the plan's per-minute
+   * request limit, so a set with thousands of distinct ids can be refused
+   * partway (an EngramError with status 429); resolve such a set in parts,
+   * a minute apart. A token stays as written when its entry is missing or
+   * doesn't decrypt with this key, such as an entry another person on a
+   * Team saved with their own key. A failed call rejects (network,
+   * authentication, rate limit, server error, or an answer without an
+   * entries list), so the result never holds tokens that were left only
+   * because the server couldn't answer.
    */
   async resolveSecrets(messages: Message[]): Promise<Message[]> {
     if (!this.vaultConfig) {
@@ -188,37 +244,27 @@ export class Engram {
       );
     }
 
-    // Collect all vault IDs from message content
-    const vaultIdSet = new Set<string>();
-    const vaultTokenRegex = /\[VAULT:(vlt_[A-Za-z0-9_-]+)\]/g;
-    for (const msg of messages) {
-      let match: RegExpExecArray | null;
-      while ((match = vaultTokenRegex.exec(msg.content)) !== null) {
-        vaultIdSet.add(match[1]);
-      }
+    const ids = vaultIdsIn(messages.map((msg) => msg.content));
+    if (ids.length === 0) return messages;
+
+    // One call at a time, so the first failure stops the rest.
+    const entries: EncryptedEntry[] = [];
+    for (let i = 0; i < ids.length; i += RESOLVE_VAULT_MAX_IDS) {
+      const raw = await this.transport.callTool("resolve_vault", {
+        vault_ids: ids.slice(i, i + RESOLVE_VAULT_MAX_IDS),
+      });
+      entries.push(...readResolvedEntries(raw));
     }
 
-    if (vaultIdSet.size === 0) return messages;
-
-    // Fetch encrypted entries from server
-    const raw = await this.transport.callTool("resolve_vault", {
-      vault_ids: [...vaultIdSet],
-    });
-    const data = JSON.parse(raw);
-    const entries: Array<{ id: string; encrypted_value: string; iv: string }> =
-      data.entries ?? [];
-
-    // Decrypt and replace in each message
-    return Promise.all(
-      messages.map(async (msg) => ({
-        ...msg,
-        content: await resolveContent(
-          msg.content,
-          entries,
-          this.vaultConfig!
-        ),
-      }))
-    );
+    // Decrypt each entry once, then replace tokens in every message.
+    const resolved = await decryptVaultEntries(entries, this.vaultConfig);
+    return messages.map((msg) => ({
+      ...msg,
+      content:
+        typeof msg.content === "string"
+          ? replaceVaultTokens(msg.content, resolved)
+          : msg.content,
+    }));
   }
 
   /**

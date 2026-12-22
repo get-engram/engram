@@ -237,9 +237,82 @@ export async function processContent(
   return { content: result, vaultEntries: entries };
 }
 
+/** The token processContent writes in place of a secret; group 1 is the entry id. */
+const VAULT_TOKEN = /\[VAULT:(vlt_[A-Za-z0-9_-]+)\]/g;
+
+/**
+ * The longest entry id worth asking the server about. processContent
+ * writes 25-character ids (`vlt_` plus 21), so a longer id in a token is
+ * not one it wrote. Anyone who can write to a conversation, a teammate in
+ * a shared one included, can type such a token, and sending it would only
+ * make the request bigger. Its token stays as written.
+ */
+const MAX_VAULT_ID_LENGTH = 64;
+
+/**
+ * The distinct entry ids named by tokens in `texts`, in the order they
+ * first appear. Ids longer than MAX_VAULT_ID_LENGTH are left out.
+ */
+export function vaultIdsIn(texts: Iterable<string>): string[] {
+  const ids = new Set<string>();
+  for (const text of texts) {
+    if (typeof text !== "string") continue;
+    for (const match of text.matchAll(VAULT_TOKEN)) {
+      if (match[1].length <= MAX_VAULT_ID_LENGTH) ids.add(match[1]);
+    }
+  }
+  return [...ids];
+}
+
+/**
+ * Decrypt entries with the configured key, keyed by entry id.
+ *
+ * An entry that doesn't decrypt is left out, so its token stays as
+ * written. That covers an entry saved under someone else's key (on a Team,
+ * members' entries share conversations), tampered ciphertext and a bad iv.
+ * If an id comes twice, the first entry that decrypts is used.
+ *
+ * A key that isn't a valid AES-256 key still rejects: that is a broken
+ * configuration, not an entry this key can't open.
+ */
+export async function decryptVaultEntries(
+  entries: ReadonlyArray<{ id: string; encrypted_value: string; iv: string }>,
+  config: VaultConfig
+): Promise<Map<string, string>> {
+  const resolved = new Map<string, string>();
+  if (entries.length === 0) return resolved;
+
+  const key = await importKey(config.encryptionKey);
+  const outcomes = await Promise.allSettled(
+    entries.map((entry) => decrypt(key, entry.encrypted_value, entry.iv))
+  );
+  outcomes.forEach((outcome, i) => {
+    const { id } = entries[i];
+    if (outcome.status === "fulfilled" && !resolved.has(id)) {
+      resolved.set(id, outcome.value);
+    }
+  });
+  return resolved;
+}
+
+/** Replace every token whose id is in `resolved`; other tokens stay as written. */
+export function replaceVaultTokens(
+  content: string,
+  resolved: ReadonlyMap<string, string>
+): string {
+  if (resolved.size === 0) return content;
+  return content.replace(
+    VAULT_TOKEN,
+    (token, id: string) => resolved.get(id) ?? token
+  );
+}
+
 /**
  * Decrypt vault entries returned by the server and resolve
  * vault tokens in message content back to plaintext secrets.
+ *
+ * A token stays as written when its entry is missing or doesn't decrypt
+ * with this key (see decryptVaultEntries). An invalid key rejects.
  */
 export async function resolveContent(
   content: string,
@@ -250,20 +323,8 @@ export async function resolveContent(
   }>,
   config: VaultConfig
 ): Promise<string> {
-  if (vaultEntries.length === 0) return content;
-
-  const key = await importKey(config.encryptionKey);
-  const resolved = new Map<string, string>();
-
-  await Promise.all(
-    vaultEntries.map(async (entry) => {
-      const plaintext = await decrypt(key, entry.encrypted_value, entry.iv);
-      resolved.set(entry.id, plaintext);
-    })
-  );
-
-  return content.replace(
-    /\[VAULT:(vlt_[A-Za-z0-9_-]+)\]/g,
-    (full, id: string) => resolved.get(id) ?? full
+  return replaceVaultTokens(
+    content,
+    await decryptVaultEntries(vaultEntries, config)
   );
 }

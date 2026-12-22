@@ -139,6 +139,8 @@ const decrypted = await engram.resolveSecrets(messages)
 // Tokens are replaced with the original plaintext secrets
 ```
 
+The SDK requests the entries 50 at a time. Each request counts toward your plan's [per-minute request limit](limits.md#rate-limiting), so a set with thousands of distinct entries can be refused partway with a rate-limit error (status 429): resolve it in parts, a minute apart. A token stays in the text when its entry is missing or doesn't decrypt with your key, such as an entry another person on a Team account saved with their own key. A failed request rejects instead of returning partly resolved messages.
+
 ### Engram.generateVaultKey (static)
 
 Generate a new AES-256 vault encryption key.

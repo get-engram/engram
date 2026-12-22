@@ -14,10 +14,18 @@ interface JsonRpcResponse {
     content: Array<{ type: string; text: string }>;
     isError?: boolean;
   };
-  error?: {
-    code: number;
-    message: string;
-  };
+  /**
+   * A JSON-RPC error is {code, message}. A refusal before the MCP layer, such
+   * as the per-minute rate limit (429), is a plain body instead: `error` is
+   * its code and `message` says why.
+   */
+  error?:
+    | {
+        code: number;
+        message: string;
+      }
+    | string;
+  message?: string;
 }
 
 export class McpTransport {
@@ -89,6 +97,9 @@ export class McpTransport {
     // Parse SSE response — the server returns "event: message\ndata: {...}"
     const parsed = this.parseResponse(body);
 
+    if (typeof parsed.error === "string") {
+      throw new EngramError(parsed.message ?? parsed.error, parsed.error, response.status);
+    }
     if (parsed.error) {
       throw new EngramError(
         parsed.error.message,

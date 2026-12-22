@@ -150,7 +150,7 @@ const { messages } = await engram.getConversation(conversationId)
 const resolved = await engram.resolveSecrets(messages)
 ```
 
-The last line returns messages containing decrypted values locally. Keep that result out of logs and model prompts. The SDK looks for Vault entry IDs and uses `resolve_vault`, which accepts up to 50 IDs per request. Split large sets of messages accordingly.
+The last line returns messages containing decrypted values locally. Keep that result out of logs and model prompts. The SDK collects the Vault entry IDs in the messages and fetches them with `resolve_vault`, 50 IDs per request, one request after another. Each request counts toward your plan's [per-minute request limit](limits.md#rate-limiting), so a set with thousands of distinct IDs can be refused partway with a rate-limit error (status 429): resolve it in parts, a minute apart. A token stays as written when its entry is missing or doesn't decrypt with your key, such as an entry another person on a Team account saved with their own key. If a request fails, for example with a network or server error, `resolveSecrets()` rejects instead of returning partly resolved messages.
 
 ### What gets detected
 

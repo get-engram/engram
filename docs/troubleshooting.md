@@ -13,23 +13,17 @@ Your API key is missing, malformed, or not found.
 
 ### "403 Forbidden"
 
-Your API key exists but is expired or revoked.
+If Engram returns a JSON error, check the message and your key's permissions.
 
 - Check if the key has an expiration date that has passed
 - Check if the key was revoked by an admin
 
 ### 403 with body `error code: 1010`
 
-The request never reached Engram. Cloudflare's Browser Integrity Check in
-front of `mcp.getengram.app` rejected it because of its `User-Agent` header.
-You can tell it apart from an API 403 because the body is Cloudflare's plain
-text `error code: 1010` rather than JSON. Your key is fine.
-
-Python's `urllib` is the usual trigger: its default `User-Agent` is
-`Python-urllib/3.x`, which the check blocks. `requests`, `httpx`, Go's
-`net/http`, Node's `fetch` and `curl` pass with their defaults.
-
-- Send any `User-Agent` of your own, for example `my-agent/1.0`:
+Cloudflare rejected the request before Engram could check your API key.
+Browser Integrity Check can flag Python's default `Python-urllib/3.x`
+user agent. If you see 1010, identify your app on every request, including
+MCP initialization.
 
 ```python
 req = urllib.request.Request(url, headers={
@@ -38,8 +32,20 @@ req = urllib.request.Request(url, headers={
 })
 ```
 
-- The check is being switched off for the API hostname (engram#543); until
-  then the header is the workaround.
+For a complete example, see the [Raspberry Pi connection check](https://getengram.app/docs/guides/custom-agents#raspberry-pi-connection-check).
+
+To test the default Python client without an API key, run this from the
+repository root with Python 3.9 or newer.
+
+```sh
+python3 apps/mcp-server/scripts/check-urllib.py
+```
+
+The check contacts `mcp.getengram.app` without reading or writing memories.
+Expect `GET /health` to return 200 and `POST /mcp` to return 401 with Engram's
+authentication challenge. If either returns 1010, report the failing route,
+the time and your Python version to [support](https://getengram.app/support).
+Keep your key private.
 
 ### "Conversation not found"
 

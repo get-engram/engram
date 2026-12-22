@@ -23,6 +23,8 @@
  * Deliberately NOT accepted: `.sch.*` and `.k12.*` (schools, not higher ed).
  */
 
+import { plainAddress } from "./utils/email-address.js";
+
 /** Country codes that reserve `ac.<cc>` for higher education. */
 const AC_CC = [
   "uk", "jp", "kr", "nz", "in", "za", "il", "at", "be", "th", "id", "ir",
@@ -62,26 +64,27 @@ const EXTRA_DOMAINS = new Set<string>([
   "unam.mx", "itesm.mx", "tec.mx",
 ]);
 
-/** Normalize to the bare lowercase domain. */
-export function emailDomain(email: string): string | null {
-  const addr = email.trim();
-  // Whitespace anywhere means this isn't a plain address — reject rather than
-  // silently accepting the domain half of something malformed, since we go on
-  // to store this value and send mail to it.
-  if (!addr || /\s/.test(addr)) return null;
-  const at = addr.lastIndexOf("@");
-  if (at < 1 || at === addr.length - 1) return null;
-  const domain = addr.slice(at + 1).toLowerCase();
-  if (!domain.includes(".") || domain.startsWith(".") || domain.endsWith("."))
-    return null;
-  return domain;
+/**
+ * The bare lowercase domain of one plain address (utils/email-address.ts), or
+ * null for anything else.
+ *
+ * It used to take whatever followed the last "@", so
+ * `<eve@example.com>ada@university.example.edu` read as a university address
+ * while the mail went to eve@example.com. Now an input that is not exactly
+ * one address has no domain at all.
+ */
+export function emailDomain(email: unknown): string | null {
+  const addr = plainAddress(email);
+  if (!addr) return null;
+  // A plain address has exactly one "@".
+  return addr.slice(addr.indexOf("@") + 1);
 }
 
 /**
- * True when the address looks institutional. Matches at any subdomain depth,
- * so `cs.ox.ac.uk` and `leomail.tamuc.edu` both pass.
+ * True when the input is one plain address that looks institutional. Matches
+ * at any subdomain depth, so `cs.ox.ac.uk` and `leomail.tamuc.edu` both pass.
  */
-export function isAcademicEmail(email: string): boolean {
+export function isAcademicEmail(email: unknown): boolean {
   const domain = emailDomain(email);
   if (!domain) return false;
 

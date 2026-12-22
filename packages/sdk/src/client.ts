@@ -227,12 +227,15 @@ export class Engram {
    * Requires vault to be configured.
    *
    * Each distinct id is requested once, 50 per resolve_vault call, one
-   * call after another, so any number of tokens resolves. A token stays as
-   * written when its entry is missing or doesn't decrypt with this key,
-   * such as an entry another person on a Team saved with their own key.
-   * A failed call rejects (network, authentication, server error, or an
-   * answer without an entries list), so the result never holds tokens
-   * that were left only because the server couldn't answer.
+   * call after another. Each call counts toward the plan's per-minute
+   * request limit, so a set with thousands of distinct ids can be refused
+   * partway (an EngramError with status 429); resolve such a set in parts,
+   * a minute apart. A token stays as written when its entry is missing or
+   * doesn't decrypt with this key, such as an entry another person on a
+   * Team saved with their own key. A failed call rejects (network,
+   * authentication, rate limit, server error, or an answer without an
+   * entries list), so the result never holds tokens that were left only
+   * because the server couldn't answer.
    */
   async resolveSecrets(messages: Message[]): Promise<Message[]> {
     if (!this.vaultConfig) {

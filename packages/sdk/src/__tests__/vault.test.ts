@@ -440,6 +440,11 @@ describe("Engram.resolveSecrets", () => {
     ["an empty tool result", () => rpc({ content: [] }), /no entries list/],
     ["an answer that isn't JSON", () => toolResult("upstream timed out"), /not JSON/],
     ["an entry without an iv", () => toolResult(JSON.stringify({ entries: [{ id: "vlt_x", encrypted_value: "AAAA" }], total: 1 })), /lacks id, encrypted_value or iv/],
+    ["an entry without an id", () => toolResult(JSON.stringify({ entries: [{ encrypted_value: "AAAA", iv: "AAAA" }], total: 1 })), /lacks id, encrypted_value or iv/],
+    ["an entry without encrypted_value", () => toolResult(JSON.stringify({ entries: [{ id: "vlt_x", iv: "AAAA" }], total: 1 })), /lacks id, encrypted_value or iv/],
+    ["an entry whose id is a number", () => toolResult(JSON.stringify({ entries: [{ id: 7, encrypted_value: "AAAA", iv: "AAAA" }], total: 1 })), /lacks id, encrypted_value or iv/],
+    ["a good entry, then one without encrypted_value", () => toolResult(JSON.stringify({ entries: [{ id: "vlt_ok", encrypted_value: "AAAA", iv: "AAAA" }, { id: "vlt_x", iv: "AAAA" }], total: 2 })), /lacks id, encrypted_value or iv/],
+    ["the per-minute rate limit", () => new Response(JSON.stringify({ error: "rate_limit_exceeded", message: "Rate limit exceeded. 30 requests per minute allowed for free tier.", retry_after: 60 }), { status: 429 }), /Rate limit exceeded\. 30 requests per minute/],
   ] as const)("rejects when a call fails with %s, and stops there", async (_label, respond, error) => {
     override = { index: 1, respond };
     const messages = [message(sealed.map((s) => s.token).join(" "))];

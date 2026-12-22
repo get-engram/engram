@@ -81,7 +81,92 @@ export type AuditAction =
   // old chunks are the last copy of that message's words, so they were
   // kept. Metadata names the messages and chunks — never the text. Each one
   // is a window whose search is stale until the body is restored.
-  | "index.reindex_kept";
+  | "index.reindex_kept"
+  // Declared ahead of the changes that write them, so none of those changes
+  // has to edit this union.
+  | "key.rename"
+  | "message.revisions.read"
+  | "conversation.visibility.update"
+  | "subscription.capacity"
+  | "billing.team_change"
+  | "billing.team_change_pending"
+  | "billing.seat_anomaly"
+  | "admin.user.education_set"
+  | "admin.user.education_cleared";
+
+/**
+ * The longest string an audit row keeps: resource_id, and each top-level
+ * string value in metadata, are clipped to it. Several are chosen by the
+ * caller (get_conversation's conversation_id, vault_get's name, a REST path
+ * segment) and were written whole, so one call could put a 100,000-character
+ * value in a row the audit log keeps for 90 days. At least
+ * MAX_SEARCH_QUERY_CHARS, so a search row still holds its whole query.
+ */
+export const AUDIT_STRING_MAX = 4_096;
+
+/**
+ * `value` cut to at most AUDIT_STRING_MAX UTF-16 code units. A cut that
+ * would separate the halves of a surrogate pair moves back one unit, so the
+ * kept text never ends in half a character.
+ */
+export function clipAuditString(value: string): string {
+  if (value.length <= AUDIT_STRING_MAX) return value;
+  const last = value.charCodeAt(AUDIT_STRING_MAX - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? AUDIT_STRING_MAX - 1 : AUDIT_STRING_MAX;
+  return value.slice(0, end);
+}
+
+/**
+ * The most characters an array or object in an audit row's metadata may take
+ * as JSON. Above it, the value is replaced by a note of its type and size.
+ * Arrays the server builds stay well under it: index.reindex_kept's message
+ * and chunk ids, as many as one reindex window holds, come to about 15,000.
+ */
+export const AUDIT_VALUE_JSON_MAX = 32_768;
+
+/**
+ * One metadata value, bounded. A string is clipped to AUDIT_STRING_MAX. An
+ * array or object whose JSON is over AUDIT_VALUE_JSON_MAX, or can't be
+ * written as JSON at all, becomes `{clipped: true, type, chars}`. Numbers,
+ * booleans and null are kept.
+ *
+ * Values that aren't strings need this too. Without it, a key minted with
+ * the name `[0, 0, …]`, an array of a million numbers, wrote a row of about
+ * 2 MB. D1 also accepts such an array as a BLOB for the key row itself.
+ */
+function clipAuditValue(value: unknown): unknown {
+  if (typeof value === "string") return clipAuditString(value);
+  if (value === null || typeof value !== "object") return value;
+  const type = Array.isArray(value) ? "array" : "object";
+  let chars: number;
+  try {
+    chars = JSON.stringify(value)?.length ?? 0;
+  } catch {
+    return { clipped: true, type, chars: null };
+  }
+  return chars <= AUDIT_VALUE_JSON_MAX ? value : { clipped: true, type, chars };
+}
+
+function clipMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(metadata).map(([key, value]) => [key, clipAuditValue(value)]));
+}
+
+/**
+ * resource_id as text of at most AUDIT_STRING_MAX, or null. Callers pass a
+ * string. Anything else is a value nobody checked, and is kept as bounded
+ * text: a number as its digits, anything else as its JSON. It never reaches
+ * D1 as a BLOB.
+ */
+function auditResourceId(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string") return clipAuditString(value);
+  try {
+    const text = typeof value === "object" ? JSON.stringify(value) : String(value);
+    return typeof text === "string" ? clipAuditString(text) : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Audit log entry. Never throws — audit logging should not break the
@@ -110,8 +195,8 @@ export async function audit(
     apiKeyId,
     action,
     resourceType: resourceType ?? null,
-    resourceId: resourceId ?? null,
-    metadata: metadata ?? {},
+    resourceId: auditResourceId(resourceId),
+    metadata: clipMetadata(metadata ?? {}),
   }).catch((err) => {
     console.error(`[audit] Failed to log ${action}:`, err);
   });

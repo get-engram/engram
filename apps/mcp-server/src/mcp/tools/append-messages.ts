@@ -26,6 +26,7 @@ import {
 } from "@getengram/shared";
 import { audit } from "../../services/audit.js";
 import { hasScope, scopeError } from "../scopes.js";
+import { VAULT_ENTRY_FIELD_MAX } from "../vault-limits.js";
 import type { Env, AuthContext } from "../../types.js";
 
 export function registerAppendMessages(
@@ -90,13 +91,20 @@ export function registerAppendMessages(
           vault_entries: z
             .array(
               z.object({
-                id: z.string().describe("Vault entry ID (e.g. vlt_abc123)"),
+                id: z
+                  .string()
+                  .max(VAULT_ENTRY_FIELD_MAX)
+                  .describe("Vault entry ID (e.g. vlt_abc123)"),
                 encrypted_value: z
                   .string()
                   .describe("Base64-encoded AES-256-GCM ciphertext"),
-                iv: z.string().describe("Base64-encoded 12-byte IV"),
+                iv: z
+                  .string()
+                  .max(VAULT_ENTRY_FIELD_MAX)
+                  .describe("Base64-encoded 12-byte IV"),
                 secret_type: z
                   .string()
+                  .max(VAULT_ENTRY_FIELD_MAX)
                   .describe(
                     "Type of secret (api_key, ssn, connection_string, etc.)",
                   ),

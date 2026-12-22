@@ -4,6 +4,7 @@ import { getApiKeysByOrg, getApiKeyById, getApiKeyCount, revokeApiKey, mintApiKe
 import { ALL_SCOPES, hasScope, mintableScopes } from "../mcp/scopes.js";
 import { isExternalOAuthClient, isSeatMember } from "../mcp/auth-kind.js";
 import { audit } from "../services/audit.js";
+import { keyName } from "../services/key-name.js";
 import type { Env, AuthContext } from "../types.js";
 
 type HonoEnv = { Bindings: Env; Variables: { auth: AuthContext } };
@@ -43,8 +44,14 @@ keys.post("/", async (c) => {
   if (!hasScope(auth, "write")) return c.json({ error: "insufficient_scope", message: "This action requires the 'write' scope." }, 403);
 
   const body = await c.req
-    .json<{ name?: string; scopes?: unknown }>()
-    .catch(() => ({}) as { name?: string; scopes?: unknown });
+    .json<{ name?: unknown; scopes?: unknown }>()
+    .catch(() => ({}) as { name?: unknown; scopes?: unknown });
+
+  // Bounded and printable, or refused before anything is written (key-name.ts).
+  const name = keyName(body?.name);
+  if (name === null) {
+    return c.json({ error: "invalid_name", message: "A key's name must be a string." }, 400);
+  }
 
   // A key never carries more than the principal minting it; omitted means
   // "what I have", not ALL_SCOPES.
@@ -70,7 +77,6 @@ keys.post("/", async (c) => {
   const id = generateId("key");
   const { raw, prefix } = generateApiKeyRaw();
   const keyHash = await hashApiKey(raw);
-  const name = body.name || "default";
 
   // A key inherits the minter's seat (engram#441). Before this, a Team
   // member's seat key minted a NULL-seat key — which authenticates as the

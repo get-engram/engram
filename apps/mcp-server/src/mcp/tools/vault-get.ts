@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getNamedSecret } from "@getengram/db";
 import { audit } from "../../services/audit.js";
 import { hasScope, scopeError } from "../scopes.js";
+import { VAULT_NAME_MAX } from "../vault-limits.js";
 import type { Env, AuthContext } from "../../types.js";
 
 export function registerVaultGet(
@@ -17,6 +18,8 @@ export function registerVaultGet(
       name: z
         .string()
         .min(1)
+        // No stored name is longer: vault_set refuses one.
+        .max(VAULT_NAME_MAX)
         .describe("Secret name to retrieve (e.g. DATABASE_URL)"),
     },
     {

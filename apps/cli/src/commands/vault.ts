@@ -441,6 +441,17 @@ async function printDaemonVaultHint(told: boolean, print: (message: string) => v
  *   engram vault get DATABASE_URL
  *   engram vault get DATABASE_URL --json
  */
+/**
+ * A failed request, in words. An HTTP error with no JSON body reaches here
+ * with an empty message; its status still says what happened.
+ */
+function requestFailure(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  const status = (err as { status?: unknown } | null)?.status;
+  if (typeof status === "number") return `the server answered HTTP ${status}`;
+  return String(err) || "the request failed";
+}
+
 export async function vaultGet(
   client: Engram,
   args: string[],
@@ -455,7 +466,14 @@ export async function vaultGet(
   let value: string | null;
   try {
     value = await client.vault.get(name);
-  } catch {
+  } catch (err) {
+    // A request that failed (the network, the server, a refused key) says
+    // nothing about the vault key: name the failure itself.
+    if (!decryptFailed(err)) {
+      console.error(`Couldn't read "${name}": ${requestFailure(err)}`);
+      process.exit(1);
+      return;
+    }
     // The central failure mode of a zero-knowledge vault: retrieving on a
     // different machine, or after the key was regenerated/overwritten. Web
     // Crypto throws an opaque "operation-specific reason" here — translate it.

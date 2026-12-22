@@ -422,7 +422,7 @@ describe("Black Friday 2026 (engram#763), against real SQLite", () => {
       vi.spyOn(Date, "now").mockReturnValue(BLACK_FRIDAY_ENDS_AT_MS + 86_400_000);
       const res = await checkout({ plan: "pro" });
       expect(res.status).toBe(200);
-      expect(res.body).toEqual({ url: "https://checkout.stripe.test/cs_bf", session_id: "cs_bf", plan: "pro" });
+      expect(res.body).toEqual({ url: "https://checkout.stripe.test/cs_bf", session_id: "cs_bf", plan: "pro", quantity: 1 });
       const params = vi.mocked(createCheckoutSession).mock.calls[0][1];
       expect(params).toMatchObject({ priceId: "price_pro", quantity: 1, cancelUrl: `${WEB}/pricing?upgrade=cancelled` });
       expect(params.allowPromotionCodes).toBeUndefined();

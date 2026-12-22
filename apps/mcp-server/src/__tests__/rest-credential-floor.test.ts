@@ -7,6 +7,7 @@ import { seats } from "../routes/seats.js";
 import { webhooks } from "../routes/webhooks.js";
 import { oauthConnections } from "../routes/oauth-connections.js";
 import { student } from "../routes/student.js";
+import { billing } from "../routes/billing.js";
 import { createMockD1, createMockEnv } from "./helpers.js";
 import type { Env, AuthContext } from "../types.js";
 
@@ -15,13 +16,19 @@ import type { Env, AuthContext } from "../types.js";
  *
  * - Each memory route asks for the scope its MCP tool and /api/v1 twin ask for.
  * - A connected OAuth app is granted memory, never the account around it, so
- *   it does not read or change members, connections, webhooks or billing status.
+ *   it does not read or change members (/api/seats), connections
+ *   (/api/oauth/connections), webhooks (/api/webhooks), the org's student
+ *   verification (/api/student) or billing (/api/billing).
+ * - Billing is the owner's, first-party, with a key that can write: checkout,
+ *   the portal and capacity purchases all spend or expose the owner's card.
  * - An invitation becomes a seat key with every scope, so issuing one needs a
  *   caller that holds every scope (the mintableScopes rule, engram#475).
  *
- * A refusal must have no side effect: no write reaches D1 and no mail is sent.
- * An allowed caller is shown past the gate by the route's own validation
- * answering next (a 400 or 404), so nothing is stored there either.
+ * A refusal must have no side effect: no write reaches D1, no mail is sent
+ * and Stripe is not asked. An allowed caller is shown past the gate by the
+ * route's own validation answering next (a 400 or 404), so nothing is
+ * stored there either. billing-credential-floor.d1.test.ts drives the billing
+ * floor through the real authMiddleware, with real tokens and keys.
  */
 
 type Vars = { Bindings: Env; Variables: { auth: AuthContext } };
@@ -73,6 +80,7 @@ function as(auth: AuthContext, w: ReturnType<typeof world>) {
   a.route("/api/webhooks", webhooks);
   a.route("/api/oauth/connections", oauthConnections);
   a.route("/api/student", student);
+  a.route("/api/billing", billing);
   return (path: string, init: RequestInit = {}) => a.request(path, init, w.env);
 }
 
@@ -190,7 +198,13 @@ describe("/api/seats", () => {
 describe("/api/webhooks", () => {
   it("a connected app cannot list or register webhooks, even holding every scope", async () => {
     const w = world();
-    await forbidden(await as(CONNECTOR, w)("/api/webhooks"));
+    // Its own sentence, not the owner floor's generic one (guards.ts).
+    const listed = await as(CONNECTOR, w)("/api/webhooks");
+    expect(listed.status).toBe(403);
+    expect(await listed.json()).toEqual({
+      error: "forbidden",
+      message: "Webhooks are managed with an Engram API key, not from a connected app.",
+    });
     await forbidden(
       await as(CONNECTOR, w)(
         "/api/webhooks",
@@ -280,5 +294,38 @@ describe("/api/student", () => {
     const res = await app.fetch(new Request("http://localhost/api/student/confirm", send("POST", {})), env, ctx);
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ error: "invalid_request" });
+  });
+});
+
+describe("/api/billing", () => {
+  const BILLING: Array<[string, unknown]> = [
+    ["/api/billing/checkout", { plan: "pro" }],
+    ["/api/billing/portal", {}],
+    ["/api/billing/capacity", { key: "import50" }],
+  ];
+
+  it("a connected app, a read-only key and a member are refused every route; Stripe is never asked", async () => {
+    // Resolves without a network call, so a missing guard shows up as a call
+    // here rather than as a request leaving the test.
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ data: [] }));
+    const w = world();
+    for (const [path, body] of BILLING) {
+      await forbidden(await as(CONNECTOR, w)(path, send("POST", body)));
+      await refusedForScope(await as(READ_ONLY, w)(path, send("POST", body)), "write");
+      await forbidden(await as(MEMBER, w)(path, send("POST", body)));
+    }
+    expect(w.writes()).toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("the owner gets past the gate on every route", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ data: [] }));
+    const call = as(OWNER, world());
+    expect((await call("/api/billing/checkout", send("POST", { plan: "bogus" }))).status).toBe(400);
+    // No customer on file, so nothing to open.
+    expect((await call("/api/billing/portal", send("POST", {}))).status).toBe(400);
+    // Not a capacity option.
+    expect((await call("/api/billing/capacity", send("POST", { key: "nope" }))).status).toBe(409);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

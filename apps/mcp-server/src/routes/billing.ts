@@ -13,6 +13,7 @@ import {
 } from "@getengram/db";
 import { TIER_LIMITS } from "@getengram/shared";
 import {
+  TEAM_MIN_SEATS,
   createPortalSession,
   priceToTier,
   verifyWebhookSignature,
@@ -22,6 +23,16 @@ import {
 import { bindStripeCustomer, resolveCachedCustomer } from "../services/stripe-customer.js";
 import { checkoutForOrg } from "../services/checkout.js";
 import {
+  INVALID_BODY,
+  INVALID_PLAN,
+  INVALID_QUANTITY,
+  checkoutQuantity,
+  invalidRedirectBody,
+  parseBillingBody,
+  parseCheckoutPlan,
+  validateBillingRedirect,
+} from "../services/billing-request.js";
+import {
   BLACK_FRIDAY,
   BLACK_FRIDAY_CHECKOUT_NOTE,
   applyOfferPayment,
@@ -29,12 +40,10 @@ import {
   offerClosedBody,
   offerSessionExpiry,
 } from "../services/black-friday.js";
-import { denyUnlessOwner } from "./guards.js";
+import { denyUnlessBillingAuthority } from "./guards.js";
 import type { Env, AuthContext } from "../types.js";
 
 type HonoEnv = { Bindings: Env; Variables: { auth: AuthContext } };
-
-const BILLING_OWNER_ONLY = "Only the organization owner can manage billing.";
 
 /**
  * Stamp churned_at when a PAYING org loses its subscription (migration
@@ -91,6 +100,20 @@ async function churnIfCurrentSub(
 
 const billing = new Hono<HonoEnv>();
 
+// One floor for every billing route: the first-party owner, with a key that
+// can write (guards.ts). A connected app is refused even holding `write`,
+// then a Team member (engram#441), then a read-only key, before any body is
+// read or Stripe is asked anything.
+//
+// Registered FIRST, before /capacity, /checkout and /portal: Hono runs
+// middleware and handlers in the order they were added, and a handler that
+// answers never reaches a use() added after it.
+billing.use("*", async (c, next) => {
+  const denied = denyUnlessBillingAuthority(c);
+  if (denied) return denied;
+  await next();
+});
+
 /** Team is a shared plan: one seat is Pro with extra steps. */
 export { TEAM_MIN_SEATS } from "../services/stripe.js";
 
@@ -115,41 +138,59 @@ async function academicallyVerified(db: D1Database, orgId: string): Promise<bool
 }
 
 billing.post("/capacity",async c=>{
-  const denied=denyUnlessOwner(c,BILLING_OWNER_ONLY);
-  if(denied) return denied;
   const body=await c.req.json<{key:string}>().catch(()=>null);
   const url=typeof body?.key==="string" && await capacityCheckout(c.env,c.get("auth").organizationId,body.key);
   return url ? c.json({url}) : c.json({error:"unavailable",message:"This capacity option is unavailable. No charge was made."},409);
 });
 
 // POST /api/billing/checkout
-// Authed. Creates a Checkout Session and returns its URL. The caller is
-// expected to redirect the user to the returned URL.
+// The owner, first-party, with write (the guard above). Creates a Checkout
+// Session and returns its URL; the caller redirects the user there.
 //
-// Body:
-//   plan        — "pro" (default) or "team"
-//   quantity    — only meaningful for team; defaults to 1 seat. Customers
-//                 can also edit this inside Stripe Checkout via the
-//                 adjustable_quantity toggle.
-//   success_url — override redirect on success
-//   cancel_url  — override redirect on cancel
+// Body: a JSON object (an empty body counts as {}). Every field is checked
+// before Stripe is asked anything (services/billing-request.ts):
+//   plan        — "pro" (default), "team" or "student". Any other value is
+//                 400 invalid_plan.
+//   quantity    — Team seats: a whole number from 1 to 999, raised to the
+//                 two-seat minimum; customers can still change it inside
+//                 Stripe Checkout, down to that minimum. Otherwise 400
+//                 invalid_quantity. Pro and Student are always one seat,
+//                 whatever is sent.
+//   success_url — where Stripe returns after paying, and
+//   cancel_url  — where it returns after backing out. A page on APP_URL's
+//                 origin or https://getengram.app, forwarded as sent;
+//                 otherwise 400 invalid_redirect_url naming the field.
+//   offer       — "black-friday", the 2026 offer, which has ended.
+// Other fields are ignored.
 billing.post("/checkout", async (c) => {
-  // Checkout changes what the org is charged — owner only (engram#441). A
-  // Team member reaching this would have been able to put the owner's card
-  // through a plan change.
-  const denied = denyUnlessOwner(c, BILLING_OWNER_ONLY);
-  if (denied) return denied;
-
   const auth = c.get("auth");
-  const body = await c.req
-    .json<{
-      success_url?: string;
-      cancel_url?: string;
-      plan?: "pro" | "team" | "student";
-      quantity?: number;
-      offer?: string;
-    }>()
-    .catch(() => ({}) as Record<string, never>);
+  const parsed = parseBillingBody(await c.req.text());
+  if (!parsed.ok) return c.json(INVALID_BODY, 400);
+  const body = parsed.body;
+
+  const plan = parseCheckoutPlan(body.plan);
+  if (!plan) return c.json(INVALID_PLAN, 400);
+  const successUrl = validateBillingRedirect(
+    "success_url",
+    body.success_url,
+    c.env,
+    `${c.env.APP_URL}/upgrade/success?session_id={CHECKOUT_SESSION_ID}`,
+  );
+  if (!successUrl.ok) return c.json(invalidRedirectBody(successUrl, c.env), 400);
+  const cancelUrl = validateBillingRedirect(
+    "cancel_url",
+    body.cancel_url,
+    c.env,
+    `${c.env.APP_URL}/pricing?upgrade=cancelled`,
+  );
+  if (!cancelUrl.ok) return c.json(invalidRedirectBody(cancelUrl, c.env), 400);
+
+  // Team has a TWO SEAT MINIMUM. A single-seat "team" is Pro with extra
+  // steps, and priced per seat it would undercut Pro outright. The floor
+  // makes the plan mean what its name says: more than one person sharing a
+  // memory. Stripe's seat picker gets the same floor (minQuantity below).
+  const seats = checkoutQuantity(plan, body.quantity, TEAM_MIN_SEATS);
+  if (!seats.ok) return c.json(INVALID_QUANTITY, 400);
 
   // Black Friday 2026 (engram#763): one year of Pro for one $27 payment. The
   // price and the deadline are decided here; the request only names the offer.
@@ -194,26 +235,20 @@ billing.post("/checkout", async (c) => {
     return c.json({ url: outcome.url, session_id: outcome.sessionId, plan: "pro", offer: BLACK_FRIDAY });
   }
 
-  const requested =
-    body.plan === "team" ? "team" : body.plan === "student" ? "student" : "pro";
-
   // Student pricing is gated server-side (engram#471). A client can ask for
   // it, but only a current verification grants it — never trust the plan field
   // to decide what something costs.
-  const plan: "pro" | "team" | "student" = requested;
   const academic = await academicallyVerified(c.env.DB, auth.organizationId);
-  if (requested === "student") {
-    const active = academic;
-    if (!active) {
-      return c.json(
-        {
-          error: "student_not_verified",
-          message:
-            "Student pricing requires a verified university email. Verify at /student/verify first.",
-        },
-        403,
-      );
-    }
+  if (plan === "student" && !academic) {
+    return c.json(
+      {
+        error: "student_not_verified",
+        // The dashboard's Student section holds the verification form; the
+        // API path this used to name is not a page.
+        message: `Student pricing requires a verified university email. Verify yours at ${c.env.APP_URL}/dashboard#student first.`,
+      },
+      403,
+    );
   }
 
   // Education pricing is APPLIED, never requested: a verified academic org
@@ -229,21 +264,7 @@ billing.post("/checkout", async (c) => {
     );
   }
 
-  const successUrl =
-    body.success_url ||
-    `${c.env.APP_URL}/upgrade/success?session_id={CHECKOUT_SESSION_ID}`;
-  const cancelUrl = body.cancel_url || `${c.env.APP_URL}/pricing?upgrade=cancelled`;
-
-  // Team has a TWO SEAT MINIMUM, and it is the more important half of the
-  // Sept->Oct 2026 repricing.
-  //
-  // Both Team subscriptions ever sold bought ONE seat: $27 for what Pro gave
-  // at $9 plus webhooks. That is the worst configuration of the product, and
-  // the product was happily selling it — one of them cancelled after four
-  // days. A single-seat "team" is Pro with extra steps; at $9/seat it would
-  // also undercut Pro outright. The floor makes the plan mean what its name
-  // says: more than one person sharing a memory.
-  const quantity = Math.max(minSeats, body.quantity ?? minSeats);
+  const quantity = seats.quantity;
 
   // The org's Stripe customer, the one-subscription guard and the session:
   // services/checkout.ts.
@@ -252,8 +273,8 @@ billing.post("/checkout", async (c) => {
     quantity,
     adjustableQuantity: plan === "team",
     minQuantity: plan === "team" ? minSeats : undefined,
-    successUrl,
-    cancelUrl,
+    successUrl: successUrl.url,
+    cancelUrl: cancelUrl.url,
   });
   if (outcome.kind === "error") return c.json(outcome.body, outcome.status);
   if (outcome.kind === "already_subscribed") {
@@ -265,21 +286,27 @@ billing.post("/checkout", async (c) => {
     return c.json({ url: portal.url, already_subscribed: true, plan });
   }
 
-  return c.json({ url: outcome.url, session_id: outcome.sessionId, plan });
+  return c.json({ url: outcome.url, session_id: outcome.sessionId, plan, quantity });
 });
 
 // POST /api/billing/portal
-// Authed. Creates a Billing Portal session and returns its URL.
+// Creates a Billing Portal session and returns its URL. The Stripe portal
+// exposes the payment method, invoices, and cancel: the owner's, first-party,
+// with write (the guard above, engram#441).
+//
+// Body: a JSON object (an empty body counts as {}). return_url, where the
+// portal's back link goes, follows the same rule as checkout's success_url.
 billing.post("/portal", async (c) => {
-  // The Stripe portal exposes the payment method, invoices, and cancel —
-  // owner only (engram#441).
-  const denied = denyUnlessOwner(c, BILLING_OWNER_ONLY);
-  if (denied) return denied;
-
   const auth = c.get("auth");
-  const body = await c.req
-    .json<{ return_url?: string }>()
-    .catch(() => ({}) as Record<string, string>);
+  const parsed = parseBillingBody(await c.req.text());
+  if (!parsed.ok) return c.json(INVALID_BODY, 400);
+  const returnUrl = validateBillingRedirect(
+    "return_url",
+    parsed.body.return_url,
+    c.env,
+    `${c.env.APP_URL}/dashboard`,
+  );
+  if (!returnUrl.ok) return c.json(invalidRedirectBody(returnUrl, c.env), 400);
 
   const org = (await getOrganizationById(c.env.DB, auth.organizationId)) as
     | { id: string; stripe_customer_id: string | null }
@@ -298,11 +325,9 @@ billing.post("/portal", async (c) => {
     );
   }
 
-  const returnUrl = body.return_url || `${c.env.APP_URL}/dashboard`;
-
   const session = await createPortalSession(c.env.STRIPE_SECRET_KEY, {
     customerId: cached.customerId,
-    returnUrl,
+    returnUrl: returnUrl.url,
   });
 
   return c.json({ url: session.url });
@@ -550,9 +575,8 @@ async function applyStripeEvent(env: Env, event: StripeEvent): Promise<void> {
         // active sub also clears any past churn stamp — they came back.
         // Stripe records a scheduled cancel two ways: cancel_at_period_end
         // (bool) or cancel_at (timestamp, e.g. portal "cancel on <date>").
-        // Reading only the bool missed real cancellations (anar3nata,
-        // 2026-08 — dashboard showed "Cancels Aug 15", admin showed
-        // healthy).
+        // Reading only the bool missed real cancellations: the dashboard
+        // showed a cancel date while admin showed the plan as healthy.
         const cancelling = Boolean(obj.cancel_at_period_end) || (typeof obj.cancel_at === "number" && obj.cancel_at > 0);
         await env.DB.prepare(
           "UPDATE organizations SET cancel_at_period_end = ?, churned_at = CASE WHEN ? = 0 THEN NULL ELSE churned_at END WHERE id = ?",

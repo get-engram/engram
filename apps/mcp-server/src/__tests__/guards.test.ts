@@ -105,6 +105,17 @@ describe("denyUnlessBillingAuthority", () => {
     });
   });
 
+  it("names who is refused before what they lack: a read-only connector or member hears why, not 'needs write'", async () => {
+    expect(await verdict({ ...CONNECTOR, scopes: ["read", "search"] }, denyUnlessBillingAuthority)).toEqual({
+      status: 403,
+      body: { error: "forbidden", message: BILLING_CONNECTOR_REFUSAL },
+    });
+    expect(await verdict({ ...MEMBER, scopes: ["read", "search"] }, denyUnlessBillingAuthority)).toEqual({
+      status: 403,
+      body: { error: "forbidden", message: BILLING_MEMBER_REFUSAL },
+    });
+  });
+
   it("refuses the owner's read-only key for lacking write", async () => {
     const res = await verdict(READ_ONLY, denyUnlessBillingAuthority);
     expect(res.status).toBe(403);

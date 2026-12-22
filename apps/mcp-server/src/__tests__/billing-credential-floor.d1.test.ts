@@ -381,6 +381,7 @@ describe("Billing: who may reach it and what they may ask for, against real SQLi
       "https://getengram.app//evil.example/x",
       "javascript:alert(1)",
       "https://getengram.app\\@evil.example",
+      "https://getengram.app/dashboard\\import-history",
       `${SITE}/${"a".repeat(2048)}`,
       42,
       null,

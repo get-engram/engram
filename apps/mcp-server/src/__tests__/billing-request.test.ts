@@ -65,6 +65,11 @@ describe("validateBillingRedirect", () => {
     ["javascript:", "javascript:alert(1)"],
     ["a backslash", "https://getengram.app\\@evil.example"],
     ["a backslash in the path", "https://getengram.app/\\evil.example"],
+    // These three pass every other rule, so only the backslash and DEL
+    // clauses refuse them (found by the P08 review).
+    ["a backslash inside a path segment", "https://getengram.app/dashboard\\import-history"],
+    ["backslashes in the query", "https://getengram.app/x?next=\\\\evil.example"],
+    ["a DEL character", "https://getengram.app/\u007fx"],
     ["a tab", "https://getengram.app/\t/evil.example"],
     ["a newline", "https://getengram.app/\n/evil.example"],
     ["a space", "https://getengram.app/ x"],

@@ -55,6 +55,58 @@ function insertMessageStatements(
 }
 
 /**
+ * The INSERT statements for an append's messages. SQLite numbers each one as
+ * it runs: the conversation's highest sequence so far, plus one. RETURNING
+ * hands the number back. In one db.batch, which is one transaction, an
+ * append's messages are numbered one after another in the order given.
+ * Two appends to the same conversation at the same moment get different
+ * numbers, because D1 runs one batch at a time.
+ *
+ * A number read before the batch can be stale by the time it commits. Two
+ * appends then stored the same sequence, and the later one's search chunk,
+ * whose id is derived from the sequence, replaced the earlier one's
+ * (engram#905).
+ *
+ * The `sequence` each message carries in is ignored here.
+ */
+function appendMessageStatements(
+  db: D1Database,
+  messages: Array<{
+    id: string;
+    conversationId: string;
+    organizationId: string;
+    role: string;
+    content: string;
+    contentEncoding: string | null;
+    toolCallId: string | null;
+    toolName: string | null;
+    sequence: number;
+    metadata: Record<string, unknown>;
+  }>,
+) {
+  return messages.map((m) =>
+    db
+      .prepare(
+        `INSERT INTO messages (id, conversation_id, organization_id, role, content, content_encoding, tool_call_id, tool_name, sequence, metadata)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(sequence) FROM messages WHERE conversation_id = ?), 0) + 1, ?)
+         RETURNING sequence`,
+      )
+      .bind(
+        m.id,
+        m.conversationId,
+        m.organizationId,
+        m.role,
+        m.content,
+        m.contentEncoding,
+        m.toolCallId,
+        m.toolName,
+        m.conversationId,
+        JSON.stringify(m.metadata),
+      ),
+  );
+}
+
+/**
  * Insert messages AND bump the conversation's message_count in ONE atomic
  * batch. Previously the inserts and the count update were two separate calls,
  * so a failure between them (or a dropped second call) left message_count
@@ -66,8 +118,13 @@ function insertMessageStatements(
  * exactly when these messages do (the append's vault entries, engram#591;
  * an import's progress marker, engram#751). Either everything is written or
  * nothing is.
+ *
+ * Each message's sequence is assigned as the batch commits (see
+ * appendMessageStatements). The result holds the sequence each message got,
+ * in the order given. An entry is null only when the database returned no
+ * row for its INSERT, which D1 never does.
  */
-export function insertMessagesWithCount(
+export async function insertMessagesWithCount(
   db: D1Database,
   messages: Array<{
     id: string;
@@ -83,9 +140,9 @@ export function insertMessagesWithCount(
   }>,
   conversationId: string,
   extra: D1PreparedStatement[] = [],
-) {
-  return db.batch([
-    ...insertMessageStatements(db, messages),
+): Promise<Array<number | null>> {
+  const results = await db.batch([
+    ...appendMessageStatements(db, messages),
     db
       .prepare(
         "UPDATE conversations SET message_count = message_count + ?, updated_at = datetime('now') WHERE id = ?",
@@ -93,6 +150,10 @@ export function insertMessagesWithCount(
       .bind(messages.length, conversationId),
     ...extra,
   ]);
+  return messages.map((_, i) => {
+    const sequence = (results[i]?.results?.[0] as { sequence?: unknown } | undefined)?.sequence;
+    return typeof sequence === "number" ? sequence : null;
+  });
 }
 
 export function getMessagesByConversation(

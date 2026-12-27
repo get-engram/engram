@@ -607,6 +607,7 @@ describe("webhook: customer.subscription.updated", () => {
     const env = createBillingEnv(db);
     await insertOrganizationWithEmail(db, "org_unpaid", "Unpaid Org", "unpaid@example.com");
 
+    const send = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}"));
     const app = createWebhookApp();
     const res = await sendWebhookEvent(app, env, {
       id: "evt_sub_unpaid",
@@ -623,6 +624,9 @@ describe("webhook: customer.subscription.updated", () => {
       },
     });
 
+    const urls = send.mock.calls.map(([url]) => String(url));
+    send.mockRestore();
+    expect(urls).toEqual([TEST_APP_URL + "/api/email/plan-ended"]);
     expect(res.status).toBe(200);
   });
 

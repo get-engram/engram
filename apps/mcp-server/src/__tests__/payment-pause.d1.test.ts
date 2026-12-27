@@ -1,3 +1,4 @@
+import { sendMaxoutNudges } from "../cron/maxout-nudge.js";
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import { Miniflare } from "miniflare";
 import {
@@ -111,12 +112,14 @@ describe("payment pause (engram#831), against real SQLite", () => {
     let env: Env;
     let emails: Array<Record<string, unknown>>;
     let subscriptionStatus: string;
+    let endedAt: number | null;
     let invoice: Record<string, unknown>;
 
     beforeEach(() => {
       env = { ...createMockEnv(db), APP_URL: "https://app.example.com", ADMIN_SECRET: "admin_test" } as unknown as Env;
       subscriptionStatus = "past_due";
       emails = [];
+      endedAt = null;
       invoice = {
         id: "in_p",
         status: "open",
@@ -150,6 +153,8 @@ describe("payment pause (engram#831), against real SQLite", () => {
                 cancel_at_period_end: false,
                 cancel_at: null,
                 canceled_at: null,
+                ended_at: endedAt,
+                cancellation_details: { reason: "payment_failed" },
               },
             ],
           });
@@ -160,6 +165,39 @@ describe("payment pause (engram#831), against real SQLite", () => {
 
     const sync = () =>
       syncOrganizationFromStripe(env, { id: "org_p", tier: "team", stripe_customer_id: "cus_p", grace_ends_at: null });
+
+    it("skips upgrade mail while paused and follows up once with the open invoice", async () => {
+      await set("messages_stored_total = 12000");
+      await sync();
+      expect(await sendMaxoutNudges(env)).toBe(0);
+      await set("payment_pause_notified_at = datetime('now', '-49 hours')");
+      await sync();
+      await sync();
+      expect(emails).toHaveLength(2);
+      expect(emails[1]).toMatchObject({ hosted_invoice_url: INVOICE_PAGE, paused: true });
+      await set("payment_paused_tier = NULL, stripe_subscription_id = NULL");
+      expect(await sendMaxoutNudges(env)).toBe(1);
+    });
+
+    it("does not follow up after the invoice is paid or backfill old cancellations", async () => {
+      await sync();
+      await set("payment_pause_notified_at = datetime('now', '-49 hours')");
+      invoice.status = "paid";
+      await sync();
+      endedAt = Math.floor(Date.now() / 1000) - 172800;
+      subscriptionStatus = "canceled";
+      await sync();
+      expect(emails).toHaveLength(1);
+    });
+
+    it("announces a recent missed failed cancellation only once", async () => {
+      endedAt = Math.floor(Date.now() / 1000);
+      subscriptionStatus = "canceled";
+      await sync();
+      await sync();
+      expect(emails).toHaveLength(1);
+      expect(emails[0]).toMatchObject({ to: "p@example.com", free_limit: 10000 });
+    });
 
     it.each(["canceled", "unpaid"])("clears stale pause data after recovery ends (%s)", async status => {
       await sync();

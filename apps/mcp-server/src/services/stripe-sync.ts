@@ -2,7 +2,7 @@ import type { Env } from "../types.js";
 import { planForPrice } from "./capacity.js";
 import { priceToTier } from "./stripe.js";
 import { clearPaymentPause, pauseForPayment } from "./payment-pause.js";
-import { sendPausedNotice } from "./billing-notice.js";
+import { notifyPlanEnded, sendPausedNotice } from "./billing-notice.js";
 import { resolveCachedCustomer, type ResolvedCustomer } from "./stripe-customer.js";
 
 // ---------------------------------------------------------------------------
@@ -63,6 +63,8 @@ interface StripeSub {
   cancel_at_period_end: boolean;
   cancel_at: number | null;
   canceled_at: number | null;
+  ended_at?: number | null;
+  cancellation_details?: { reason?: string | null };
   latest_invoice?: string | null;
 }
 
@@ -227,6 +229,12 @@ export async function syncOrganizationFromStripe(
   )
     .bind(churnedAt, org.id)
     .run();
+  // Stripe lists newest first. Never mail old cancellations during a fleet sync.
+  const latest = subs.data[0];
+  const ended = latest.ended_at ?? latest.canceled_at;
+  if (ended && ended >= Date.now() / 1000 - 86400) {
+    await notifyPlanEnded(env, org.id, latest);
+  }
   return { synced: true, tier: "free", subscription_id: null, churned_at: churnedAt ?? "now" };
 }
 

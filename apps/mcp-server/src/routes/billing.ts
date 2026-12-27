@@ -2,7 +2,7 @@ import { capacityCheckout, applyImport } from "../services/capacity-checkout.js"
 import { planForPrice } from "../services/capacity.js";
 import { Hono } from "hono";
 import { clearPaymentPause, pauseForPayment } from "../services/payment-pause.js";
-import { sendBillingNotice, sendPausedNotice } from "../services/billing-notice.js";
+import { notifyPlanEnded, sendPausedNotice } from "../services/billing-notice.js";
 import {
   claimStripeWebhookEvent,
   getOrganizationById,
@@ -11,7 +11,6 @@ import {
   releaseStripeWebhookEvent,
   setOrganizationTier,
 } from "@getengram/db";
-import { TIER_LIMITS } from "@getengram/shared";
 import {
   TEAM_MIN_SEATS,
   createPortalSession,
@@ -453,14 +452,6 @@ async function resolveOrgIdFromEvent(
 // engram-web from hello@getengram.app.
 // ---------------------------------------------------------------------------
 
-type NoticeOrg = {
-  email: string | null;
-  tier: string | null;
-  deleted_at: string | null;
-  stripe_subscription_id: string | null;
-  messages_stored_total: number | null;
-};
-
 /**
  * A renewal charge was declined (engram#747). Since engram#831 the plan is
  * paused right away: the org reads Free until the renewal is paid, and the
@@ -491,31 +482,6 @@ async function handlePaymentFailed(env: Env, invoice: Record<string, unknown>): 
   const pausedTier = await pauseForPayment(env.DB, orgId, subscriptionId);
   if (!pausedTier || invoice.attempt_count !== 1) return;
   await sendPausedNotice(env, orgId, pausedTier, invoice);
-}
-
-/**
- * Stripe gave up on a renewal and cancelled the plan, and the org has just
- * been moved to Free. Tell them what that means for what they have saved.
- * Called only after churnIfCurrentSub did the downgrade. A subscription that
- * never started (incomplete_expired) has nothing to announce. The plan name
- * comes from the cancelled subscription, not the org: on a redelivery the
- * org already reads Free.
- */
-async function notifyPlanEnded(env: Env, orgId: string, subscription: Record<string, unknown>): Promise<void> {
-  const reason = (subscription.cancellation_details as { reason?: unknown } | null | undefined)?.reason;
-  if (subscription.status !== "canceled" || reason !== "payment_failed") return;
-
-  const org = (await getOrganizationById(env.DB, orgId)) as NoticeOrg | null;
-  if (!org || org.deleted_at || !org.email) return;
-
-  const items = (subscription.items as { data?: Array<{ price?: { id?: string } }> } | undefined)?.data;
-  await sendBillingNotice(env, "plan-ended", {
-    to: org.email,
-    tier: priceToTier(env, items?.[0]?.price?.id),
-    stored_messages: typeof org.messages_stored_total === "number" ? org.messages_stored_total : null,
-    free_limit: TIER_LIMITS.free.storage_messages,
-    org_id: orgId,
-  });
 }
 
 /**
@@ -601,7 +567,9 @@ async function applyStripeEvent(env: Env, event: StripeEvent): Promise<void> {
         // `past_due` is not a churn: it pauses the plan (above) and comes
         // back on payment. Stripe escalates to `unpaid` or `canceled` when
         // its retries run out, and those churn here.
-        await churnIfCurrentSub(env.DB, orgId, subscriptionId);
+        if (await churnIfCurrentSub(env.DB, orgId, subscriptionId)) {
+          await notifyPlanEnded(env, orgId, obj);
+        }
       }
       break;
     }

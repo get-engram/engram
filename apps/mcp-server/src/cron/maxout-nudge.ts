@@ -24,6 +24,7 @@ export async function sendMaxoutNudges(env: Env): Promise<number> {
      WHERE deleted_at IS NULL
        AND email IS NOT NULL
        AND tier = 'free'
+       AND payment_paused_tier IS NULL
        AND messages_stored_total >= ?
        AND maxout_nudged_at IS NULL
        AND digest_opt_out = 0

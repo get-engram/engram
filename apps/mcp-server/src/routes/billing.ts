@@ -285,7 +285,7 @@ billing.post("/checkout", async (c) => {
   });
   const annual = body.student_annual === true && plan === "student";
   const priceId = annual ? c.env.STRIPE_PRICE_ID_STUDENT_YEAR : regularPrice;
-  const code = annual && typeof body.partner === "string" && partnerCode.test(body.partner)
+  const code = plan !== "team" && typeof body.partner === "string" && partnerCode.test(body.partner)
     ? body.partner : "";
   if (!priceId) {
     return c.json(
@@ -294,11 +294,12 @@ billing.post("/checkout", async (c) => {
     );
   }
 
-  if (annual) {
+  const campaign = annual ? "student-year" : plan === "student" ? "student-month" : "pro-month";
+  if (annual || code) {
     const price = await getPrice(c.env.STRIPE_SECRET_KEY,priceId);
-    if (!price.active || price.currency !== "usd" || price.unit_amount !== 2700 ||
-        price.recurring?.interval !== "year" || price.recurring.interval_count !== 1) {
-      return c.json({error:"student_price_unavailable",message:"Annual student checkout is unavailable."},503);
+    if (!price.active || price.currency !== "usd" || price.unit_amount !== (annual ? 2700 : plan === "student" ? 300 : 900) ||
+        price.recurring?.interval !== (annual ? "year" : "month") || price.recurring.interval_count !== 1) {
+      return c.json({error:"price_unavailable",message:"Checkout is unavailable."},503);
     }
   }
 
@@ -308,7 +309,7 @@ billing.post("/checkout", async (c) => {
   // services/checkout.ts.
   const outcome = await checkoutForOrg(c.env, auth.organizationId, {
     priceId,
-    ...(annual ? {allowPromotionCodes:false, offer:"student-year:"+code} : {}),
+    ...(annual || code ? {allowPromotionCodes:false, offer:campaign+":"+code} : {}),
     quantity,
     adjustableQuantity: plan === "team",
     minQuantity: plan === "team" ? minSeats : undefined,

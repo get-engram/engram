@@ -5,10 +5,10 @@ export const partnerCode = /^[a-f0-9]{32}$/;
 export async function recordStudentSale(db: D1Database, session: Record<string, unknown>) {
   const meta = session.metadata as Record<string, unknown> | undefined;
   const match = typeof meta?.offer === "string"
-    ? /^(student-year|student-month|pro-month):([a-f0-9]{32})$/.exec(meta.offer) : null;
+    ? /^(student-year|student-month|pro-month|pro-year):([a-f0-9]{32})$/.exec(meta.offer) : null;
   if (!match) return;
   const [,plan,code] = match;
-  const subtotal = plan === "student-year" ? 2700 : plan === "student-month" ? 300 : 900;
+  const subtotal = plan === "pro-year" ? 9000 : plan === "student-year" ? 2700 : plan === "student-month" ? 300 : 900;
   if (!partnerCode.test(code) || typeof meta?.organization_id !== "string" ||
       session.mode !== "subscription" || session.payment_status !== "paid" ||
       session.currency !== "usd" || session.amount_subtotal !== subtotal ||

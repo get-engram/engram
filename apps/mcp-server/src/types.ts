@@ -21,6 +21,8 @@ export interface Env {
   /** Black Friday 2026: a one-time $27 price for a year of Pro (engram#763). Unset = offer not sold. */
   STRIPE_PRICE_ID_PRO_YEAR_BF?: string;
   STRIPE_PRICE_ID_STUDENT: string;
+  STRIPE_PRICE_ID_PRO_YEAR?: string;
+  PARTNER_CONNECT_ENABLED?: string;
   STRIPE_PRICE_ID_STUDENT_YEAR?: string;
   /** Team at academic pricing — used when the org has a verified university email. */
   STRIPE_PRICE_ID_EDU_TEAM: string;

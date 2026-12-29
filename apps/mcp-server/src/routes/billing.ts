@@ -1,3 +1,4 @@
+import { onboarding, payoutStatus } from "../services/partner-connect.js";
 import { capacityCheckout, applyImport } from "../services/capacity-checkout.js";
 import { planForPrice } from "../services/capacity.js";
 import { Hono } from "hono";
@@ -129,7 +130,7 @@ billing.post("/student-partner", async c => {
 });
 
 billing.get("/student-partner", async c => {
-  const partner = await c.env.DB.prepare(`SELECT p.name,p.status,
+  const partner = await c.env.DB.prepare(`SELECT p.name,p.status,p.connect_account,
     CASE WHEN p.status='approved' THEN p.code END code,
     SUM(CASE WHEN s.status='pending' THEN s.cents ELSE 0 END) pending,
     SUM(CASE WHEN s.status='paid' THEN s.cents ELSE 0 END) paid,
@@ -137,7 +138,20 @@ billing.get("/student-partner", async c => {
     FROM student_partners p LEFT JOIN student_commissions s ON s.code=p.code
     AND s.status!='rejected' WHERE p.owner_id=? GROUP BY p.code`)
     .bind(c.get("auth").organizationId).first();
-  return c.json({partner});
+  if (!partner) return c.json({partner:null});
+  const {connect_account, ...summary} = partner;
+  let payout = "disabled";
+  if (summary.status === "approved" && c.env.PARTNER_CONNECT_ENABLED === "true") {
+    payout = typeof connect_account === "string"
+      ? await payoutStatus(c.env,connect_account).catch(() => "unavailable") : "start";
+  }
+  return c.json({partner:{...summary,payout}});
+});
+
+billing.post("/student-partner/onboard", async c => {
+  c.header("Cache-Control","no-store");
+  const url = await onboarding(c.env,c.get("auth").organizationId).catch(() => null);
+  return url ? c.json({url}) : c.json({error:"onboarding_unavailable"},409);
 });
 
 /** Team is a shared plan: one seat is Pro with extra steps. */
@@ -283,8 +297,12 @@ billing.post("/checkout", async (c) => {
   const { priceId: regularPrice, minSeats } = resolvePlanPrice(c.env, plan, {
     academicallyVerified: academic,
   });
-  const annual = body.student_annual === true && plan === "student";
-  const priceId = annual ? c.env.STRIPE_PRICE_ID_STUDENT_YEAR : regularPrice;
+  if ((body.pro_annual === true && body.plan !== "pro") ||
+      (body.student_annual === true && plan !== "student")) return c.json(INVALID_PLAN,400);
+  const annual = body.student_annual === true || body.pro_annual === true;
+  const priceId = annual
+    ? (plan === "pro" ? c.env.STRIPE_PRICE_ID_PRO_YEAR : c.env.STRIPE_PRICE_ID_STUDENT_YEAR)
+    : regularPrice;
   const code = plan !== "team" && typeof body.partner === "string" && partnerCode.test(body.partner)
     ? body.partner : "";
   if (!priceId) {
@@ -294,10 +312,10 @@ billing.post("/checkout", async (c) => {
     );
   }
 
-  const campaign = annual ? "student-year" : plan === "student" ? "student-month" : "pro-month";
+  const campaign = `${plan}-${annual ? "year" : "month"}`;
   if (annual || code) {
     const price = await getPrice(c.env.STRIPE_SECRET_KEY,priceId);
-    if (!price.active || price.currency !== "usd" || price.unit_amount !== (annual ? 2700 : plan === "student" ? 300 : 900) ||
+    if (!price.active || price.currency !== "usd" || price.unit_amount !== (plan === "student" ? (annual ? 2700 : 300) : (annual ? 9000 : 900)) ||
         price.recurring?.interval !== (annual ? "year" : "month") || price.recurring.interval_count !== 1) {
       return c.json({error:"price_unavailable",message:"Checkout is unavailable."},503);
     }

@@ -14,6 +14,7 @@ import {
 import {
   TEAM_MIN_SEATS,
   createPortalSession,
+  getPrice,
   priceToTier,
   verifyWebhookSignature,
 
@@ -97,6 +98,8 @@ async function churnIfCurrentSub(
   return true;
 }
 
+import { partnerCode, recordStudentSale } from "../services/student-partners.js";
+
 const billing = new Hono<HonoEnv>();
 
 // One floor for every billing route: the first-party owner, with a key that
@@ -111,6 +114,30 @@ billing.use("*", async (c, next) => {
   const denied = denyUnlessBillingAuthority(c);
   if (denied) return denied;
   await next();
+});
+
+billing.post("/student-partner", async c => {
+  const input = await c.req.json<{name?:unknown;channel?:unknown}>().catch(()=>null);
+  const name = typeof input?.name === "string" ? input.name.trim() : "";
+  const channel = typeof input?.channel === "string" ? input.channel.trim() : "";
+  if (!name || name.length>100 || !channel || channel.length>300)
+    return c.json({error:"invalid_application"},400);
+  await c.env.DB.prepare(`INSERT INTO student_partners(code,owner_id,name,channel)
+    VALUES(?,?,?,?) ON CONFLICT(owner_id) DO NOTHING`)
+    .bind(crypto.randomUUID().replaceAll("-",""),c.get("auth").organizationId,name,channel).run();
+  return c.json({ok:true});
+});
+
+billing.get("/student-partner", async c => {
+  const partner = await c.env.DB.prepare(`SELECT p.name,p.status,
+    CASE WHEN p.status='approved' THEN p.code END code,
+    SUM(CASE WHEN s.status='pending' THEN s.cents ELSE 0 END) pending,
+    SUM(CASE WHEN s.status='paid' THEN s.cents ELSE 0 END) paid,
+    COUNT(s.session_id) sales
+    FROM student_partners p LEFT JOIN student_commissions s ON s.code=p.code
+    AND s.status!='rejected' WHERE p.owner_id=? GROUP BY p.code`)
+    .bind(c.get("auth").organizationId).first();
+  return c.json({partner});
 });
 
 /** Team is a shared plan: one seat is Pro with extra steps. */
@@ -253,14 +280,26 @@ billing.post("/checkout", async (c) => {
   // Education pricing is APPLIED, never requested: a verified academic org
   // buying Team seats gets the academic price automatically. A client cannot
   // ask for the discount, so asking cannot grant it.
-  const { priceId, minSeats } = resolvePlanPrice(c.env, plan, {
+  const { priceId: regularPrice, minSeats } = resolvePlanPrice(c.env, plan, {
     academicallyVerified: academic,
   });
+  const annual = body.student_annual === true && plan === "student";
+  const priceId = annual ? c.env.STRIPE_PRICE_ID_STUDENT_YEAR : regularPrice;
+  const code = annual && typeof body.partner === "string" && partnerCode.test(body.partner)
+    ? body.partner : "";
   if (!priceId) {
     return c.json(
       { error: "price_not_configured", message: `No Stripe price configured for plan="${plan}"` },
       500,
     );
+  }
+
+  if (annual) {
+    const price = await getPrice(c.env.STRIPE_SECRET_KEY,priceId);
+    if (!price.active || price.currency !== "usd" || price.unit_amount !== 2700 ||
+        price.recurring?.interval !== "year" || price.recurring.interval_count !== 1) {
+      return c.json({error:"student_price_unavailable",message:"Annual student checkout is unavailable."},503);
+    }
   }
 
   const quantity = seats.quantity;
@@ -269,6 +308,7 @@ billing.post("/checkout", async (c) => {
   // services/checkout.ts.
   const outcome = await checkoutForOrg(c.env, auth.organizationId, {
     priceId,
+    ...(annual ? {allowPromotionCodes:false, offer:"student-year:"+code} : {}),
     quantity,
     adjustableQuantity: plan === "team",
     minQuantity: plan === "team" ? minSeats : undefined,
@@ -495,6 +535,9 @@ async function applyStripeEvent(env: Env, event: StripeEvent): Promise<void> {
   const obj = event.data.object;
 
   switch (event.type) {
+    case "checkout.session.async_payment_succeeded":
+      await recordStudentSale(env.DB,obj);
+      break;
     case "charge.refunded":
       await applyImport(env,{...obj,paid_at:event.created},true);
       break;
@@ -511,6 +554,7 @@ async function applyStripeEvent(env: Env, event: StripeEvent): Promise<void> {
       }
       // A plan paid for once (Black Friday 2026, engram#763) has no
       // subscription events: this event is the payment, and grants the year.
+      await recordStudentSale(env.DB,obj);
       await applyOfferPayment(env, obj);
       break;
     }

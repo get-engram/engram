@@ -2514,3 +2514,22 @@ admin.post("/backfill/compress", async (c) => {
     remaining: remaining - applied.length,
   });
 });
+
+admin.get("/student-partners", async c => {
+  const partners = await c.env.DB.prepare(`SELECT p.*,o.email FROM student_partners p
+    JOIN organizations o ON o.id=p.owner_id WHERE o.deleted_at IS NULL ORDER BY p.created_at DESC`).all();
+  const commissions = await c.env.DB.prepare("SELECT * FROM student_commissions ORDER BY created_at DESC").all();
+  return c.json({partners:partners.results,commissions:commissions.results});
+});
+
+admin.patch("/student-partners/:id", async c => {
+  const body = await c.req.json<{status?:string}>().catch(()=>null);
+  const status = body?.status;
+  if (!status || !["approved","disabled","paid","rejected"].includes(status))
+    return c.json({error:"invalid_status"},400);
+  const sql = status==="paid" || status==="rejected"
+    ? "UPDATE student_commissions SET status=?, reviewed_at=CURRENT_TIMESTAMP WHERE session_id=? AND status='pending'"
+    : "UPDATE student_partners SET status=? WHERE code=?";
+  const result = await c.env.DB.prepare(sql).bind(status,c.req.param("id")).run();
+  return result.meta.changes ? c.json({ok:true}) : c.json({error:"missing_or_reviewed"},409);
+});

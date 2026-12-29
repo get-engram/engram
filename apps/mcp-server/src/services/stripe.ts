@@ -61,7 +61,7 @@ export interface StripePrice {
   active: boolean;
   livemode: boolean;
   product: string;
-  recurring: { interval: string } | null;
+  recurring: { interval: string; interval_count?: number } | null;
 }
 
 /** One price by id: which product it belongs to. Throws when Stripe has none. */
@@ -226,6 +226,7 @@ export function priceToTier(
     STRIPE_PRICE_ID_PRO?: string;
     STRIPE_PRICE_ID_TEAM?: string;
     STRIPE_PRICE_ID_STUDENT?: string;
+    STRIPE_PRICE_ID_STUDENT_YEAR?: string;
     STRIPE_PRICE_ID_EDU_TEAM?: string;
   },
   priceId: string | undefined,
@@ -234,6 +235,7 @@ export function priceToTier(
   if (planForPrice(env,priceId)) return "pro";
   if (priceId === env.STRIPE_PRICE_ID_PRO) return "pro";
   if (priceId === env.STRIPE_PRICE_ID_TEAM) return "team";
+  if (priceId === env.STRIPE_PRICE_ID_STUDENT_YEAR) return "student";
   if (priceId === env.STRIPE_PRICE_ID_STUDENT) return "student";
   // Education Team is the TEAM tier at an academic price — deliberately not a
   // separate tier. Entitlements are identical, and `tier === "team"` guards

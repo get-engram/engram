@@ -363,6 +363,7 @@ student.get("/status", async (c) => {
 
   return c.json({
     eligible: active,
+    annual_available: Boolean(c.env.STRIPE_PRICE_ID_STUDENT_YEAR),
     tier: org?.tier ?? "free",
     email: org?.student_email ?? null,
     verified_at: org?.student_verified_at ?? null,

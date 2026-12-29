@@ -13,6 +13,7 @@ import type { Env } from "../types.js";
 const ENV = {
   STRIPE_PRICE_ID_PRO: "price_pro",
   STRIPE_PRICE_ID_TEAM: "price_team",
+  STRIPE_PRICE_ID_STUDENT_YEAR: "price_year",
   STRIPE_PRICE_ID_STUDENT: "price_student",
   STRIPE_SECRET_KEY: "sk_test",
 };
@@ -21,6 +22,7 @@ describe("priceToTier", () => {
   it("maps every configured price, including student", () => {
     expect(priceToTier(ENV, "price_pro")).toBe("pro");
     expect(priceToTier(ENV, "price_team")).toBe("team");
+    expect(priceToTier(ENV, "price_year")).toBe("student");
     expect(priceToTier(ENV, "price_student")).toBe("student");
   });
   it("returns null rather than guessing for an unknown or missing price", () => {

@@ -19,10 +19,12 @@ export async function stripeFetch<T = unknown>(
   secretKey: string,
   path: string,
   body?: Record<string, string | number | undefined>,
+  idempotencyKey?: string,
 ): Promise<T> {
   const init: RequestInit = {
     method: body ? "POST" : "GET",
     headers: {
+      ...(idempotencyKey ? {"Idempotency-Key":idempotencyKey} : {}),
       Authorization: `Bearer ${secretKey}`,
       "Content-Type": "application/x-www-form-urlencoded",
     },
@@ -226,6 +228,7 @@ export function priceToTier(
     STRIPE_PRICE_ID_PRO?: string;
     STRIPE_PRICE_ID_TEAM?: string;
     STRIPE_PRICE_ID_STUDENT?: string;
+    STRIPE_PRICE_ID_PRO_YEAR?: string;
     STRIPE_PRICE_ID_STUDENT_YEAR?: string;
     STRIPE_PRICE_ID_EDU_TEAM?: string;
   },
@@ -233,7 +236,7 @@ export function priceToTier(
 ): "pro" | "student" | "team" | null {
   if (!priceId) return null;
   if (planForPrice(env,priceId)) return "pro";
-  if (priceId === env.STRIPE_PRICE_ID_PRO) return "pro";
+  if (priceId === env.STRIPE_PRICE_ID_PRO || priceId === env.STRIPE_PRICE_ID_PRO_YEAR) return "pro";
   if (priceId === env.STRIPE_PRICE_ID_TEAM) return "team";
   if (priceId === env.STRIPE_PRICE_ID_STUDENT_YEAR) return "student";
   if (priceId === env.STRIPE_PRICE_ID_STUDENT) return "student";

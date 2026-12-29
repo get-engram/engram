@@ -452,7 +452,7 @@ app.get("/student-partners/:code", async c => {
   const partner = await c.env.DB.prepare(`SELECT p.name FROM student_partners p
     JOIN organizations o ON p.owner_id=o.id WHERE p.code=? AND p.status='approved'
     AND o.deleted_at IS NULL`).bind(c.req.param("code")).first();
-  return partner ? c.json({ ...partner, annual: Boolean(c.env.STRIPE_PRICE_ID_STUDENT_YEAR) }) : c.notFound();
+  return partner ? c.json({ ...partner, proAnnual: Boolean(c.env.STRIPE_PRICE_ID_PRO_YEAR), annual: Boolean(c.env.STRIPE_PRICE_ID_STUDENT_YEAR) }) : c.notFound();
 });
 app.route("/billing/webhook", billingWebhook);
 

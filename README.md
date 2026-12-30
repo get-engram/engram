@@ -7,6 +7,8 @@
 [![Website](https://img.shields.io/badge/website-getengram.app-blue)](https://getengram.app)
 [![Docs](https://img.shields.io/badge/docs-getengram.app%2Fdocs-blue)](https://getengram.app/docs/getting-started)
 [![License](https://img.shields.io/badge/license-BSL--1.1-green)](LICENSE)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-get-engram-engram-64263e29/badge.svg)](https://www.tensorblock.co/mcp/servers/github-get-engram-engram-64263e29)
+
 
 Every AI app keeps its own history, and none of them can see the others'. Open a new chat, or move from ChatGPT to Claude, and you explain yourself again from the beginning. Engram sits outside all of them. Say "remember this" in one app, ask about it in another, and the original words come back.
 

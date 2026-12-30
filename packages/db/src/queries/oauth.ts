@@ -121,30 +121,34 @@ export interface NewTokenPair {
  * replayed, so the whole connection was revoked and the person had to connect
  * again by hand.
  *
- * The pair takes its client, organization and scope from the row it replaces.
- * A batch is one transaction, so `usable` reads the same in all three
- * statements, and of two requests that come together only one can win where
- * `usable` allows one.
+ * The pair takes its client, organization and scope from the row it replaces,
+ * and its connection from `connection`. A batch is one transaction, so
+ * `usable` reads the same in every statement, and of two requests that come
+ * together only one can win where `usable` allows one. The first statement
+ * `use` returns is the one that decides.
  */
 async function storePair(
   db: D1Database,
-  from: { table: string; column: string; hash: string; usable: string },
+  from: { table: string; column: string; hash: string; usable: string; connection: string },
   pair: NewTokenPair,
-  use: (where: string) => D1PreparedStatement,
+  use: (where: string) => D1PreparedStatement[],
 ): Promise<boolean> {
   const where = `WHERE ${from.column} = ? AND ${from.usable}`;
-  const insert = (table: string, hash: string, expiresAt: string) =>
-    db
-      .prepare(
-        `INSERT INTO ${table} (token_hash, client_id, organization_id, scope, expires_at)
-         SELECT ?, client_id, organization_id, scope, ? FROM ${from.table} ${where}`,
-      )
-      .bind(hash, expiresAt, from.hash);
   try {
     const results = await db.batch([
-      insert("oauth_access_tokens", pair.accessHash, pair.accessExpiresAt),
-      insert("oauth_refresh_tokens", pair.refreshHash, pair.refreshExpiresAt),
-      use(where),
+      db
+        .prepare(
+          `INSERT INTO oauth_access_tokens (token_hash, refresh_hash, client_id, organization_id, scope, expires_at)
+           SELECT ?, ?, client_id, organization_id, scope, ? FROM ${from.table} ${where}`,
+        )
+        .bind(pair.accessHash, pair.refreshHash, pair.accessExpiresAt, from.hash),
+      db
+        .prepare(
+          `INSERT INTO oauth_refresh_tokens (token_hash, client_id, organization_id, scope, expires_at, used, connection_id)
+           SELECT ?, client_id, organization_id, scope, ?, 0, ${from.connection} FROM ${from.table} ${where}`,
+        )
+        .bind(pair.refreshHash, pair.refreshExpiresAt, from.hash),
+      ...use(where),
     ]);
     return results[2].meta.changes === 1;
   } catch (err) {
@@ -154,6 +158,9 @@ async function storePair(
     throw err;
   }
 }
+
+/** A connection is named after its first refresh token, by that token's hash. */
+const CONNECTION = "COALESCE(connection_id, token_hash)";
 
 /**
  * Exchange an authorization code for its first pair. The code works once: of
@@ -168,12 +175,15 @@ export function exchangeAuthorizationCode(db: D1Database, codeHash: string, pair
       column: "code_hash",
       hash: codeHash,
       usable: "consumed_at IS NULL",
+      // A new connection. It gets its name when its first token is renewed.
+      connection: "NULL",
     },
     pair,
-    (where) =>
+    (where) => [
       db
         .prepare(`UPDATE oauth_authorization_codes SET consumed_at = datetime('now') ${where}`)
         .bind(codeHash),
+    ],
   );
 }
 
@@ -184,13 +194,17 @@ export function exchangeAuthorizationCode(db: D1Database, codeHash: string, pair
 /**
  * Single-query auth lookup mirroring getApiKeyWithOrg: joins access token →
  * organization to return org ID and tier in one round trip, only if unexpired.
+ * `pair_used` is 0 the first time the app presents this token: see
+ * markPairUsed.
  */
 export function getAccessTokenWithOrg(db: D1Database, tokenHash: string) {
   return db
     .prepare(
-      `SELECT t.token_hash, t.client_id, t.organization_id, t.scope, o.tier
+      `SELECT t.token_hash, t.client_id, t.organization_id, t.scope, o.tier,
+              t.refresh_hash, r.used AS pair_used
        FROM oauth_access_tokens t
        JOIN organizations o ON o.id = t.organization_id
+       LEFT JOIN oauth_refresh_tokens r ON r.token_hash = t.refresh_hash
        WHERE t.token_hash = ? AND t.expires_at > datetime('now')`,
     )
     .bind(tokenHash)
@@ -200,26 +214,54 @@ export function getAccessTokenWithOrg(db: D1Database, tokenHash: string) {
       organization_id: string;
       scope: string;
       tier: string;
+      refresh_hash: string | null;
+      pair_used: number | null;
     }>();
 }
 
 /**
- * Cut off all of an org's OAuth access immediately. Access tokens have no
- * revoked_at column and are gated only by expires_at, so they're DELETEd;
- * refresh tokens are marked revoked so they can't mint new access tokens.
- * Used on the admin/compliance deletion paths (see revokeApiKeysByOrg).
+ * Note that the app has the pair this refresh token came in. Until then, the
+ * token before it still counts as the app's current one (renewReplacedToken).
+ */
+export function markPairUsed(db: D1Database, refreshHash: string) {
+  return db
+    .prepare("UPDATE oauth_refresh_tokens SET used = 1 WHERE token_hash = ? AND used = 0")
+    .bind(refreshHash)
+    .run();
+}
+
+/**
+ * The statements that end every connection an org has, or every one it has to
+ * `clientId`. Run them as one batch.
+ *
+ * Access tokens have no revoked_at column and are gated only by expires_at, so
+ * they're DELETEd. Refresh tokens are marked revoked and lose the link to what
+ * replaced them, which is how a token whose connection has ended is told from
+ * one that was replaced: it is refused, always. A code the app has not
+ * exchanged yet goes too, or it would open a new connection a moment later.
+ */
+export function endConnectionsStatements(
+  db: D1Database,
+  organizationId: string,
+  clientId?: string,
+): D1PreparedStatement[] {
+  const whose = clientId === undefined ? "organization_id = ?" : "organization_id = ? AND client_id = ?";
+  const ids = clientId === undefined ? [organizationId] : [organizationId, clientId];
+  return [
+    `DELETE FROM oauth_authorization_codes WHERE ${whose} AND expires_at > datetime('now')`,
+    `DELETE FROM oauth_access_tokens WHERE ${whose}`,
+    `UPDATE oauth_refresh_tokens
+     SET revoked_at = COALESCE(revoked_at, datetime('now')), rotated_to = NULL
+     WHERE ${whose} AND (revoked_at IS NULL OR rotated_to IS NOT NULL)`,
+  ].map((sql) => db.prepare(sql).bind(...ids));
+}
+
+/**
+ * Cut off all of an org's OAuth access immediately. Used on the
+ * admin/compliance deletion paths (see revokeApiKeysByOrg).
  */
 export function clearOAuthTokensByOrg(db: D1Database, organizationId: string) {
-  return db.batch([
-    db
-      .prepare("DELETE FROM oauth_access_tokens WHERE organization_id = ?")
-      .bind(organizationId),
-    db
-      .prepare(
-        "UPDATE oauth_refresh_tokens SET revoked_at = datetime('now') WHERE organization_id = ? AND revoked_at IS NULL",
-      )
-      .bind(organizationId),
-  ]);
+  return db.batch(endConnectionsStatements(db, organizationId));
 }
 
 // ---------------------------------------------------------------------------
@@ -239,6 +281,8 @@ export function getRefreshToken(db: D1Database, tokenHash: string) {
       rotated_to: string | null;
       revoked_at: string | null;
       grace_used_at: string | null;
+      connection_id: string | null;
+      used: number | null;
     }>();
 }
 
@@ -256,44 +300,169 @@ export function rotateRefreshToken(db: D1Database, tokenHash: string, pair: NewT
       column: "token_hash",
       hash: tokenHash,
       usable: "(revoked_at IS NULL OR rotated_to IS NOT NULL)",
+      connection: CONNECTION,
     },
     pair,
-    (where) =>
+    (where) => [
       db
         .prepare(
-          `UPDATE oauth_refresh_tokens SET rotated_to = ?, revoked_at = datetime('now') ${where}`,
+          `UPDATE oauth_refresh_tokens
+           SET rotated_to = ?, revoked_at = datetime('now'), used = 1, connection_id = ${CONNECTION}
+           ${where}`,
         )
         .bind(pair.refreshHash, tokenHash),
+    ],
   );
 }
 
 /**
- * Spend the one-time reuse grace of an already-rotated refresh token on a new
- * pair. Exactly one presentation of a rotated token can; every later one is
- * reuse (engram#446).
+ * A refresh token is presented again after it was replaced. It is the app
+ * when it never got the new pair, or when several of its processes share one
+ * token; or somebody has a copy. It gets another pair when it is clear that
+ * it's the app (engram#389, #446, #871):
+ *
+ * - For 10 seconds after it was replaced, every time. Processes of one client
+ *   renew at the same moment, each with the token they share.
+ * - Once more within the minute, for an answer lost by one process while
+ *   another already uses the new pair.
+ * - However late, while nobody has used anything the connection was given
+ *   since. Nobody has the newer tokens, so this is still the latest one the
+ *   app holds. They are replaced along with it: if one does turn up after
+ *   all, it is treated like any other replaced token.
+ *
+ * "ended": the connection has ended, and its tokens are no use to anyone.
+ * "reused": somebody already uses what replaced this token. The app and a
+ * thief look the same from here, so the caller ends the connection.
  */
-export function redeemRefreshGrace(db: D1Database, tokenHash: string, pair: NewTokenPair) {
-  return storePair(
-    db,
-    {
-      table: "oauth_refresh_tokens",
-      column: "token_hash",
-      hash: tokenHash,
-      usable: "rotated_to IS NOT NULL AND grace_used_at IS NULL",
-    },
-    pair,
-    (where) =>
-      db
-        .prepare(`UPDATE oauth_refresh_tokens SET grace_used_at = datetime('now') ${where}`)
-        .bind(tokenHash),
-  );
+export async function renewReplacedToken(
+  db: D1Database,
+  tokenHash: string,
+  pair: NewTokenPair,
+): Promise<"renewed" | "ended" | "reused"> {
+  const token = await getRefreshToken(db, tokenHash);
+  if (!token?.rotated_to) return "ended";
+  if (!token.connection_id) await nameConnection(db, tokenHash);
+
+  const from = {
+    table: "oauth_refresh_tokens",
+    column: "token_hash",
+    hash: tokenHash,
+    connection: CONNECTION,
+  };
+  const recently = `rotated_to IS NOT NULL AND (
+    revoked_at > datetime('now', '-10 seconds')
+    OR (revoked_at > datetime('now', '-60 seconds') AND grace_used_at IS NULL))`;
+  const renewedRecently = await storePair(db, { ...from, usable: recently }, pair, (where) => [
+    db
+      .prepare(`UPDATE oauth_refresh_tokens SET grace_used_at = datetime('now'), used = 1 ${where}`)
+      .bind(tokenHash),
+  ]);
+  if (renewedRecently) return "renewed";
+
+  // What rules out a lost answer: a newer token of the same connection that
+  // was used, or ended. Tokens from before `used` was recorded count as used,
+  // unless one was never renewed and its access token has run out: then no
+  // app is at work with it. (Those have all expired by 2027-02-15.)
+  const nobodyUsedWhatCameSince = `rotated_to IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM oauth_refresh_tokens AS newer
+    WHERE newer.organization_id = oauth_refresh_tokens.organization_id
+      AND newer.rowid > oauth_refresh_tokens.rowid
+      AND newer.connection_id = oauth_refresh_tokens.connection_id
+      AND (
+        newer.used = 1
+        OR (newer.revoked_at IS NOT NULL AND newer.rotated_to IS NULL)
+        OR (newer.used IS NULL
+            AND (newer.rotated_to IS NOT NULL OR newer.created_at > datetime('now', '-12 hours')))
+      ))`;
+  const renewedLate = await storePair(db, { ...from, usable: nobodyUsedWhatCameSince }, pair, (where) => [
+    db
+      .prepare(
+        `UPDATE oauth_refresh_tokens
+         SET rotated_to = ?, revoked_at = datetime('now'), grace_used_at = NULL, used = 1 ${where}`,
+      )
+      .bind(pair.refreshHash, tokenHash),
+    db
+      .prepare(
+        `UPDATE oauth_refresh_tokens SET rotated_to = ?, revoked_at = datetime('now'), used = 0
+         WHERE organization_id = (
+             SELECT organization_id FROM oauth_refresh_tokens WHERE token_hash = ? AND rotated_to = ?)
+           AND connection_id = (SELECT connection_id FROM oauth_refresh_tokens WHERE token_hash = ?)
+           AND revoked_at IS NULL
+           AND token_hash <> ?`,
+      )
+      .bind(pair.refreshHash, tokenHash, pair.refreshHash, tokenHash, pair.refreshHash),
+  ]);
+  if (renewedLate) return "renewed";
+
+  const ended = await db
+    .prepare(
+      `SELECT 1 AS ended
+       FROM oauth_refresh_tokens AS token
+       JOIN oauth_refresh_tokens AS other
+         ON other.organization_id = token.organization_id AND other.connection_id = token.connection_id
+       WHERE token.token_hash = ? AND other.revoked_at IS NOT NULL AND other.rotated_to IS NULL
+       LIMIT 1`,
+    )
+    .bind(tokenHash)
+    .first();
+  return ended ? "ended" : "reused";
 }
 
-// Refresh-token reuse detection used to call a refresh-only revoke here
-// (revokeRefreshTokenChain). It left the access tokens the thief had already
-// minted alive until they expired, so "detected" did not mean "stopped"
-// (engram#442). The token endpoint now uses revokeOAuthConnection below,
-// which also deletes the access tokens.
+/**
+ * Give a replaced token from before connections were recorded the same
+ * connection as everything that came after it.
+ */
+function nameConnection(db: D1Database, tokenHash: string) {
+  return db
+    .prepare(
+      `WITH RECURSIVE line(hash) AS (
+         SELECT ?1
+         UNION
+         SELECT token.rotated_to
+         FROM line JOIN oauth_refresh_tokens AS token ON token.token_hash = line.hash
+         WHERE token.rotated_to IS NOT NULL
+       )
+       UPDATE oauth_refresh_tokens
+       SET connection_id = COALESCE(
+         (SELECT token.connection_id
+          FROM line JOIN oauth_refresh_tokens AS token ON token.token_hash = line.hash
+          WHERE token.connection_id IS NOT NULL
+          LIMIT 1),
+         ?1)
+       WHERE connection_id IS NULL AND token_hash IN (SELECT hash FROM line)`,
+    )
+    .bind(tokenHash)
+    .run();
+}
+
+/**
+ * End the one connection this token belongs to, and its access tokens with it
+ * (engram#442). The person's other connections to the same app go on. Access
+ * tokens from before they were linked to a connection go too: their app gets
+ * new ones with its refresh token.
+ */
+export async function endConnectionOf(db: D1Database, tokenHash: string): Promise<void> {
+  const token = await getRefreshToken(db, tokenHash);
+  if (!token) return;
+  const connection = token.connection_id ?? token.token_hash;
+  await db.batch([
+    db
+      .prepare(
+        `DELETE FROM oauth_access_tokens
+         WHERE organization_id = ? AND client_id = ?
+           AND (refresh_hash IS NULL OR refresh_hash IN (
+             SELECT token_hash FROM oauth_refresh_tokens WHERE organization_id = ? AND connection_id = ?))`,
+      )
+      .bind(token.organization_id, token.client_id, token.organization_id, connection),
+    db
+      .prepare(
+        `UPDATE oauth_refresh_tokens
+         SET revoked_at = COALESCE(revoked_at, datetime('now')), rotated_to = NULL
+         WHERE organization_id = ? AND connection_id = ?`,
+      )
+      .bind(token.organization_id, connection),
+  ]);
+}
 
 // ---------------------------------------------------------------------------
 // Connected apps (dashboard "manage access")
@@ -324,24 +493,9 @@ export function getConnectedAppsByOrg(db: D1Database, organizationId: string) {
 }
 
 /**
- * Revoke an org's connection to a client: delete its access tokens and revoke
- * its refresh tokens. The app must re-run the OAuth flow to reconnect.
+ * End an org's connection to a client. The app must re-run the OAuth flow to
+ * reconnect.
  */
-export function revokeOAuthConnection(
-  db: D1Database,
-  organizationId: string,
-  clientId: string,
-) {
-  return db.batch([
-    db
-      .prepare(
-        "DELETE FROM oauth_access_tokens WHERE organization_id = ? AND client_id = ?",
-      )
-      .bind(organizationId, clientId),
-    db
-      .prepare(
-        "UPDATE oauth_refresh_tokens SET revoked_at = datetime('now') WHERE organization_id = ? AND client_id = ? AND revoked_at IS NULL",
-      )
-      .bind(organizationId, clientId),
-  ]);
+export function revokeOAuthConnection(db: D1Database, organizationId: string, clientId: string) {
+  return db.batch(endConnectionsStatements(db, organizationId, clientId));
 }

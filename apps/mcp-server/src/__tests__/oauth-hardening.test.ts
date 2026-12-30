@@ -1,5 +1,6 @@
 /**
- * OAuth hardening regressions (engram#442, #446, #447, #453).
+ * OAuth hardening regressions (engram#447, #453). Refresh token reuse (#442,
+ * #446) is tested against real SQLite, in oauth-token-exchange.d1.test.ts.
  *
  * Each test states the attack it pins. The mock D1 is sequential, so a true
  * concurrent race cannot be reproduced; the race's observable precondition
@@ -7,7 +8,7 @@
  */
 import { describe, it, expect } from "vitest";
 import app from "../index.js";
-import { exchangeAuthorizationCode, redeemRefreshGrace, type NewTokenPair } from "@getengram/db";
+import { exchangeAuthorizationCode, type NewTokenPair } from "@getengram/db";
 import { normalizeClientName } from "../oauth/router.js";
 import { createOAuthD1, createOAuthEnv, signSupabaseJwt, pkcePair } from "./oauth-helpers.js";
 
@@ -61,59 +62,12 @@ async function getAuthCode(env: Env, clientId: string, challenge: string): Promi
   return new URL(redirect).searchParams.get("code") as string;
 }
 
-interface Pair {
-  access_token: string;
-  refresh_token: string;
-}
-
-/** register → authorize → exchange; returns the first token pair. */
-async function connect(env: Env): Promise<{ clientId: string; pair: Pair }> {
-  const clientId = await registerClient(env);
-  const { verifier, challenge } = await pkcePair();
-  const code = await getAuthCode(env, clientId, challenge);
-  const res = await app.fetch(
-    form({ grant_type: "authorization_code", client_id: clientId, code, redirect_uri: REDIRECT, code_verifier: verifier }),
-    env,
-  );
-  expect(res.status).toBe(200);
-  return { clientId, pair: (await res.json()) as Pair };
-}
-
-const refresh = (env: Env, clientId: string, token: string) =>
-  app.fetch(form({ grant_type: "refresh_token", client_id: clientId, refresh_token: token }), env);
-
-/** Status of /mcp with a bearer: 401 means the token no longer authenticates. */
-async function mcpStatus(env: Env, token: string): Promise<number> {
-  const res = await app.fetch(
-    new Request("http://mcp.test/mcp", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
-    }),
-    env,
-  );
-  return res.status;
-}
-
 const newPair = (n: number): NewTokenPair => ({
   accessHash: `at_${n}`,
   accessExpiresAt: "2999-01-01 00:00:00",
   refreshHash: `rt_${n}`,
   refreshExpiresAt: "2999-01-01 00:00:00",
 });
-
-/** Push every rotation in the table an hour into the past. */
-async function ageRotations(db: D1Database): Promise<void> {
-  const anHourAgo = new Date(Date.now() - 3_600_000).toISOString().slice(0, 19).replace("T", " ");
-  await db
-    .prepare("UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE rotated_to IS NOT NULL")
-    .bind(anHourAgo)
-    .run();
-}
 
 // ---------------------------------------------------------------------------
 // #453 — authorization-code redemption is atomic
@@ -163,118 +117,6 @@ describe("authorization code: conditional consume (#453)", () => {
     const t = tablesOf(db);
     expect(t.oauth_access_tokens.filter((r) => r.client_id === clientId)).toHaveLength(1);
     expect(t.oauth_refresh_tokens.filter((r) => r.client_id === clientId)).toHaveLength(1);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// #442 — reuse detection ends the session, not just the refresh chain
-// ---------------------------------------------------------------------------
-describe("refresh reuse detection revokes access tokens too (#442)", () => {
-  it("after a replay outside the grace window every access token of the client is dead", async () => {
-    const db = createOAuthD1();
-    const env = createOAuthEnv(db);
-    const { clientId, pair: first } = await connect(env);
-    // The thief's exchange: rotates RT0 → RT1 and mints AT_evil.
-    const evil = (await (await refresh(env, clientId, first.refresh_token)).json()) as Pair;
-    expect(await mcpStatus(env, evil.access_token)).not.toBe(401);
-    expect(await mcpStatus(env, first.access_token)).not.toBe(401);
-
-    await ageRotations(db);
-    // The legitimate client presents RT0 — detection fires.
-    const replay = await refresh(env, clientId, first.refresh_token);
-    expect(replay.status).toBe(400);
-    expect(((await replay.json()) as { error_description: string }).error_description).toMatch(/reuse/i);
-
-    // Containment is immediate: both access tokens and the successor are dead.
-    expect(await mcpStatus(env, evil.access_token)).toBe(401);
-    expect(await mcpStatus(env, first.access_token)).toBe(401);
-    expect((await refresh(env, clientId, evil.refresh_token)).status).toBe(400);
-    expect(tablesOf(db).oauth_access_tokens.filter((r) => r.client_id === clientId)).toHaveLength(0);
-  });
-
-  it("does not touch another client's tokens for the same org", async () => {
-    const db = createOAuthD1();
-    const env = createOAuthEnv(db);
-    const a = await connect(env);
-    const b = await connect(env); // same email → same org, different client
-    expect((await refresh(env, a.clientId, a.pair.refresh_token)).status).toBe(200);
-    await ageRotations(db);
-    expect((await refresh(env, a.clientId, a.pair.refresh_token)).status).toBe(400);
-
-    expect(await mcpStatus(env, b.pair.access_token)).not.toBe(401);
-    expect((await refresh(env, b.clientId, b.pair.refresh_token)).status).toBe(200);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// #446 — the grace window is redeemable once
-// ---------------------------------------------------------------------------
-describe("refresh reuse grace is single-redemption (#446)", () => {
-  it("first in-window replay gets a pair, the second is reuse and revokes everything", async () => {
-    const db = createOAuthD1();
-    const env = createOAuthEnv(db);
-    const { clientId, pair: first } = await connect(env);
-    const second = (await (await refresh(env, clientId, first.refresh_token)).json()) as Pair;
-
-    // One dropped response is forgiven.
-    const graceRes = await refresh(env, clientId, first.refresh_token);
-    expect(graceRes.status).toBe(200);
-    const grace = (await graceRes.json()) as Pair;
-    expect(grace.refresh_token).not.toBe(second.refresh_token);
-
-    const rows = tablesOf(db).oauth_refresh_tokens.filter((r) => r.client_id === clientId);
-    expect(rows.filter((r) => r.grace_used_at != null)).toHaveLength(1);
-
-    // Hammering the same rotated token again is not a dropped response.
-    const again = await refresh(env, clientId, first.refresh_token);
-    expect(again.status).toBe(400);
-    expect(((await again.json()) as { error_description: string }).error_description).toMatch(/reuse/i);
-
-    // And the whole connection is gone: successor, grace chain, access tokens.
-    expect((await refresh(env, clientId, second.refresh_token)).status).toBe(400);
-    expect((await refresh(env, clientId, grace.refresh_token)).status).toBe(400);
-    for (const at of [first.access_token, second.access_token, grace.access_token]) {
-      expect(await mcpStatus(env, at)).toBe(401);
-    }
-  });
-
-  it("a grace-minted chain is capped at one per rotation even across the window", async () => {
-    const db = createOAuthD1();
-    const env = createOAuthEnv(db);
-    const { clientId, pair: first } = await connect(env);
-    await refresh(env, clientId, first.refresh_token);
-    expect((await refresh(env, clientId, first.refresh_token)).status).toBe(200);
-    // Within the window, a third presentation must not mint another chain.
-    expect((await refresh(env, clientId, first.refresh_token)).status).toBe(400);
-    const chains = tablesOf(db).oauth_refresh_tokens.filter(
-      (r) => r.client_id === clientId && r.rotated_to == null,
-    );
-    // Every surviving un-rotated token was revoked by the detection.
-    expect(chains.every((r) => r.revoked_at != null)).toBe(true);
-  });
-
-  it("redeemRefreshGrace never succeeds on a token that was revoked without rotation", async () => {
-    const db = createOAuthD1();
-    await db
-      .prepare("INSERT INTO oauth_refresh_tokens (token_hash, client_id, organization_id, scope, expires_at) VALUES (?, ?, ?, ?, ?)")
-      .bind("rt_revoked", "c", "org", "engram:read", "2999-01-01 00:00:00")
-      .run();
-    await db.prepare("UPDATE oauth_refresh_tokens SET revoked_at = datetime('now') WHERE token_hash = ?").bind("rt_revoked").run();
-    expect(await redeemRefreshGrace(db, "rt_revoked", newPair(1))).toBe(false);
-    expect(tablesOf(db).oauth_access_tokens ?? []).toHaveLength(0);
-  });
-
-  it("a token revoked by the dashboard (not rotated) gets no grace", async () => {
-    const db = createOAuthD1();
-    const env = createOAuthEnv(db);
-    const { clientId, pair } = await connect(env);
-    await db
-      .prepare("UPDATE oauth_refresh_tokens SET revoked_at = datetime('now') WHERE client_id = ?")
-      .bind(clientId)
-      .run();
-    const res = await refresh(env, clientId, pair.refresh_token);
-    expect(res.status).toBe(400);
-    expect(tablesOf(db).oauth_access_tokens.filter((r) => r.client_id === clientId)).toHaveLength(0);
   });
 });
 
